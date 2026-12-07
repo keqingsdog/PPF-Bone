@@ -9,6 +9,19 @@ use clap::Parser;
 #[derive(Parser, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[clap(author, version, about, long_about = None)]
 pub struct ProgramArgs {
+    #[clap(long, default_value_t = false)]
+    #[serde(skip)]
+    pub require_pdrd_object_animation_v1: bool,
+    #[clap(long, default_value_t = false)]
+    #[serde(skip)]
+    pub require_pdrd_object_force_v1: bool,
+    #[clap(long, default_value_t = false)]
+    #[serde(skip)]
+    pub require_pdrd_object_spring_v1: bool,
+    /// Compatibility with launchers that requested the retired opt-in guard.
+    #[clap(long, default_value_t = false, hide = true)]
+    #[serde(skip)]
+    pub require_pdrd_shape_guard: bool,
     /// Kept for launchers resuming an older checkpoint.
     #[clap(long, value_enum, hide = true)]
     #[serde(skip)]
@@ -100,6 +113,10 @@ pub enum PcgPrecision {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SimArgs {
     pub disable_contact: bool,
+    /// Legacy input identity used by pre-December-7 checkpoint validation.
+    /// The upstream rigid fit and rotation bound run independently of this bit.
+    #[serde(default, alias = "pdrd-shape-guard")]
+    pub pdrd_shape_guard: bool,
     pub keep_states: i32,
     pub keep_verts: i32,
     pub dt: f32,

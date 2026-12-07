@@ -64,26 +64,70 @@ fn rotation(r:&[f64;9])->Result<()> {
     let m=Matrix3::from_column_slice(r);
     if !m.iter().all(|v|v.is_finite()) || (m.transpose()*m-Matrix3::identity()).amax()>5e-4 || (m.determinant()-1.).abs()>5e-4 {return Err("invalid proper material rotation".into());} Ok(())
 }
-pub(crate) fn measure(b:&MaterialBinding, vertices:&[u8])->Result<BodyPose> {
-    if !uuid(&b.body_uuid) || b.vertex_indices.iter().copied().collect::<HashSet<_>>().len()!=4 || !b.center_bary.iter().all(|v|v.is_finite()) || (b.center_bary.iter().sum::<f64>()-1.).abs()>1e-8 {return Err("invalid material binding identity/barycentrics".into());}
+
+fn deformation(b: &MaterialBinding, x: &[Vector3<f64>; 4]) -> Result<Matrix3<f64>> {
+    let dm = Matrix3::from_column_slice(&b.dm_inv_column_major);
+    let determinant = dm.determinant();
+    if !dm.iter().all(|v| v.is_finite()) || !determinant.is_finite() || determinant == 0.0 {
+        return Err("singular/nonfinite reference tet".into());
+    }
+    let ds = Matrix3::from_columns(&[x[1] - x[0], x[2] - x[0], x[3] - x[0]]);
+    Ok(ds * dm)
+}
+
+fn measure_geometry(
+    b: &MaterialBinding,
+    mut vertex: impl FnMut(u32) -> Result<Vector3<f64>>,
+) -> Result<([f64; 3], [f64; 9])> {
+    let indices = &b.vertex_indices;
+    let unique = indices.iter().enumerate().all(|(i, v)| !indices[..i].contains(v));
+    if !uuid(&b.body_uuid) || !unique || !b.center_bary.iter().all(|v|v.is_finite()) || (b.center_bary.iter().sum::<f64>()-1.).abs()>1e-8 {return Err("invalid material binding identity/barycentrics".into());}
     rotation(&b.frame_rest_column_major)?;
-    let dm=Matrix3::from_column_slice(&b.dm_inv_column_major);
-    if !dm.iter().all(|v|v.is_finite()) || !dm.determinant().is_finite() || dm.determinant()==0. {return Err("singular/nonfinite reference tet".into());}
     let mut x=[Vector3::zeros();4];
     for (i,index) in b.vertex_indices.iter().enumerate() {
-        let offset=(*index as usize).checked_mul(12).ok_or("vertex offset overflow")?;
-        let bytes=vertices.get(offset..offset+12).ok_or("material vertex outside actual output namespace")?;
-        x[i]=Vector3::from_fn(|k,_| f32::from_le_bytes(bytes[k*4..k*4+4].try_into().unwrap()) as f64);
+        x[i] = vertex(*index)?;
     }
-    let ds=Matrix3::from_columns(&[x[1]-x[0],x[2]-x[0],x[3]-x[0]]);
-    let f=ds*dm;
+    let f=deformation(b, &x)?;
     // Read exactly this accepted geometry. The SO(3) factor remains defined
     // through an orientation reversal when its rotation is unique.
     let r=material_frame_rotation::proper_rotation(&f)?*Matrix3::from_column_slice(&b.frame_rest_column_major);
     let mut rotation_column_major=[0.;9]; rotation_column_major.copy_from_slice(r.as_slice()); rotation(&rotation_column_major)?;
     let center=x.iter().zip(b.center_bary).fold(Vector3::zeros(),|acc,(p,w)|acc+p*w);
     if !center.iter().all(|v|v.is_finite()){return Err("material center overflow".into());}
-    Ok(BodyPose {body_uuid:b.body_uuid.clone(),body_type:"FEM_TET_MATERIAL".into(),tet_index:b.tet_index,vertex_indices:b.vertex_indices,centroid_m:center.into(),rotation_column_major})
+    Ok((center.into(), rotation_column_major))
+}
+
+pub(crate) fn measure(b:&MaterialBinding, vertices:&[u8])->Result<BodyPose> {
+    let (centroid_m, rotation_column_major) = measure_geometry(b, |index| {
+        let offset = (index as usize).checked_mul(12).ok_or("vertex offset overflow")?;
+        let bytes = vertices.get(offset..offset + 12).ok_or("material vertex outside actual output namespace")?;
+        Ok(Vector3::from_fn(|k, _| f64::from(f32::from_le_bytes(bytes[k * 4..k * 4 + 4].try_into().unwrap()))))
+    })?;
+    Ok(BodyPose {body_uuid:b.body_uuid.clone(),body_type:"FEM_TET_MATERIAL".into(),tet_index:b.tet_index,vertex_indices:b.vertex_indices,centroid_m,rotation_column_major})
+}
+
+/// Measure only the four material vertices in a packed native physical state.
+pub(crate) fn measure_native(b: &MaterialBinding, positions: &[f32]) -> Result<(Vector3<f64>, Matrix3<f64>)> {
+    let (center, rotation) = measure_geometry(b, |index| native_vertex(positions, index))?;
+    Ok((center.into(), Matrix3::from_column_slice(&rotation)))
+}
+
+pub(crate) fn native_gradient(b: &MaterialBinding, positions: &[f32]) -> Result<Matrix3<f64>> {
+    let mut x = [Vector3::zeros(); 4];
+    for (point, index) in x.iter_mut().zip(b.vertex_indices) {
+        *point = native_vertex(positions, index)?;
+    }
+    let f = deformation(b, &x)?;
+    if !f.iter().all(|v| v.is_finite()) {
+        return Err("nonfinite material deformation".into());
+    }
+    Ok(f)
+}
+
+fn native_vertex(positions: &[f32], index: u32) -> Result<Vector3<f64>> {
+    let offset = (index as usize).checked_mul(3).ok_or("vertex offset overflow")?;
+    let xyz = positions.get(offset..offset + 3).ok_or("material vertex outside native xyz namespace")?;
+    Ok(Vector3::new(f64::from(xyz[0]), f64::from(xyz[1]), f64::from(xyz[2])))
 }
 impl PoseFrame {
     #[allow(clippy::too_many_arguments)]

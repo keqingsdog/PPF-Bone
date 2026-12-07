@@ -16,6 +16,67 @@ from ...models.groups import GROUP_TYPE_ICONS
 from ..state import decode_vertex_group_identifier
 
 
+_selection_anchors = {}
+
+
+class OBJECT_OT_SelectAssignedMember(bpy.types.Operator):
+    """Select this group member in the current view layer."""
+    bl_idname = "object.ppf_select_assigned_member"
+    bl_label = "Select Group Member"
+    group_uuid: bpy.props.StringProperty(options={"HIDDEN"})
+    index: bpy.props.IntProperty(options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        from ...models.groups import iterate_active_object_groups
+        from ...core.uuid_registry import get_object_by_uuid
+        group = next((g for g in iterate_active_object_groups(context.scene) if g.uuid == self.group_uuid), None)
+        if group is None or not group.sync_viewport_selection or not 0 <= self.index < len(group.assigned_objects):
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            self.report({"WARNING"}, iface_("Object Mode is required for viewport selection"))
+            return {"CANCELLED"}
+        view = context.view_layer
+        selectable = set(context.selectable_objects or ())
+        def resolve(i):
+            try:
+                obj = get_object_by_uuid(group.assigned_objects[i].uuid)
+                if obj is None or obj not in selectable or view.objects.get(obj.name) != obj or not obj.visible_get(view_layer=view) or obj.hide_select:
+                    return None
+                return obj
+            except (ReferenceError, RuntimeError, ValueError):
+                return None
+        target = resolve(self.index)
+        if target is None:
+            self.report({"WARNING"}, iface_("Object is hidden or unavailable in the active view layer"))
+            return {"CANCELLED"}
+        anchor_key = (context.scene.as_pointer(), view.as_pointer(), group.uuid)
+        if event.shift:
+            anchor_uuid = _selection_anchors.get(anchor_key)
+            anchor = next((i for i, item in enumerate(group.assigned_objects) if item.uuid == anchor_uuid), group.assigned_objects_index)
+            anchor = anchor if 0 <= anchor < len(group.assigned_objects) else self.index
+            if not event.ctrl:
+                for obj in context.selected_objects:
+                    obj.select_set(False, view_layer=view)
+            for i in range(min(anchor, self.index), max(anchor, self.index)+1):
+                obj = resolve(i)
+                if obj is not None:
+                    obj.select_set(True, view_layer=view)
+        elif event.ctrl:
+            target.select_set(not target.select_get(view_layer=view), view_layer=view)
+        else:
+            for obj in context.selected_objects:
+                obj.select_set(False, view_layer=view)
+            target.select_set(True, view_layer=view)
+        if target.select_get(view_layer=view):
+            view.objects.active = target
+        elif view.objects.active == target:
+            view.objects.active = next((o for o in context.selected_objects if o != target), None)
+        if not event.shift:
+            _selection_anchors[anchor_key] = group.assigned_objects[self.index].uuid
+        group.assigned_objects_index = self.index
+        return {"FINISHED"}
+
+
 class OBJECT_UL_AssignedObjectsList(UIList):
     """UI List for assigned objects"""
 
@@ -40,7 +101,14 @@ class OBJECT_UL_AssignedObjectsList(UIList):
             if obj:
                 row = layout.row()
                 row.prop(item, "included", text="")
-                row.prop(obj, "name", text="", emboss=False, icon=object_icon)
+                if group.sync_viewport_selection:
+                    row.operator_context = 'INVOKE_DEFAULT'
+                    selected = obj.select_get(view_layer=context.view_layer) if context.view_layer.objects.get(obj.name) == obj else False
+                    op = row.operator("object.ppf_select_assigned_member", text=obj.name, icon=object_icon, depress=selected)
+                    op.group_uuid = group.uuid
+                    op.index = index
+                else:
+                    row.prop(obj, "name", text="", emboss=False, icon=object_icon)
             else:
                 row = layout.row()
                 row.prop(item, "included", text="")
@@ -417,6 +485,7 @@ class OBJECT_UL_CollisionWindowsList(bpy.types.UIList):
 
 
 classes = (
+    OBJECT_OT_SelectAssignedMember,
     OBJECT_UL_AssignedObjectsList,
     OBJECT_UL_IntersectionAllowanceObjectsList,
     OBJECT_UL_PinVertexGroupsList,
@@ -442,5 +511,6 @@ def register():
 
 
 def unregister():
+    _selection_anchors.clear()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

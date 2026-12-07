@@ -12,10 +12,12 @@ _evaluating = None
 _watch = None
 
 
-def _motion_dependencies(scene):
+def _motion_dependencies(scene, *, roots=None, shading_sources=None):
     """Collect RNA IDs reachable from participating rigs and their controllers."""
-    pending = [obj for obj in scene.objects if obj.type == 'ARMATURE'
-               and any(b.ppf_bone_physics.enabled for b in obj.data.bones)]
+    pending = list(roots) if roots is not None else [
+        obj for obj in scene.objects if obj.type == 'ARMATURE'
+        and any(b.ppf_bone_physics.enabled for b in obj.data.bones)
+    ]
     seen = set()
     unknown = False
     def references(owner, *, collections=True):
@@ -89,10 +91,44 @@ def _motion_dependencies(scene):
                         if variable.type == 'CONTEXT_PROP':
                             unknown = True
                         for target in variable.targets:
-                            pending.append(target.id)
+                            target_id = target.id
+                            pending.append(target_id)
+                            if (shading_sources is not None and isinstance(target_id, bpy.types.Object)
+                                    and variable.type == "SINGLE_PROP"):
+                                shading_sources.add(target_id.as_pointer())
         except (AttributeError, ReferenceError, RuntimeError, TypeError):
             unknown = True
     return seen, unknown
+
+
+def irrelevant_object_shading(update, obj, shading_sources):
+    """The Goo renderer can queue shading-only Object updates after each redraw."""
+    return (isinstance(obj, bpy.types.Object)
+            and obj.as_pointer() not in shading_sources
+            and update.is_updated_shading
+            and not update.is_updated_transform and not update.is_updated_geometry)
+
+
+def goo_render_notification_only(graph, shading_sources):
+    """Recognize Goo's viewport shading refresh and its companion ID tags."""
+    import sys
+    if "goo_engine_light_groups" not in sys.modules:
+        return False
+
+    saw_shading = False
+    for update in graph.updates:
+        obj = getattr(update.id, "original", update.id)
+        if irrelevant_object_shading(update, obj, shading_sources):
+            saw_shading = True
+        elif (isinstance(obj, bpy.types.Scene)
+              and not (update.is_updated_transform or update.is_updated_geometry or update.is_updated_shading)):
+            continue
+        elif (isinstance(obj, bpy.types.Collection) and update.is_updated_geometry
+              and not (update.is_updated_transform or update.is_updated_shading)):
+            continue
+        else:
+            return False
+    return saw_shading
 
 
 def _timing(scene):
@@ -108,7 +144,9 @@ class CaptureWatch:
         clear()
         self.valid = True
         self.scene = bpy.context.scene
-        self.dependencies, self.unknown = _motion_dependencies(self.scene)
+        self.playhead = self.scene.frame_current, self.scene.frame_subframe
+        self.shading_sources = set()
+        self.dependencies, self.unknown = _motion_dependencies(self.scene, shading_sources=self.shading_sources)
         self.timing = _timing(self.scene)
         _watch = self
 
@@ -168,7 +206,8 @@ class CapturedBoneMotion:
         self.used = False
         self.pending_proof = None
         self.pending_document = None
-        self.dependencies, self.unknown = _motion_dependencies(self.scene)
+        self.shading_sources = set()
+        self.dependencies, self.unknown = _motion_dependencies(self.scene, shading_sources=self.shading_sources)
         self.timing = _timing(self.scene)
 
     def matches_origin(self, context):
@@ -283,6 +322,8 @@ def evaluating(motion):
     try:
         yield
     finally:
+        if motion is not None and motion is _watch:
+            motion.playhead = motion.scene.frame_current, motion.scene.frame_subframe
         _evaluating = previous
 
 
@@ -294,8 +335,12 @@ def author_graph_updated(_scene, graph):
     if _timing(owner.scene) != owner.timing:
         clear()
         return
+    if owner.unknown and goo_render_notification_only(graph, owner.shading_sources):
+        return
     for update in graph.updates:
         original = getattr(update.id, 'original', update.id)
+        if not owner.unknown and irrelevant_object_shading(update, original, owner.shading_sources):
+            continue
         if owner.unknown or original.as_pointer() in owner.dependencies:
             clear()
             return
@@ -305,10 +350,16 @@ def author_graph_updated(_scene, graph):
 def author_frame_changed(_scene, _graph=None):
     owner = _watch or _captured
     if owner is not None and _evaluating is not owner:
-        clear()
+        # Goo may re-evaluate Python drivers and post a frame notification
+        # without moving the playhead. Relevant graph changes are checked above.
+        current = owner.scene.frame_current, owner.scene.frame_subframe
+        if current != owner.playhead:
+            clear()
 
 
 def register():
+    from . import captured_pdrd_motion
+    captured_pdrd_motion.register()
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, author_graph_updated),
                                (bpy.app.handlers.frame_change_post, author_frame_changed)):
         if callback not in handlers:
@@ -316,6 +367,8 @@ def register():
 
 
 def unregister():
+    from . import captured_pdrd_motion
+    captured_pdrd_motion.unregister()
     clear()
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, author_graph_updated),
                                (bpy.app.handlers.frame_change_post, author_frame_changed)):

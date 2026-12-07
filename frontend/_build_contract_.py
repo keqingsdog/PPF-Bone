@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from . import _pdrd_object_motion_ as object_motion
 from . import _r14_product_profile as profiles
 
 UNIFIED_EXE_SHA256 = 'f04bf8368082329acbe995c37bcf8211b639d9682444d2931ef11da3a5fe44c5'
@@ -192,6 +193,7 @@ _NATIVE_EXTENSION_ATTRS = (
     '_fem_body_control_events_payload', '_blender_bone_bindings',
     '_cross_links_payload', '_pmx_joints_payload',
     '_soft_limit_auto_intent',
+    *object_motion.PAYLOADS,
 )
 _EXTENSION_SIDECARS = (
     RECEIPT, 'blender_bone_bindings.cbor', 'bin/pdrd_ball_anchor.cbor',
@@ -200,6 +202,7 @@ _EXTENSION_SIDECARS = (
     'bin/fem_body_controls_v2.json', 'bin/pdrd_root_motion_v1.cbor',
     'bin/cross_links_v1.json', 'bin/pmx_joints_v1.json',
     'bin/pdrd_root_motion_v2.cbor', 'bin/pdrd_root_motion_v3.cbor',
+    *object_motion.FILES,
 )
 
 
@@ -212,6 +215,8 @@ def requested_extensions(data=None, holder=None, path=None):
     if data is not None:
         if not isinstance(data, dict):
             raise ValueError('BUILD_CONTRACT_INVALID_PARAM_DOCUMENT')
+        if any(key in data for key in object_motion.PARAMETERS):
+            return True
         if 'blender_bones_v1' in data:
             if not isinstance(data['blender_bones_v1'], dict):
                 raise ValueError('BLENDER_BONE_INVALID: expected document object')
@@ -256,6 +261,7 @@ def contract_for(holder):
 
 def validate_requests(contract, param_data):
     verify_build_contract(contract)
+    object_motion.capability(contract, data=param_data)
     document = (param_data or {}).get('blender_bones_v1')
     if not isinstance(document, dict):
         if 'blender_bones_v1' in (param_data or {}):
@@ -295,7 +301,8 @@ def validate_requests(contract, param_data):
                 raise ValueError('BONE_CONNECTED_COLLISION_CAPABILITY_UNAVAILABLE: FEM neighbor exclusion requires the reviewed unified engine; Build again after selecting it')
 
 
-def validate_fixed(contract, fixed):
+def validate_fixed(contract, fixed, path=None):
+    object_motion.capability(contract, fixed=fixed, path=path)
     if getattr(fixed, '_pmx_joints_payload', None) is not None:
         from ._pmx_joints_ import capability as pmx_capability
         snapshot = getattr(fixed, '_pmx_capability_snapshot', None)
@@ -387,7 +394,7 @@ def verify_session(fixed, path):
     contract = optional_contract_for(fixed, path=path)
     if contract is None:
         return None
-    validate_fixed(contract, fixed)
+    validate_fixed(contract, fixed, path)
     receipt = validate_receipt(path, contract.receipt())
     from ._pmx_joints_ import require_wire_presence, capability as pmx_capability
     if require_wire_presence(path, receipt['required_features']) and getattr(fixed, '_pmx_joints_payload', None) is None:

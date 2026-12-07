@@ -456,6 +456,38 @@ mod tests {
     }
 
     #[test]
+    fn pcg_cap_after_native_contact_subdivision_spends_shared_budget() {
+        let mut ops = ClosureRetryAttemptOps::new(
+            |h, index, continuation, budget| {
+                if index == 0 {
+                    assert_eq!(h, 0.008);
+                    assert_eq!(continuation, 0);
+                    assert_eq!(budget, 4);
+                    let result = StepResult {
+                        pcg_success: false,
+                        retry_reason: REASON_PCG_CAP,
+                        retry_rejections: 2,
+                        ..host_success()
+                    };
+                    RetryAttempt {result,continuation:1}
+                } else {
+                    assert_eq!(index, 1);
+                    assert!(h > 0.0 && h <= 0.004);
+                    assert_eq!(continuation, 1);
+                    assert_eq!(budget, 1);
+                    RetryAttempt {result:host_success(),continuation:0}
+                }
+            },
+            |_| panic!("the accepted retry already closed the continuation"),
+            || (),
+        );
+        let run = run_adaptive_attempts(&mut ops, 0.008, 1.0, 4);
+        assert!(run.result.success());
+        assert_eq!(run.events[0].native_rejections, 2);
+        assert_eq!(run.events[0].remaining_budget, 1);
+    }
+
+    #[test]
     fn retry_continuation_is_bound_to_one_uncommitted_start() {
         assert!(continuation_matches(7, 7, 1.25, 1.25));
         assert!(!continuation_matches(7, 8, 1.25, 1.25));

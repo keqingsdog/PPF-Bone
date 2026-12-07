@@ -341,7 +341,59 @@ __device__ inline bool vf_signed_height(
     // otherwise underflow. With coordinates <= 2^16, differences are <= 2^17,
     // determinant terms <= 2^51 and the squared cross-product norm <= 2^72.
     // The same exact expansion and all domain checks are applied again.
-    return vf_signed_height_scaled<CudaSweep>(p, a, b, c, 65536.0f, height);
+    if (vf_signed_height_scaled<CudaSweep>(p, a, b, c, 65536.0f, height)) {
+        return true;
+    }
+    // Recover exponent range independently on each axis, without discarding
+    // any input bits. The strict determinant routine remains the authority:
+    // this path only changes coordinates by exactly reversible powers of two.
+    Vec3f q[4] = {p, a, b, c};
+    Vec3f scales(1.0f, 1.0f, 1.0f);
+    const float min_normal = 1.1754943508222875e-38f;
+    for (unsigned j = 0; j < 3; ++j) {
+        float largest = 0.0f;
+        for (unsigned i = 0; i < 4; ++i) {
+            float v = SM_ABS(q[i][j]);
+            if (!(v <= SM_NUMERIC_MAX(float))) { return false; }
+            largest = SM_MAX(largest, v);
+        }
+        if (largest == 0.0f) { continue; }
+        if (!(largest >= min_normal)) { return false; }
+        while (largest > 1.0f) { largest *= 0.5f; scales[j] *= 0.5f; }
+        while (largest < 0.5f) {
+            largest *= 2.0f;
+            if (!(scales[j] <= SM_NUMERIC_MAX(float) * 0.5f)) { return false; }
+            scales[j] *= 2.0f;
+        }
+        if (!(scales[j] >= min_normal)) { return false; }
+        for (unsigned i = 0; i < 4; ++i) {
+            float original = q[i][j];
+            q[i][j] = original * scales[j];
+            if (!(SM_ABS(q[i][j]) <= SM_NUMERIC_MAX(float)) ||
+                q[i][j] / scales[j] != original) { return false; }
+        }
+    }
+    float transformed_height;
+    if (!vf_signed_height_scaled<CudaSweep>(q[0], q[1], q[2], q[3], 1.0f, transformed_height) &&
+        !vf_signed_height_scaled<CudaSweep>(q[0], q[1], q[2], q[3], 65536.0f, transformed_height) &&
+        !vf_signed_height_scaled<CudaSweep>(q[0], q[1], q[2], q[3], 16777216.0f, transformed_height)) {
+        return false;
+    }
+    // For q=S*x, n_world is proportional to S^T*n_q and therefore
+    // height_world = height_q / |S^T*n_q|. Scale before taking the norm
+    // to avoid overflow in its squares.
+    Vec3f n = (q[2] - q[1]).cross(q[3] - q[1]);
+    float nn = n.norm();
+    if (!(nn > 0.0f && nn <= SM_NUMERIC_MAX(float))) { return false; }
+    n = n / nn;
+    Vec3f mapped(n[0] * scales[0], n[1] * scales[1], n[2] * scales[2]);
+    float largest = SM_MAX(SM_ABS(mapped[0]), SM_MAX(SM_ABS(mapped[1]), SM_ABS(mapped[2])));
+    if (!(largest >= min_normal && largest <= SM_NUMERIC_MAX(float))) { return false; }
+    float factor = (mapped / largest).norm();
+    height = (transformed_height / largest) / factor;
+    if (transformed_height == 0.0f) { return height == 0.0f; }
+    return SM_ABS(height) >= min_normal && SM_ABS(height) <= SM_NUMERIC_MAX(float) &&
+           ((height > 0.0f) == (transformed_height > 0.0f));
 }
 
 // A strict interior VF has a perpendicular separation, never an in-plane
@@ -592,6 +644,17 @@ __device__ Vec3<Y> point_triangle_distance_choice(
                 p, t0, t1, t2, cand[i], v);
         }
         Y dist = v.dot(v);
+        // A strict interior whose height cannot be represented is an invalid
+        // distance, not evidence that a farther boundary is closest. Keep the
+        // interior feature so both retained and recomputed separation paths
+        // propagate that invalid value to their existing conservative gates.
+        if (interior && !(dist >= Y(0) && dist <= SM_NUMERIC_MAX(Y))) {
+            if constexpr (RetainInterior) {
+                selected_interior = v;
+                interior_won = true;
+            }
+            return cand[i];
+        }
         if (dist < best_dist) {
             best_dist = dist;
             best = cand[i];

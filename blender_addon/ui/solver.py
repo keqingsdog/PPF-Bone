@@ -26,6 +26,7 @@ from ..core.animation import (
     clear_animation_data,
     prepare_animation_targets,
 )
+from ..core.capture_origin import active_joint_capture
 from ..core import encode_progress
 from ..core.async_op import AsyncOperator, StageAbort
 from ..core.playback import stop_for_edit, TimelineBusyError
@@ -102,7 +103,7 @@ def _draw_export_buttons(box, capability=None):
 
 def _geometry_edit_blocks(cls):
     from ..core.bone_geometry_edit import active
-    if bone_capture_active():
+    if (bone_capture_active() or active_joint_capture() is not None):
         cls.poll_message_set("Bone capture is running")
         return True
     if not active():
@@ -796,7 +797,7 @@ class SOLVER_PT_SolverPanel(Panel):
         box = layout.box()
         box.label(text="Deformations", icon="MOD_SIMPLEDEFORM")
         batch_control = box.row(align=True)
-        batch_control.enabled = not (is_capture_running() or is_pin_capture_running() or bone_capture_active())
+        batch_control.enabled = not (is_capture_running() or is_pin_capture_running() or (bone_capture_active() or active_joint_capture() is not None))
         batch_control.prop(context.window_manager, "ppf_capture_frame_batch")
         if has_bones(context):
             batch_control.prop(context.window_manager, "ppf_capture_bones_in_batch")
@@ -1035,7 +1036,7 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._payload["param_hash"] = param_hash
 
     def _advance_upload_steps(self, context):
-        from ..core.encoder import captured_bone_motion
+        from ..core.encoder import captured_bone_motion, captured_pdrd_motion
         from ..core.encoder import begin_upload_steps, cancel_upload_steps, upload_steps_active
         from ..core.encoder.transfer_bone_stage import _callback_token
         from ..core import encode_progress
@@ -1044,6 +1045,11 @@ class SOLVER_OT_Transfer(AsyncOperator):
         if self._upload_steps is None:
             if frame != self._transfer_frame:
                 raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
+            context.view_layer.update()
+            captured_pdrd_motion.discard_refresh()
+            self._captured_pdrd_motion = captured_pdrd_motion.for_encode(context)
+            if self._captured_pdrd_motion is not None:
+                self._captured_pdrd_motion["used"] = False
             self._captured_bone_motion = captured_bone_motion.for_transfer(context)
             if self._captured_bone_motion is None and _scene_has_enabled_bone_dynamics(context.scene):
                 self._captured_bone_motion = captured_bone_motion.TransferCaptureWatch()
@@ -1058,10 +1064,12 @@ class SOLVER_OT_Transfer(AsyncOperator):
         deadline = time.monotonic() + 0.025
         while True:
             try:
-                with captured_bone_motion.evaluating(self._captured_bone_motion):
+                with (captured_bone_motion.evaluating(self._captured_bone_motion),
+                      captured_pdrd_motion.evaluating(self._captured_pdrd_motion)):
                     label, done, total = next(self._upload_steps)
             except StopIteration as finished:
                 self._upload_steps = None
+                captured_pdrd_motion.commit_refresh(context)
                 cancel_upload_steps()
                 return finished.value
             encode_progress.update(0, iface_(label).format(done=done, total=total))
@@ -1071,12 +1079,16 @@ class SOLVER_OT_Transfer(AsyncOperator):
                 return None
 
     def _require_upload_capture_current(self, context):
-        from ..core.encoder import _require_capture_binding_stamp
+        from ..core.encoder import _require_capture_binding_stamp, captured_pdrd_motion
         from ..core.capture_provenance import require_transfer_capture_files_current
         try:
             motion = self._captured_bone_motion
             if motion is not None:
                 motion.require_upload_ready(context)
+            rigid_proof = getattr(self, "_captured_pdrd_motion", None)
+            if (rigid_proof is not None and rigid_proof.get("used")
+                    and captured_pdrd_motion.for_encode(context) is not rigid_proof):
+                raise ValueError(iface_("Captured PDRD drives changed before upload; start Transfer again"))
             _require_capture_binding_stamp(context.scene, self._upload_capture_stamp)
             require_transfer_capture_files_current(self._upload_capture_files)
         except ValueError as exc:
@@ -2127,8 +2139,15 @@ def _recapture_pin_queue_identity(scene, specs):
     return tuple(result)
 
 
+def _pdrd_capture_groups(context):
+    groups = list(iterate_active_object_groups(context.scene))
+    has_drives = any(item.included and item.pdrd_motion_mode in {"FORCE", "KEYFRAMED", "SPRING"}
+                     for group in groups if group.object_type == "PDRD" for item in group.assigned_objects)
+    return groups if has_drives else []
+
+
 class SOLVER_OT_RecaptureAllDeformations(Operator):
-    """Re-capture Static and Pin inputs. Enable frame batching to include bone motion."""
+    """Capture Static and Pin deformation, optional bone motion and PDRD drive tracks."""
 
     bl_idname = "solver.recapture_all_deformations"
     bl_label = "Re-capture All Deformations"
@@ -2142,7 +2161,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         # "no capturable objects" case) when nothing across the active
         # groups needs a deformation capture. Cheap, draw-safe predicates
         # only: this runs on every panel redraw.
-        if is_bake_running() or is_capture_running() or is_pin_capture_running() or bone_capture_active():
+        if is_bake_running() or is_capture_running() or is_pin_capture_running() or (bone_capture_active() or active_joint_capture() is not None):
             return False
         # Fast stateless poll: early-returns on the first capturable static
         # via the cached uuid resolver (no per-object name reconciliation),
@@ -2150,7 +2169,8 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         from .dynamics.static_deform_ops import scene_has_capturable_static
         from .dynamics.pin_capture_ops import collect_capturable_pins
         return bool(
-            scene_has_capturable_static(context)
+            bool(_pdrd_capture_groups(context))
+            or scene_has_capturable_static(context)
             or collect_capturable_pins(context, cheap=True)
             or (context.window_manager.ppf_capture_bones_in_batch
                 and SOLVER_OT_CaptureBoneMotion.poll(context))
@@ -2158,7 +2178,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
 
     def execute(self, context):
         # RNA normally enforces poll; keep the same guard for direct callers.
-        if is_bake_running() or is_capture_running() or is_pin_capture_running() or bone_capture_active():
+        if is_bake_running() or is_capture_running() or is_pin_capture_running() or (bone_capture_active() or active_joint_capture() is not None):
             return {"CANCELLED"}
         self._capture_cancelled = False
         self._capture_sampling_targets = None
@@ -2178,6 +2198,29 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                 for pb in arm.pose.bones
             ]
         self._joint_capture = None
+        self._pdrd_guard = None
+        self._rigid_preview = None
+        self._force_preview = {}
+        try:
+            from ..core.encoder import resolve_start_frame, pdrd_animation, pdrd_force, pdrd_reference
+            groups = _pdrd_capture_groups(context)
+            if groups:
+                if pdrd_reference.has_reference_inputs(groups):
+                    from .dynamics.bone_capture import _require_idle
+                    _require_idle(context)
+                state = get_addon_data(context.scene).state
+                start = resolve_start_frame(state)
+                from ..core.encoder.mesh import evaluate_at_start_frame
+                from ..core.rigid_pose import suspend_playback
+                with suspend_playback(), evaluate_at_start_frame(context, state):
+                    self._rigid_preview = pdrd_animation.CapturePlan(
+                        context, groups, start, state.frame_count, float(state.world_scaling))
+                    self._force_preview = pdrd_force.encode(
+                        groups, start, context.scene, int(state.frame_count), preview=True)
+                self._capture_frame_batch_requested = True
+        except (RuntimeError, ValueError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         from .dynamics.static_deform_ops import collect_capturable_static_objects
         from .dynamics.pin_capture_ops import collect_capturable_pins, validate_pin_capture_specs
 
@@ -2196,7 +2239,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         except RuntimeError as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
-        if not static_objs and not pin_specs:
+        if not static_objs and not pin_specs and self._rigid_preview is None:
             # Bone capture owns its own modal timer and does not require a saved blend.
             if self._capture_include_bones and SOLVER_OT_CaptureBoneMotion.poll(context):
                 result = bpy.ops.solver.capture_bone_motion("EXEC_DEFAULT")
@@ -2205,7 +2248,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                 return {"FINISHED"} if "RUNNING_MODAL" in result else result
             self.report({"WARNING"}, iface_("No deformations to capture"))
             return {"CANCELLED"}
-        if self._capture_frame_batch_requested:
+        if self._capture_frame_batch_requested and (static_objs or pin_specs):
             if not bpy.data.filepath:
                 self.report({"ERROR"}, iface_("Save the project before using mixed capture"))
                 return {"CANCELLED"}
@@ -2254,7 +2297,14 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                         raise RuntimeError(iface_("Bone capture requires Object or Pose Mode and an idle solver"))
                     prepare_capture_authoring(context)
                     sampling = BoneSampling(context)
-                self._joint_capture = JointCapture(context, static_objs, pin_specs, bone_sampling=sampling)
+                if self._rigid_preview is not None:
+                    from .dynamics.pdrd_capture_guard import CaptureGuard
+                    self._pdrd_guard = CaptureGuard(context)
+                if self._pdrd_guard is not None:
+                    with self._pdrd_guard.evaluating():
+                        self._joint_capture = JointCapture(context, static_objs, pin_specs, bone_sampling=sampling, rigid_plan=self._rigid_preview)
+                else:
+                    self._joint_capture = JointCapture(context, static_objs, pin_specs, bone_sampling=sampling, rigid_plan=self._rigid_preview)
                 self._joint_capture._timer_owner = self
                 self._queue = []
                 self._capture_frame_batch_active = True
@@ -2428,6 +2478,19 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         _bulk_capture_display["joint"] = self._bulk_display["joint"]
 
     def _modal_joint_capture(self, context, event):
+        guard = getattr(self, '_pdrd_guard', None)
+        if guard is not None:
+            try:
+                guard.require_valid()
+                with guard.evaluating():
+                    return self._modal_joint_capture_guarded(context, event)
+            except Exception as exc:
+                self._cleanup_active(context)
+                self.report({"ERROR"}, str(exc))
+                return self._end_timer(context, {"CANCELLED"})
+        return self._modal_joint_capture_guarded(context, event)
+
+    def _modal_joint_capture_guarded(self, context, event):
         if event.type == "ESC" and event.value == "PRESS":
             return self._abort(context, None)
         if event.type != "TIMER" or getattr(event, "timer", self._timer) != self._timer:
@@ -2444,16 +2507,40 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                 joint.bone_watch.close()
             from ..core.capture_batch_commit import commit_batch_capture
             tasks = joint.tasks(context)
-            commit_batch_capture(context.scene, tasks, recheck=lambda: joint.tasks(context))
-            if joint.bone_sampling is not None:
-                context.view_layer.update()
-                from ..core.encoder import captured_bone_motion
-                captured_bone_motion.publish(context, joint.bone_sampling.proof, joint.bone_sampling.document)
+            guard = getattr(self, '_pdrd_guard', None)
+            if guard is not None:
+                guard.require_valid()
+            if tasks:
+                def recheck():
+                    result = joint.tasks(context)
+                    if guard is not None:
+                        guard.require_valid()
+                    return result
+                commit_batch_capture(context.scene, tasks, recheck=recheck)
             self._summary["objs"] = sum(kind == "STATIC" for kind, *_ in tasks)
             self._summary["pins"] = sum(kind == "PIN" for kind, *_ in tasks)
             if joint.bone_sampling is not None:
                 self._summary["bone"] = len(joint.bone_sampling.document["bindings"])
+            if joint.rigid_plan is not None:
+                self._summary["rigid"] = len(joint.rigid_plan.output)
+                self._summary["references"] = len(joint.rigid_plan.references.output)
+                self._summary["rigid_axes"] = sum(
+                    int(record["translation_mask"]).bit_count() + int(record["rotation_mask"]).bit_count()
+                    for record in joint.rigid_plan.output.values())
+            self._summary["force"] = len(self._force_preview)
+            self._summary["force_axes"] = sum(
+                sum(curve is not None for curve in item.get("curves", ()))
+                for item in self._force_preview.values())
+            bone_sampling = joint.bone_sampling
             self._cleanup_active(context)
+            if bone_sampling is not None or joint.rigid_plan is not None:
+                context.view_layer.update()
+            if bone_sampling is not None:
+                from ..core.encoder import captured_bone_motion
+                captured_bone_motion.publish(context, bone_sampling.proof, bone_sampling.document)
+            if joint.rigid_plan is not None:
+                from ..core.encoder import captured_pdrd_motion
+                self._summary["rigid_reusable"] = captured_pdrd_motion.publish(context, joint.rigid_plan)
             return self._finish(context)
         except Exception as exc:
             for phase in self._bulk_display["phases"].values():
@@ -2522,7 +2609,15 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
             self._joint_capture = None
             self._phase = None
             joint.close()
+            guard = getattr(self, '_pdrd_guard', None)
+            if guard is not None:
+                guard.close()
+                self._pdrd_guard = None
             return
+        guard = getattr(self, '_pdrd_guard', None)
+        if guard is not None:
+            guard.close()
+            self._pdrd_guard = None
         from ..core.capture_origin import owns_capture_job
         module = getattr(self, '_capture_module', None)
         if module is None or not owns_capture_job(module._capture_job, getattr(self, '_capture_token', None)):
@@ -2573,7 +2668,22 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         if self._summary["pins"]:
             parts.append(iface_("{count} pin(s)").format(count=self._summary["pins"]))
         if self._summary.get("bone"):
-            parts.append(f'{self._summary["bone"]} bone bindings')
+            parts.append(iface_('{count} bone bindings').format(count=self._summary["bone"]))
+        if self._summary.get("rigid_reusable") is False:
+            parts.append(iface_("PDRD drive sources require fresh sampling at export"))
+        if self._summary.get("references"):
+            parts.append(iface_("{count} reference frame track(s)").format(count=self._summary["references"]))
+        if self._summary.get("rigid") or self._summary.get("force"):
+            state = get_addon_data(context.scene).state
+            from ..core.encoder import resolve_start_frame
+            start = resolve_start_frame(state)
+            force_count = self._summary.get("force", 0)
+            force_axes = self._summary.get("force_axes", 0)
+            parts.append(iface_(
+                'Rigid objects: {rigid}; keyed transform axes: {rigid_axes}; force objects: {force}; keyed force/torque axes: {force_axes}; constant force/torque axes: {constant_axes}; frames {start}–{end}'
+            ).format(rigid=self._summary.get("rigid", 0), rigid_axes=self._summary.get("rigid_axes", 0),
+                     force=force_count, force_axes=force_axes, constant_axes=6 * force_count - force_axes,
+                     start=start, end=start + int(state.frame_count) - 1))
         target = ", ".join(parts) if parts else iface_("nothing")
         self.report({"INFO"}, iface_("Re-captured deformation for {target}").format(target=target))
         return self._end_timer(context, {"FINISHED"})
@@ -2621,7 +2731,7 @@ class SOLVER_OT_ClearAllDeformations(Operator):
     def poll(cls, context):
         # Disabled while a capture/bake is in flight, and (the "nothing to
         # clear" case) when no cache exists across the active groups.
-        if is_bake_running() or is_capture_running() or is_pin_capture_running() or bone_capture_active():
+        if is_bake_running() or is_capture_running() or is_pin_capture_running() or (bone_capture_active() or active_joint_capture() is not None):
             return False
         # The static predicate checks ownership only for existing PC2 files
         # or in-memory arrays. Clear revalidates the caches when it runs.

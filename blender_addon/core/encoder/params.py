@@ -1155,25 +1155,54 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         )
         scene_params = _encode_scene_params(context, state, fps)
         group_params = _encode_group_params(context, groups, state, fps, start_frame)
-        pin_config = _encode_pin_config(context, groups, state, fps, start_frame)
-        ordered_pair_ids = []
-        cross_stitch = _encode_cross_stitch(context, groups, ordered_pair_ids)
-        from .bones import encode_bones_steps, sample_prepared_bones_steps
+        from . import captured_pdrd_motion, pdrd_animation, pdrd_reference
+        from .bones import (finish_transport_bones, has_sampled_bone_motion, prepare_transport_bones,
+                            sample_prepared_bones_steps, sample_transport_bone_frame)
         cone_restoring_joint_ids = set()
         mmd_automatic_channels = []
         options = dict(cone_restoring_joint_ids=cone_restoring_joint_ids,
                        mmd_automatic_channels=mmd_automatic_channels)
-        if bone_motion is None:
-            bone_data = yield from encode_bones_steps(context, state, fps, start_frame, **options)
+        shared_reference_frames = pdrd_reference.has_reference_inputs(groups)
+        bone_plan = prepare_transport_bones(context, state, fps, start_frame, **options) if shared_reference_frames else None
+        bone_data = bone_motion.consume(context, state, bone_plan) if shared_reference_frames and bone_motion else None
+        sample_bone_frame = None
+        if shared_reference_frames and bone_data is None and bone_plan is not None:
+            _, _, scales, anchors, roots = bone_plan
+            if has_sampled_bone_motion(anchors, roots):
+                def sample_bone_frame(frame):
+                    context.view_layer.update()
+                    sample_transport_bone_frame(scales, anchors.values(), roots, frame - start_frame, fps, frame)
+        cached_drives = captured_pdrd_motion.materialize(context, groups)
+        if cached_drives is not None:
+            animation_channels, object_springs, reference_frames = cached_drives
+            if sample_bone_frame is not None:
+                sample_bone_frame = None
         else:
-            from .bones import prepare_transport_bones
-            fresh = prepare_transport_bones(context, state, fps, start_frame, **options)
-            bone_data = bone_motion.consume(context, state, fresh)
-            if bone_data is None and fresh is not None:
-                bone_data = yield from sample_prepared_bones_steps(context, state, fps, start_frame, fresh)
-                record = getattr(bone_motion, "record", None)
-                if record is not None:
-                    record(bone_data)
+            reference_frames = {}
+            object_springs = {}
+            animation_channels = yield from pdrd_animation.sample_animation_channels_steps(
+                context, groups, start_frame, int(state.frame_count),
+                world_scaling=float(scene_params["world-scaling"]), spring_output=object_springs,
+                reference_output=reference_frames, sample_frame=sample_bone_frame,
+            )
+        from . import pdrd_force
+        object_forces = pdrd_force.encode(
+            groups, start_frame, scene, int(state.frame_count), depsgraph=context.evaluated_depsgraph_get())
+        pin_config = _encode_pin_config(context, groups, state, fps, start_frame)
+        ordered_pair_ids = []
+        cross_stitch = _encode_cross_stitch(context, groups, ordered_pair_ids)
+        if not shared_reference_frames:
+            bone_plan = prepare_transport_bones(context, state, fps, start_frame, **options)
+            if bone_motion is not None:
+                bone_data = bone_motion.consume(context, state, bone_plan)
+        if bone_data is None and bone_plan is not None:
+            if sample_bone_frame is not None:
+                bone_data = finish_transport_bones(bone_plan)
+            else:
+                bone_data = yield from sample_prepared_bones_steps(context, state, fps, start_frame, bone_plan)
+            record = getattr(bone_motion, "record", None)
+            if record is not None:
+                record(bone_data)
         joint_curve_owners = _active_restoring_joint_owners(bone_data)
         multipliers = {bone.ppf_bone_physics.joint_uuid: float(bone.ppf_bone_physics.angular_restoring_multiplier)
                        for arm in scene.objects if arm.type == 'ARMATURE'
@@ -1239,6 +1268,16 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         "group": group_params,
         "pin_config": pin_config,
     }
+    if object_forces:
+        result[pdrd_force.KEY] = object_forces
+    if animation_channels:
+        result[pdrd_animation.CHANNELS_KEY] = animation_channels
+    if object_springs:
+        result[pdrd_animation.SPRING_KEY] = object_springs
+    if reference_frames:
+        result[pdrd_reference.KEY] = reference_frames
+    if animation_channels or object_springs or reference_frames:
+        result[pdrd_animation.WORLD_SCALING_KEY] = float(scene_params["world-scaling"])
     if cross_stitch:
         result["cross_stitch"] = cross_stitch
     if dyn_param:

@@ -68,16 +68,58 @@ pub(crate) fn fit_body(positions:&[f32],rest:&[[f32;3]],list:&[u32],
         if !finite_vector(&x)||!finite_vector(&y) {return Err("nonfinite actual/rest geometry".into());}
         xx.push(x);yy.push(y);
     }
+    fit_points(&xx, &yy, count)
+}
+
+/// Bound only after fit_body validates the complete native body. Object-motion
+/// membership and the centered rest geometry are immutable within a launch.
+pub(crate) struct BoundBody {
+    vertices: Vec<usize>,
+    rest: Vec<Vector3<f64>>,
+    xyz_len: usize,
+}
+
+impl BoundBody {
+    pub(crate) fn from_validated(
+        xyz_len: usize,
+        members: impl IntoIterator<Item = (usize, Vector3<f64>)>,
+    ) -> Self {
+        let (vertices, rest) = members.into_iter().unzip();
+        Self { vertices, rest, xyz_len }
+    }
+
+    pub(crate) fn measure(&self, positions: &[f32]) -> Result<GeometryPose, String> {
+        if positions.len() != self.xyz_len {
+            return Err("invalid actual geometry count/xyz namespace".into());
+        }
+        let mut points = Vec::with_capacity(self.vertices.len());
+        for &vertex in &self.vertices {
+            let at = 3 * vertex;
+            let x = Vector3::new(
+                f64::from(positions[at]),
+                f64::from(positions[at + 1]),
+                f64::from(positions[at + 2]),
+            );
+            if !finite_vector(&x) {
+                return Err("nonfinite actual/rest geometry".into());
+            }
+            points.push(x);
+        }
+        fit_points(&points, &self.rest, self.vertices.len() as u32)
+    }
+}
+
+fn fit_points(xx: &[Vector3<f64>], yy: &[Vector3<f64>], count: u32) -> Result<GeometryPose, String> {
     // Anchor-relative mean avoids summing large world offsets. Retain f64.
     let (ax,ay)=(xx[0],yy[0]);let mut sx=Vector3::zeros();let mut sy=Vector3::zeros();
-    for (x,y) in xx.iter().zip(&yy) {
+    for (x,y) in xx.iter().zip(yy) {
         sx+=x-ax;sy+=y-ay;
         if !finite_vector(&sx)||!finite_vector(&sy) {return Err("geometry mean sum overflow".into());}
     }
     let mx=ax+sx/f64::from(count);let my=ay+sy/f64::from(count);
     if !finite_vector(&mx)||!finite_vector(&my) {return Err("nonfinite geometry mean".into());}
     let mut cov=Matrix3::zeros();let mut gx=Matrix3::zeros();let mut gy=Matrix3::zeros();let mut radius=0.0_f64;
-    for (x,y) in xx.iter().zip(&yy) {
+    for (x,y) in xx.iter().zip(yy) {
         let xc=x-mx;let yc=y-my;
         cov+=yc*xc.transpose();gx+=xc*xc.transpose();gy+=yc*yc.transpose();radius=radius.max(y.norm());
         if !finite_matrix(&cov)||!finite_matrix(&gx)||!finite_matrix(&gy)||!radius.is_finite() {return Err("geometry covariance sum overflow".into());}
@@ -99,7 +141,7 @@ pub(crate) fn fit_body(positions:&[f32],rest:&[[f32;3]],list:&[u32],
     let q=UnitQuaternion::from_rotation_matrix(&nalgebra::Rotation3::from_matrix_unchecked(r));let q=q.quaternion();let quaternion=[q.w,q.i,q.j,q.k];
     if !quaternion.iter().all(|v|v.is_finite()) || (quaternion.iter().map(|v|v*v).sum::<f64>()-1.0).abs()>1e-6 {return Err("invalid actual geometry quaternion".into());}
     let mut max_component_residual=0.0_f64;
-    for (x,y) in xx.iter().zip(&yy) {
+    for (x,y) in xx.iter().zip(yy) {
         let residual=x-(center+r*y);
         if !finite_vector(&residual) {return Err("geometry reconstruction overflow".into());}
         max_component_residual=max_component_residual.max(residual.iter().map(|v|v.abs()).fold(0.0,f64::max));

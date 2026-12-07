@@ -2390,7 +2390,7 @@ mod tests {
         for dim in [7usize, 257, 1025] {
             let root = View {
                 targets: targets.handle(), count: 1, bodies: 1, base: (dim - 6) as u32,
-                dim: dim as u32, constraint_domain: ConstraintDomain::default(),
+                dim: dim as u32, constraint_domain: ConstraintDomain::default(), object_motion: None,
             };
             let mut residual = Buffer::<f32>::none();
             let mut original = Buffer::<f32>::none();
@@ -7155,18 +7155,26 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     // Experimental mixed-joint resident stride one. A fresh device stop per
     // solve uses the fixed projected-seed scale; speculative z is auxiliary on stop.
     // Root projection in this path is opt-in until its A/B tests complete.
+    // Keep animation excluded from the general rigid optimization admission.
+    // This opt-in only reaches the stride-one block-Jacobi recurrence, where
+    // every existing root projection also dispatches the frozen animation Q.
+    let resident_motion = roots.and_then(|root| root.object_motion).is_some_and(|view| view.resident_bj)
+        && requested_mode == 0 && !coalesce_mixed && joints.soft.is_none()
+        && rigid.body_inverse.is_none() && rigid.body_host_tree.is_none() && rigid.body_factor.is_none()
+        && scalar_debug.is_none() && !group_debug && !true_residual_diagnostics
+        && !true_residual_capture_stop && lanczos_solve_id.is_none() && animation_request.is_none();
     let resident_root = roots.is_some()
         && (auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_ROOT").is_some_and(|x| x == "1"));
-    let resident_joint = !fused_joint_product && (auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_PCG").is_some_and(|x| x == "1"))
+    let resident_joint = !fused_joint_product && (resident_motion || auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_PCG").is_some_and(|x| x == "1"))
         && input == RigidSolveInput::NewtonForce
-        && resident_without_hard
+        && (resident_without_hard || resident_motion)
         && bodies > 0
         && !arithmetic_active
-        && joints.count != 0
+        && (joints.count != 0 || resident_motion)
         && joints.can_encode_krylov()
         && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32
         && !reduction.map.needs_projection()
-        && (roots.is_none() || resident_root)
+        && (roots.is_none() || resident_root || resident_motion)
         && lock.is_none()
         && !reduction.staged.reduced_schwarz.active()
         && failure_capture_dir.is_none()
@@ -7200,6 +7208,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
         };
         let mut prefix_continues = true;
         ::log::info!("pcg.joint.resident_stride1 active roots={}", roots.is_some());
+        if resident_motion { ::log::info!("PPF_OBJECT_MOTION_RESIDENT_PCG active=true stride=1 true_residual=true"); }
         if resident_root { eprintln!("PPF_JOINT_RESIDENT_ROOT active=true batch8=false"); }
         let global_initial = [err0];
         let initial = if global_l1 { &global_initial[..] } else { &rigid.group_initial[..] };
@@ -7276,7 +7285,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     op.encode_apply(encoder, rigid.xv.handle(), rigid.mxv.handle(),
                         work.row_absolute.handle(), work.row_curvature.handle())?;
                 }
-                reduction.encode_restrict(encoder, rigid.mxv.handle(), applied, allow_gather)?;
+                // The scalar animation route's restrict() uses the staged
+                // restriction choice directly even outside the safe_hot domain.
+                reduction.encode_restrict(encoder, rigid.mxv.handle(), applied, allow_gather || resident_motion)?;
                 joints.encode_krylov(encoder, direction, applied, row_parallel)?;
                 if let Some(root) = roots { root.encode_project(encoder, applied)?; }
                 terms.encode_fill(encoder, direction, applied, dim)?;
@@ -7364,7 +7375,15 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         seam_arena_count: 0,
                     },
                     dim as u32,
-                )
+                )?;
+                if resident_motion {
+                    // Match scalar PCG's end-of-iteration projection for the
+                    // new direction as well as its next product's input Q.
+                    // The direction is scratch after a stop and is reseeded
+                    // if the ensuing true residual check rejects convergence.
+                    if let Some(root) = roots { root.encode_project(encoder, direction)?; }
+                }
+                Ok(())
             };
             // Only record warm interior iterations. The captured iteration
             // index only serves the cap comparison. The true cap is handled

@@ -3065,12 +3065,30 @@ class EffectRunner:
         with self._collision_lock:
             expected = self._collision_expected
             body_expected = self._body_expected
+        from .module import get_cbor2
+        authored = get_cbor2().loads(param)["payload"] if param else {}
+        past_modes = (authored.get("pdrd-animation-channels", {}), authored.get("pdrd-object-force-v1", {}))
+        springs = authored.get("pdrd-object-spring-v1", {})
+        object_motion = any(past_modes) or bool(springs)
+        reference_motion = bool(authored.get("pdrd-reference-frames-v1")) or any(
+            row.get("reference_body_uuid") for mode in (*past_modes, springs) for row in mode.values())
+        needs_identity = expected is not None or body_expected is not None
         previous_upload = ""
-        if expected is not None or body_expected is not None:
+        if object_motion or needs_identity:
             before, alive = self._call_owned(backend.query, {}, project, self._chunk_size)
-            if not alive or "upload_id" not in before or not isinstance(before["upload_id"], str):
-                collision_receipt.fail("server cannot identify the pre-upload session")
-            previous_upload = before["upload_id"]
+            if object_motion and (not alive or before.get("pdrd_object_motion_v1") is not True):
+                raise RuntimeError(
+                    "This solver server does not support PDRD object drives. "
+                    "Connect to an updated server or choose Normal mode."
+                )
+            if springs and before.get("pdrd_object_spring_v1") is not True:
+                raise RuntimeError("This solver server does not support PDRD Keyframe Spring.")
+            if reference_motion and before.get("pdrd_reference_motion_v1") is not True:
+                raise RuntimeError("This solver server does not support moving PDRD drive references.")
+            if needs_identity:
+                if not alive or "upload_id" not in before or not isinstance(before["upload_id"], str):
+                    collision_receipt.fail("server cannot identify the pre-upload session")
+                previous_upload = before["upload_id"]
         if not self._collision_current(ticket):
             return
 

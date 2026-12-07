@@ -786,6 +786,8 @@ static LAUNCH: [Launch; id::COUNT] = [
     launch_body_factor_apply,
     launch_joint_pcg_batch8_factor_fault,
     launch_aabb_refit_merge_three,
+    launch_object_motion_project,
+    launch_object_motion_add_particular,
 ];
 
 // ===========================================================================

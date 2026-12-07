@@ -5,6 +5,8 @@ struct CurveStaging {
     vertex_prop:Buffer<crate::data::VertexProp>,face_prop:Buffer<crate::data::FaceProp>,edge_prop:Buffer<crate::data::EdgeProp>,
     vertex_param:Buffer<crate::data::VertexParam>,face_param:Buffer<crate::data::FaceParam>,edge_param:Buffer<crate::data::EdgeParam>,
     margin:Buffer<f32>,refused:ppf_cts_compute::ReadbackBuffer<u32>,
+    bodies:Buffer<RootTargetGpu>,midpoint:Buffer<f32>,
+    reject_probe: Option<Box<super::contact::Contact>>,
 }
 impl Roots {
     pub fn rotating(&self)->bool {self.transaction.as_ref().is_some_and(RootState::rotating)}
@@ -113,23 +115,37 @@ pub unsafe fn control_boundary<D:Device>(device:&mut D,data:&crate::data::DataSe
 /// False asks the outer advance wrapper to restore uncommitted trial state and
 /// solve a smaller freshly sampled physical step. Nothing is committed here.
 pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,state:&mut super::state::SolverState,
-    attempt:&Attempt,mesh:super::contact::MeshRefs,windows:super::contact::Windows,param:*const crate::data::ParamSet)->super::scene::FatalResult<bool> {
-    use crate::joint_root_motion_curve::{point_envelope,inflated_offset,upward_f32};
-    let tx=state.roots.transaction.as_ref().unwrap();
+    attempt:Option<&Attempt>,animation:Option<&super::object_motion::Certified>,
+    mesh:super::contact::MeshRefs,windows:super::contact::Windows,param:*const crate::data::ParamSet)->super::scene::FatalResult<bool> {
+    use crate::joint_root_motion_curve::point_envelope;
     let mut moving=false;
-    for (&body,&end) in attempt.body_indices.iter().zip(&attempt.target) {
-        if tx.root_pose(body,attempt.start_s).map_err(fault)?.rotation_world_wxyz!=end.rotation_world_wxyz {moving=true;}
+    if let Some(attempt)=attempt {
+        let tx=state.roots.transaction.as_ref().unwrap();
+        for (&body,&end) in attempt.body_indices.iter().zip(&attempt.target) {
+            if tx.root_pose(body,attempt.start_s).map_err(fault)?.rotation_world_wxyz!=end.rotation_world_wxyz {moving=true;}
+        }
     }
-    if !moving {return Ok(true);}
+    if !moving && animation.is_none() {return Ok(true);}
+    if animation.is_some() && (state.floor.host().iter().any(|f|f.kinematic)
+        || state.sphere.host().iter().any(|s|s.kinematic)) {
+        return Err(super::scene::Fatal::invariant(
+            "PDRD_OBJECT_ANIMATION: prescribed analytic colliders lack a shared swept curve certificate"));
+    }
     if state.sphere.host().iter().any(|s|s.bowl && !s.kinematic) {
         return Err(super::scene::Fatal::invariant("ROOT_MOTION_NATIVE_CAPABILITY: rotating root clipped bowl curve CCD is not installed"));
     }
-    state.positions.download(device)?;state.eval_x.download(device)?;
+    if moving && animation.is_none() {
+        state.positions.download(device)?;
+        state.eval_x.download(device)?;
+    }
     let start=state.positions.host();let end=state.eval_x.host();
     let vertices=state.sizes.vertices;
     let list=super::scene::slice(&data.pdrd_vert_list);let rest=super::scene::slice(&data.pdrd_rest_centered);
     let mut margin=vec![0.0_f64;vertices];let mut owner=vec![None;vertices];
-    for (&body,_) in attempt.body_indices.iter().zip(&attempt.target) {
+    let mut bodies=if moving {state.roots.records.clone()} else {Vec::new()};
+    if let Some(attempt)=attempt.filter(|_| moving) {
+    let tx=state.roots.transaction.as_ref().unwrap();
+    for &body in &attempt.body_indices {
         let (p0,d)=tx.curve_frame(body,attempt.start_s).map_err(fault)?;
         let (p1,_)=tx.curve_frame(body,attempt.end_s).map_err(fault)?;
         let (first,count)=state.roots.spans[body as usize];
@@ -142,6 +158,53 @@ pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
             margin[v]=point_envelope(p0,p1,local,x0,x1).map_err(fault)?;
         }
     }
+    }
+    if let Some(animation)=animation {
+        for (body, first, count, margins) in &animation.margins {
+            bodies.push(RootTargetGpu{body:*body,enabled:1,list_start:*first,list_count:*count,..Default::default()});
+            for &(vertex,value) in margins {
+                margin[vertex]=value;
+                owner[vertex]=Some(*body);
+            }
+        }
+    }
+    let x0=state.positions.handle();
+    let x1=state.eval_x.handle();
+    if sweep_curve_chords(device,data,state,mesh,windows,param,&margin,&owner,&bodies,&[(x0,x1)])? {
+        return Ok(true);
+    }
+    static REFINE_OBJECT_CURVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*REFINE_OBJECT_CURVE.get_or_init(|| std::env::var_os("PPF_OBJECT_MOTION_CURVE_REFINEMENT").is_some_and(|v|v=="1")) {
+        return Ok(false);
+    }
+    // A rejected full chord is inconclusive, since its curve envelope is
+    // constant over the step. Certify two synchronized half chords before
+    // requesting a new Newton solve. Full-root motion keeps its existing gate.
+    let Some(animation)=animation.filter(|_| attempt.is_none_or(|a| a.body_indices.is_empty())) else {
+        return Ok(false);
+    };
+    let began=std::time::Instant::now();
+    // Exposing a ReadbackBuffer handle invalidates its host mirror, including
+    // when a sweep passes it to a read-only kernel.
+    state.positions.download(device)?;
+    state.eval_x.download(device)?;
+    let Some(split)=state.object_motion.subdivide(animation,state.positions.host(),state.eval_x.host()) else {
+        return Ok(false);
+    };
+    let staging=&mut state.roots.curve.midpoint;
+    staging.size(device,split.midpoint.len(),AllocLabel("roots.curve.midpoint"))?;
+    staging.write(device,0,&split.midpoint)?;
+    let xm=staging.handle();
+    let clear=sweep_curve_chords(device,data,state,mesh,windows,param,&split.margins,&owner,&bodies,&[(x0,xm),(xm,x1)])?;
+    super::log::mark("advance","object_curve_subdivision",began.elapsed());
+    if clear { super::log::message!("PDRD_OBJECT_ANIMATION_CURVE_REFINED start={:.17e}",(*param).time); }
+    Ok(clear)
+}
+
+unsafe fn sweep_curve_chords<D:Device>(device:&mut D,data:&crate::data::DataSet,state:&mut super::state::SolverState,
+    mesh:super::contact::MeshRefs,windows:super::contact::Windows,param:*const crate::data::ParamSet,
+    margin:&[f64],owner:&[Option<u32>],bodies:&[RootTargetGpu],chords:&[(Handle,Handle)])->super::scene::FatalResult<bool> {
+    use crate::joint_root_motion_curve::{inflated_offset,upward_f32};
     let mut vp=state.prop_vertex.host().to_vec();let mut fp=state.prop_face.host().to_vec();let mut ep=state.prop_edge.host().to_vec();
     let original_v=state.param_vertex.host();let original_f=state.param_face.host();let original_e=state.param_edge.host();
     let max_offset=original_v.iter().map(|p|f64::from(p.offset)).chain(original_f.iter().map(|p|f64::from(p.offset))).chain(original_e.iter().map(|p|f64::from(p.offset)))
@@ -176,28 +239,106 @@ pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
         buffer.size(device,rows.len(),AllocLabel(label))?;if !rows.is_empty(){buffer.write(device,0,rows)?;}Ok(())
     }
     let curve=&mut state.roots.curve;
+    upload(device,&mut curve.bodies,bodies,"roots.curve.bodies")?;
     upload(device,&mut curve.vertex_prop,&vp,"roots.curve.vertex.prop")?;upload(device,&mut curve.face_prop,&fp,"roots.curve.face.prop")?;upload(device,&mut curve.edge_prop,&ep,"roots.curve.edge.prop")?;
     upload(device,&mut curve.vertex_param,&vparams,"roots.curve.vertex.param")?;upload(device,&mut curve.face_param,&fparams,"roots.curve.face.param")?;upload(device,&mut curve.edge_param,&eparams,"roots.curve.edge.param")?;
-    let margins=margin.into_iter().map(upward_f32).collect::<crate::joint_root_motion_wire::RootResult<Vec<_>>>().map_err(fault)?;
+    let margins=margin.iter().copied().map(upward_f32).collect::<crate::joint_root_motion_wire::RootResult<Vec<_>>>().map_err(fault)?;
     upload(device,&mut curve.margin,&margins,"roots.curve.margin")?;
     let mut shadow=mesh;shadow.vertex_prop=curve.vertex_prop.handle();shadow.face_prop=curve.face_prop.handle();shadow.edge_prop=curve.edge_prop.handle();
     shadow.vertex_param=curve.vertex_param.handle();shadow.face_param=curve.face_param.handle();shadow.edge_param=curve.edge_param.handle();
-    shadow.covered_point_edges = false;
+    // Keep the incoming topology certificate. Shadow materials change the
+    // query bounds, but a standalone visitor excludes certified face-adjacent
+    // edges before consulting either primitive's property or material.
+    // The line search still checks the exact trees, CSR extent and backend entry.
     let mut curve_param=std::ptr::read(param);curve_param.line_search_max_t=1.0;
-    if !(*param).disable_contact {
-        let contact=state.contact.as_mut().ok_or_else(||super::scene::Fatal::invariant("ROOT_MOTION_NATIVE_CAPABILITY: curve contact layer absent"))?;
-        contact.refresh_leaves(device,data,shadow,state.positions.handle(),state.eval_x.handle(),1.0,windows)?;
-        let filter=contact.line_search(device,data,shadow,&curve_param,state.positions.handle(),state.eval_x.handle(),windows)?;
-        if filter.overlapping_start().is_some() || filter.time_of_impact()<1.0 {return Ok(false);}
-    }
     let count=data.pdrd_vert_list.size;
     curve.refused.size(device,count as usize,AllocLabel("roots.curve.analytic.refused"))?;
-    let args=super::kernels::RootCurveAnalyticArgs {targets:state.roots.targets.handle(),list:state.rigid_staged.vert_list.handle(),x0:state.positions.handle(),x1:state.eval_x.handle(),margin:curve.margin.handle(),
-        spheres:state.sphere.handle(),sphere_count:state.sphere.len() as u32,floors:state.floor.handle(),floor_count:state.floor.len() as u32,
-        refused:curve.refused.handle(),roots:state.roots.targets.len() as u32,vertices:vertices as u32,count,seam_arena_count:0};
-    device.launch("roots.curve.analytic",&args,count)?;
-    curve.refused.download(device)?;
-    Ok(curve.refused.host().iter().all(|&r|r==0))
+    for (chord, &(x0,x1)) in chords.iter().enumerate() {
+        if !(*param).disable_contact {
+            let contact=state.contact.as_mut().ok_or_else(||super::scene::Fatal::invariant("ROOT_MOTION_NATIVE_CAPABILITY: curve contact layer absent"))?;
+            contact.refresh_leaves(device,data,shadow,x0,x1,1.0,windows)?;
+            let filter=contact.line_search(device,data,shadow,&curve_param,x0,x1,windows)?;
+            if filter.overlapping_start().is_some() || filter.time_of_impact()<1.0 {
+                if curve_reject_probe_enabled() {
+                    let overlap = filter.overlapping_start();
+                    // A collider sweep reuses these record types with a separate
+                    // index space, so its pair cannot be mapped by these props.
+                    let body_pair = overlap.filter(|_| data.constraint.mesh.vertex.size == 0)
+                        .and_then(|hit| Some((
+                            vp.get(hit.elements.0 as usize)?.pdrd_body_index,
+                            vp.get(hit.elements.1 as usize)?.pdrd_body_index,
+                        )));
+                    let query = contact.curve_reject_query(device, filter.time_of_impact());
+                    let query_owner = query.as_ref().ok().and_then(|entry| {
+                        let (kind, slot) = (*entry)?;
+                        let vertex = match kind {
+                            "vertex-space" if data.constraint.mesh.vertex.size == 0 => slot,
+                            "edge-space" => *edges.get(2 * slot)? as usize,
+                            _ => return None,
+                        };
+                        Some((vp.get(vertex)?.pdrd_body_index, *owner.get(vertex)?))
+                    });
+                    let straight = curve_straight_contact_probe(
+                        &mut curve.reject_probe, device, data, mesh, windows, &curve_param, x0, x1,
+                    );
+                    super::log::message!(
+                        "PPF_CURVE_REJECT_PROBE start={:.17e} dt={:.9e} chord={}/{} branch=mesh toi={:.9e} overlap={:?} pdrd_bodies_1based={:?} query={:?} query_owner_1based_and_curve_body_0based={:?} straight_mesh={:?}",
+                        curve_param.time, curve_param.dt, chord + 1, chords.len(), filter.time_of_impact(),
+                        overlap, body_pair, query, query_owner, straight,
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        let args=super::kernels::RootCurveAnalyticArgs {targets:curve.bodies.handle(),list:state.rigid_staged.vert_list.handle(),x0,x1,margin:curve.margin.handle(),
+            spheres:state.sphere.handle(),sphere_count:state.sphere.len() as u32,floors:state.floor.handle(),floor_count:state.floor.len() as u32,
+            refused:curve.refused.handle(),roots:bodies.len() as u32,vertices:state.sizes.vertices as u32,count,seam_arena_count:0};
+        device.launch("roots.curve.analytic",&args,count)?;
+        curve.refused.download(device)?;
+        if let Some(index) = curve.refused.host().iter().position(|&r| r != 0) {
+            if curve_reject_probe_enabled() {
+                let vertex = super::scene::slice(&data.pdrd_vert_list)[index] as usize;
+                super::log::message!(
+                    "PPF_CURVE_REJECT_PROBE start={:.17e} dt={:.9e} chord={}/{} branch=analytic vertex={} pdrd_body_1based={:?} margin={:?} active_floor_count={} active_sphere_count={}",
+                    curve_param.time, curve_param.dt, chord + 1, chords.len(), vertex,
+                    vp.get(vertex).map(|p| p.pdrd_body_index), margin.get(vertex),
+                    state.floor.host().iter().filter(|f| !f.kinematic).count(),
+                    state.sphere.host().iter().filter(|s| !s.kinematic).count(),
+                );
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn curve_reject_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PPF_OBJECT_MOTION_CURVE_REJECT_PROBE")
+        .is_some_and(|value| value == "1"))
+}
+
+/// Reuse the solved endpoints and original mesh materials in a separate
+/// contact instance. The probe owns its BVHs, reduction, and overlap scratch.
+/// Its result only enters the diagnostic log.
+unsafe fn curve_straight_contact_probe<D: Device>(
+    scratch: &mut Option<Box<super::contact::Contact>>,
+    device: &mut D,
+    data: &crate::data::DataSet,
+    mesh: super::contact::MeshRefs,
+    windows: super::contact::Windows,
+    param: &crate::data::ParamSet,
+    x0: Handle,
+    x1: Handle,
+) -> super::scene::FatalResult<super::ccd::Filter> {
+    if scratch.is_none() {
+        let mut contact = Box::new(super::contact::Contact::allocate(device, data)?);
+        contact.rebuild_trees(device, data, mesh, x0, windows)?;
+        *scratch = Some(contact);
+    }
+    let contact = scratch.as_mut().unwrap();
+    contact.refresh_leaves(device, data, mesh, x0, x1, 1.0, windows)?;
+    contact.line_search(device, data, mesh, param, x0, x1, windows)
 }
 
 impl Roots {

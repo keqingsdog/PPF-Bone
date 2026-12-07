@@ -1120,6 +1120,50 @@ to the body and reconstructs its surface from that transform, so the body
 stays exactly rigid by construction rather than through a stiff penalty.
 :::
 
+### Per-object motion
+
+Select a PDRD group, then select a body in its assigned-object list. The
+**Motion Mode** row below the list controls that body.
+
+| Mode | Behavior |
+| --- | --- |
+| **Normal Rigid Body** | Gravity, contacts, and the body's existing constraints determine its motion. This is the default for existing and newly assigned bodies. |
+| **Force Drive** | Set the signed X, Y, and Z components of a force in newtons and a torque in newton-metres. The start and end frames are inclusive. The force acts through the centre of mass. Contact and inertia determine the resulting speed. |
+| **Forced Keyframes** | Insert keys on individual Location or Euler Rotation channels. The body follows those channels during the solve. Its remaining degrees of freedom respond to forces and contacts. |
+| **Keyframe Spring** | Pull keyed translation and Euler rotation channels toward their authored targets with spring forces and torque. Contacts and inertia can displace the body from its target. |
+
+Choose **Local** for a motor mounted on the body. Its axis turns with the
+body. Choose **World** for a force with a fixed direction in the scene.
+Choose **Reference** to express the load along a selected object's or bone's axes.
+The straight viewport arrow shows the force direction and the curved arrow
+shows the signed torque direction. Both show the authored pose during editing.
+For example, on a wheel with a local Y axle, set only Y torque and leave
+all three force components at zero. An opposing load can slow or stall it.
+Key individual force or torque components to vary the load within the
+configured frame window. Unkeyed components keep their configured values
+throughout that window.
+
+For forced keyframes and keyframe springs, key the intended Location or Euler
+Rotation channels individually. Export supports all six Euler orders. An
+object parent's frame requires uniform positive scale and no shear. A moving
+object parent must also be selected as the drive reference. Bake
+discontinuous or modifier-driven motion curves to continuous keys before
+export. A scene with Forced Keyframes must start from its first frame. A scene
+with Keyframe Springs can resume from a compatible checkpoint. For active
+rotational springs, the checkpoint must contain the matching spring program
+and its accepted continuous angle history.
+
+#### 刚体驱动与参考坐标
+
+刚体形状由默认求解算法处理。旧场景可继续打开，原先保存的「刚体形变保护」开关值不再影响求解。
+
+在 PDRD 组的对象列表中选中刚体，然后在列表下方选择「运动模式」。正常刚体是默认模式。第四种「关键帧弹簧」仅对已打键的位置和欧拉旋转通道施加力或扭矩，允许碰撞和惯性使刚体偏离目标。需要刚体严格跟随已打键通道时，选用「强制关键帧」。
+
+- **自身 / 世界轴**　关键帧弹簧的局部轴跟随受驱刚体当前姿态。选世界轴时，留空参考物体就使用世界轴，有参考时则使用参考轴。选择参考后，两种轴空间的目标零点都随参考移动。力驱动可选局部、世界或参考轴。
+- **物体 / 骨骼参考**　关键帧弹簧、强制关键帧和力驱动都可选参考物体。选骨架后还可指定某根骨骼。普通物体和普通骨骼按 Blender 求值后的姿态采样。参与求解的 PDRD 刚体或物理骨骼使用求解中的姿态，其他参与求解的变形网格使用首帧物体坐标。
+- **弹簧系数**　平移刚度用 N/m，平移阻尼用 N·s/m，角刚度用 N·m/rad，角阻尼用 N·m·s/rad。各项可填 0。参考仅提供坐标，驱动不会向参考体施加等量反力或反扭矩。
+- **一键捕获**　「重新捕获所有变形」可合并采样驱动、参考轨迹和所启用的骨骼运动。来源可验证时，传输和参数更新复用捕获数据。只改刚度或阻尼时直接更新参数即可。修改参考动画会触发重新采样。 Blender 已允许执行并成功求值的复杂 Python 驱动也可随一键捕获采样，并在当前会话复用手动捕获的轨迹。修改驱动表达式、变量、父级、关键帧或采样范围会使旧轨迹失效。若 Python 读取的外部文件或进程状态发生变化，请重新点击捕获。传输时自动补算的复杂驱动轨迹不会替代手动捕获。
+
 ### Hinge Joints
 
 A PDRD body can be turned into a **hinge**: its position is pinned and its

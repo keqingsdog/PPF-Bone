@@ -301,12 +301,18 @@ template <unsigned N>
     const Vec3f t0 = static_x[fc[0]];
     const Vec3f t1 = static_x[fc[1]];
     const Vec3f t2 = static_x[fc[2]];
-    const Vec3f c =
-        proximity::point_triangle_distance_coeff_unclassified<float, float>(
-            p, t0, t1, t2);
-    const Vec3f separation = c[0] * (p - t0).cast<float>() +
-                             c[1] * (p - t1).cast<float>() +
-                             c[2] * (p - t2).cast<float>();
+    Vec3f separation;
+    bool interior;
+    const Vec3f c = proximity::point_triangle_distance_choice<float, float, true>(
+        p, t0, t1, t2, separation, interior);
+    // For a face contact use the perpendicular separation already measured
+    // by feature selection. Reconstructing it from distant triangle corners
+    // can add a spurious tangential component to the contact force.
+    if (!interior) {
+        separation = c[0] * (p - t0).cast<float>() +
+                     c[1] * (p - t1).cast<float>() +
+                     c[2] * (p - t2).cast<float>();
+    }
     const VertexParam vparam =
         vertex_param[vertex_prop[vertex_index].param_index];
     const FaceParam fparam =
@@ -316,7 +322,9 @@ template <unsigned N>
     const float friction = combine_friction_values(
         vparam.friction, fparam.friction, friction_mode);
     const float reach = ghat + offset;
-    if (!(separation.squaredNorm() < reach * reach)) {
+    // An unrepresentable interior separation must reach embed_collision's
+    // invalid-distance check; it cannot establish that the pair is far apart.
+    if (separation.squaredNorm() >= reach * reach) {
         return false;
     }
     unsigned index[1];
@@ -466,12 +474,18 @@ template <unsigned N>
     const Vec3f t0 = x[fc[0]];
     const Vec3f t1 = x[fc[1]];
     const Vec3f t2 = x[fc[2]];
-    const Vec3f c =
-        proximity::point_triangle_distance_coeff_unclassified<float, float>(
-            y, t0, t1, t2);
-    const Vec3f separation = c[0] * (t0 - y).cast<float>() +
-                             c[1] * (t1 - y).cast<float>() +
-                             c[2] * (t2 - y).cast<float>();
+    Vec3f separation;
+    bool interior;
+    const Vec3f c = proximity::point_triangle_distance_choice<float, float, true>(
+        y, t0, t1, t2, separation, interior);
+    // The moving primitive is the triangle in this orientation.
+    if (interior) {
+        separation = -separation;
+    } else {
+        separation = c[0] * (t0 - y).cast<float>() +
+                     c[1] * (t1 - y).cast<float>() +
+                     c[2] * (t2 - y).cast<float>();
+    }
     const FaceParam fparam = face_param[face_prop[face_index].param_index];
     const VertexParam vparam =
         static_vertex_param[static_vertex_prop[vertex_index].param_index];
@@ -480,7 +494,7 @@ template <unsigned N>
     const float friction = combine_friction_values(
         fparam.friction, vparam.friction, friction_mode);
     const float reach = ghat + offset;
-    if (!(separation.squaredNorm() < reach * reach)) {
+    if (separation.squaredNorm() >= reach * reach) {
         return false;
     }
     unsigned index[3];

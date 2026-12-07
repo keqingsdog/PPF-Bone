@@ -32,7 +32,11 @@ impl DomainTracker {
  }
 }
 #[derive(Clone,Copy)]
-pub struct View {pub targets:Handle,pub count:u32,pub bodies:u32,pub base:u32,pub dim:u32,pub constraint_domain:ConstraintDomain}
+pub struct View {
+    pub targets:Handle,pub count:u32,pub bodies:u32,pub base:u32,pub dim:u32,
+    pub constraint_domain:ConstraintDomain,
+    pub(super) object_motion:Option<super::object_motion::View>,
+}
 #[derive(Default)]
 pub struct Roots {
     pub transaction:Option<RootState>,
@@ -177,7 +181,8 @@ impl Roots {
         let constraint_domain=self.domain_tracker.observe(&self.records);
         if self.targets.len()==0 || !self.active(){return None;}
         Some(View{targets:self.targets.handle(),count:self.targets.len() as u32,
-            bodies:map.n_bodies as u32,base:map.body_base as u32,dim:map.dim as u32,constraint_domain})
+            bodies:map.n_bodies as u32,base:map.body_base as u32,dim:map.dim as u32,constraint_domain,
+            object_motion:None})
     }
     /// Override only implicit target rows INSIDE the native solve, immediately
     /// after every compute_target rebuild. No curr/prev/accepted buffer writes.
@@ -190,26 +195,48 @@ impl Roots {
     }
 }
 impl View {
+    pub(super) fn add_object_motion(view:Option<Self>, map:&super::rigid_map::RigidMap,
+        object_motion:Option<super::object_motion::View>)->Option<Self> {
+        let Some(object_motion)=object_motion else{return view;};
+        let mut view=view.unwrap_or(Self{targets:Handle::NONE,count:0,bodies:map.n_bodies as u32,
+            base:map.body_base as u32,dim:map.dim as u32,constraint_domain:ConstraintDomain::default(),
+            object_motion:None});
+        view.constraint_domain=ConstraintDomain::default();
+        view.object_motion=Some(object_motion);
+        Some(view)
+    }
     /// Encode the same homogeneous root projection inside an ordered region.
     pub unsafe fn encode_project(&self,encoder:&mut dyn Encoder,vector:Handle)->Result<(),Fault> {
-        let args=RootProjectArgs{targets:self.targets,vector,base:self.base,dim:self.dim,
-            count:self.count,seam_arena_count:0};
-        encoder.elements(&args,self.count)
+        if self.count!=0 {
+            let args=RootProjectArgs{targets:self.targets,vector,base:self.base,dim:self.dim,
+                count:self.count,seam_arena_count:0};
+            encoder.elements(&args,self.count)?;
+        }
+        if let Some(motion)=self.object_motion {motion.encode_project(encoder,vector,self.base,self.dim)?;}
+        Ok(())
     }
     /// Q v; used on every reduced homogeneous vector and both sides Q A Q.
     pub unsafe fn project<D:Device>(&self,device:&mut D,vector:Handle)->Result<(),Fault> {
-        let args=RootProjectArgs{targets:self.targets,vector,base:self.base,dim:self.dim,
-            count:self.count,seam_arena_count:0};
-        device.launch("roots.project",&args,self.count)?;Ok(())
+        if self.count!=0 {
+            let args=RootProjectArgs{targets:self.targets,vector,base:self.base,dim:self.dim,
+                count:self.count,seam_arena_count:0};
+            device.launch("roots.project",&args,self.count)?;
+        }
+        if let Some(motion)=self.object_motion {motion.project(device,vector,self.base,self.dim)?;}
+        Ok(())
     }
     /// Set root rows of the AFFINE direction to (anchor+x)-target. The native
     /// position_step subtracts this direction, matching the dx_seed convention.
     /// All other
     /// reduced rows stay untouched. Apply A*p before projecting its output.
     pub unsafe fn particular<D:Device>(&self,device:&mut D,state:Handle,vector:Handle)->Result<(),Fault> {
-        let args=RootParticularArgs{targets:self.targets,state,vector,bodies:self.bodies,
-            base:self.base,dim:self.dim,count:self.count,seam_arena_count:0};
-        device.launch("roots.particular",&args,self.count)?;Ok(())
+        if self.count!=0 {
+            let args=RootParticularArgs{targets:self.targets,state,vector,bodies:self.bodies,
+                base:self.base,dim:self.dim,count:self.count,seam_arena_count:0};
+            device.launch("roots.particular",&args,self.count)?;
+        }
+        if let Some(motion)=self.object_motion {motion.particular(device,vector,self.base,self.dim)?;}
+        Ok(())
     }
 }
 

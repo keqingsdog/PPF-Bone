@@ -343,6 +343,9 @@ class FixedSession:
         }
         if self.fixed_scene is not None:
             keep_checkpoints = preserve_output and any(frame > 0 for frame in self.get.saved())
+            if keep_checkpoints and not _fresh_remote_build:
+                from ._pdrd_object_motion_ import validate_preserved
+                validate_preserved(self.fixed_scene, self.info.path)
             if keep_checkpoints and os.name == "nt":
                 from ._bone_trial_options import validate_preserved_mode
                 validate_preserved_mode(
@@ -1230,8 +1233,12 @@ class FixedSession:
                 session.step_frame()
         """
         self._require_held("update_params")
-        self._session.param._preserve_legacy_mesh_policy(self.info.path)
-        self._session.param.export(self.info.path)
+        params = self._session.param
+        # An old sealed checkpoint may contain an explicit true value.
+        # Preserve its parameter identity while using the upstream algorithm.
+        params.set("pdrd-shape-guard", self._param.get("pdrd-shape-guard"))
+        params._preserve_legacy_mesh_policy(self.info.path)
+        params.export(self.info.path)
         self._mark_inputs_updated()
         return self
 

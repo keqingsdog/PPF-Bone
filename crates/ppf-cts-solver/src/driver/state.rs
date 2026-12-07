@@ -721,6 +721,8 @@ pub struct SolverState {
     pub pose_measurement: super::pose_output::Buffers,
     pub hard: super::hard::Hard,
     pub roots: super::roots::Roots,
+    pub(super) object_motion: super::object_motion::Motion,
+    pub(super) object_force: super::object_force::ObjectForce,
     pub fem_roots:super::fem_roots::FemRoots,
     pub sizes: Sizes,
 
@@ -2251,7 +2253,14 @@ impl SolverState {
             stage_adjacency(device, &n.edge.face, &mut self.neighbor_edge_face_index,
                             &mut self.neighbor_edge_face_offset, "neighbor.edge_face")?;
             use super::contact::covered_point_edge;
-            let certify_covered_edges = device.info().backend == "host" && covered_point_edge::requested();
+            let certify_covered_edges = match device.info().backend {
+                "host" => covered_point_edge::requested(),
+                // The generated CUDA entry rejects the same nonempty CSR
+                // rows before pair admission, materials or ACCD.
+                "cuda" => std::env::var_os("PPF_CUDA_CCD_SKIP_COVERED_POINT_EDGE")
+                    .is_some_and(|value| value == "1"),
+                _ => false,
+            };
             self.covered_point_edges = certify_covered_edges
                 && crate::connected_collision::slices(&n.edge.face).ok().is_some_and(|(indices, offsets)| {
                     indices.len() == self.neighbor_edge_face_index.len()

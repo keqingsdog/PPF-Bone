@@ -2103,6 +2103,23 @@ impl Contact {
         Ok(filter)
     }
 
+    /// First query slot backing the completed CCD minimum, in vertex then edge space.
+    pub(super) fn curve_reject_query<D: Device>(
+        &mut self,
+        device: &mut D,
+        toi: f32,
+    ) -> Result<Option<(&'static str, usize)>, Fault> {
+        for (kind, times) in [("vertex-space", &mut self.toi_vertex), ("edge-space", &mut self.toi_edge)] {
+            if !times.is_empty() {
+                times.download(device)?;
+                if let Some(slot) = times.host().iter().position(|&time| time == toi) {
+                    return Ok(Some((kind, slot)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Zero both overlap slot arrays. Shared by the assembly and the line
     /// search, which read them under different decoders.
     ///

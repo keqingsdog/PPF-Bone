@@ -373,6 +373,16 @@ fn the_interior_height_retries_exactly_at_a_wider_scale() {
 }
 
 #[test]
+fn the_interior_height_handles_tiny_road_coordinates() {
+    if !have_compiler() {
+        eprintln!("SKIPPED: no C++ compiler on this host");
+        return;
+    }
+    let out = run_gate("vf_sliver_tiny_height");
+    assert!(out.contains("crossing toi="), "{out}");
+}
+
+#[test]
 fn pmx_joint_limits_and_world_space_gradient_agree() {
     if !have_compiler() {
         eprintln!("SKIPPED: no C++ compiler on this host");

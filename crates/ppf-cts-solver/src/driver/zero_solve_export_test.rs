@@ -44,7 +44,7 @@ fn run_case(root_enabled: bool, diagnostic: Option<&str>) {
     let target = crate::joint_root_motion_gpu::RootTargetGpu::sampled(0,
         crate::joint_root_motion_wire::RootPose { center_world_m: [0.;3], rotation_world_wxyz: [q.cos(),0.,0.,q.sin()] }, 0, 4).unwrap();
     let targets = buffer(&mut device, &[target]);
-    let root = root_enabled.then_some(RootView { targets: targets.handle(), count: 1, bodies: 1, base: 0, dim: 6, constraint_domain: ConstraintDomain::default() });
+    let root = root_enabled.then_some(RootView { targets: targets.handle(), count: 1, bodies: 1, base: 0, dim: 6, constraint_domain: ConstraintDomain::default(), object_motion: None });
     let mut joints = super::super::joints::Joints::default();
     let view = joints.view(states.handle(), &map, 0.01);
     let mut reduction = Reduction { map: &map, staged: &mut staged };

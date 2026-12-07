@@ -119,7 +119,8 @@ REM -Werror=attributes (Linux NVCC_FLAGS) is a GCC flag MSVC rejects (D8021), so
 REM not passed here; the Linux build and CI enforce that attribute check.
 set NVCC_DEFINES=-DWIN32 -DNDEBUG -D_WINDOWS -D_USRDLL -D__NVCC__ -DTHRUST_IGNORE_DEPRECATED_CPP_DIALECT -DCUB_IGNORE_DEPRECATED_CPP_DIALECT -DSHIPPED_ARCH_STR="\"!ARCH_LIST_STR!\""
 set NVCC_INCLUDES=-I"%KERNELGEN_DIR%" -I"%CPP_DIR%" -I"%KERNEL_DIR%"
-set NVCC_XCOMPILER=-Xcompiler "/EHsc /W0 /MD /O2"
+REM The generated include directives are UTF-8, including absolute paths.
+set NVCC_XCOMPILER=-Xcompiler "/EHsc /W0 /MD /O2 /utf-8 /wd4828"
 set NVCC_SUPPRESS=--diag-suppress=1222,2527,2529,2651,2653,2668,2669,2670,2671,2735,2737,2739,20012,20011,20014,177,940,1394
 
 set OBJ_DIR=%OUT_DIR%\obj
@@ -275,9 +276,11 @@ if !OBJ_COUNT! LSS 4 (
 )
 
 set DEVLINK_LOG=%OUT_DIR%\device-link.log
+set DEVLINK_JOBS=1
+if defined PPF_WIN_DEVICE_LINK_JOBS set "DEVLINK_JOBS=%PPF_WIN_DEVICE_LINK_JOBS%"
 REM Relative linker inputs avoid nvcc forwarding a spaced /DEF path unquoted.
 pushd "%OUT_DIR%"
-%NVCC% -shared -dlto -t 1 -Wno-deprecated-gpu-targets !GENCODE! -Xcompiler "/MD" -optf "link-objects.rsp" -lcudart -Xlinker "/DEF:backend-exports.def" -o "lib\libsimbackend_cuda.dll" > "!DEVLINK_LOG!" 2>&1
+%NVCC% -shared -dlto -t !DEVLINK_JOBS! -Wno-deprecated-gpu-targets !GENCODE! -Xcompiler "/MD" -optf "link-objects.rsp" -lcudart -Xlinker "/DEF:backend-exports.def" -o "lib\libsimbackend_cuda.dll" > "!DEVLINK_LOG!" 2>&1
 set DEVLINK_RC=!ERRORLEVEL!
 popd
 if exist "!DEVLINK_LOG!" (

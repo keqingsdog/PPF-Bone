@@ -22,6 +22,7 @@ def require_pcg_precision(scene, profile, child_env):
             'PCG_PRECISION_UNSUPPORTED: FP16 PCG has been retired; '
             'rebuild and run the scene from the beginning with FP32'
         )
+    return params
 
 
 def main(argv):

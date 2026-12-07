@@ -54,6 +54,24 @@ class ParamManager:
         self._time = 0.0
         self._dyn_param = {}
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # Old notebook/session snapshots carry their parameter schema inside
+        # the pickle. Retain the legacy field for sealed checkpoint export.
+        key = "pdrd-shape-guard"
+        entry = app_param().get(key)
+        if entry is None:
+            return
+        for attr in ("_param", "_default_param"):
+            holder = getattr(self, attr)
+            if key in holder.key_list():
+                continue
+            saved = holder.__getstate__()
+            updated = ParamHolder({**saved["default_param"], key: entry})
+            for name, value in saved["values"].items():
+                updated.set(name, value)
+            setattr(self, attr, updated)
+
     def copy(self) -> "ParamManager":
         """Copy the ParamManager object.
 
@@ -102,6 +120,8 @@ class ParamManager:
             raise ValueError("Mesh PCG acceptance is selected by the solver")
         if value is None:
             value = True
+        if key == "pdrd-shape-guard" and not isinstance(value, bool):
+            raise ValueError("pdrd-shape-guard requires a boolean value")
         # `_param.set` itself raises on missing key, so no separate
         # precheck is needed.
         self._param.set(key, value)
@@ -187,6 +207,8 @@ class ParamManager:
         """
         if key == "mesh-pcg-acceptance":
             raise ValueError("Mesh PCG acceptance is selected by the solver")
+        if key == "pdrd-shape-guard":
+            raise ValueError("pdrd-shape-guard is a fixed session parameter")
         _rust.scene_validate_param_key_exists(key in self._param.key_list(), key)
         scheduled = self._dyn_param.get(key)
         self._time = float(scheduled[-1][0]) if scheduled else 0.0

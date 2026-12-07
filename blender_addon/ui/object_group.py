@@ -224,6 +224,7 @@ class ObjectGroup(PropertyGroup):
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
     assigned_objects: CollectionProperty(type=AssignedObject, options=NOT_ANIMATABLE)  # pyright: ignore
+    sync_viewport_selection: BoolProperty(name="Sync Viewport Selection", description="Click a name to select; Ctrl toggles; Shift selects the range in group original order", default=False, options=NOT_ANIMATABLE)  # pyright: ignore
     assigned_objects_index: IntProperty(default=-1, options=NOT_ANIMATABLE)  # pyright: ignore  # Selected item in assigned objects list
     index: IntProperty(default=-1, options=NOT_ANIMATABLE)  # pyright: ignore  # Display index for UI
     uuid: StringProperty(default="", options=NOT_ANIMATABLE)  # pyright: ignore  # Unique identifier
@@ -641,7 +642,7 @@ class ObjectGroup(PropertyGroup):
         name="Friction",
         default=OBJECT_GROUP_DEFAULTS["friction"],
         min=0.0,
-        max=1.0,
+        max=100.0,
         precision=2,
         description="Friction coefficient",
     )  # pyright: ignore

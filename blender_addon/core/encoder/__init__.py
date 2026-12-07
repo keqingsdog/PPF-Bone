@@ -355,6 +355,8 @@ def upload_steps_active(steps):
 
 
 def cancel_upload_steps():
+    from . import captured_pdrd_motion
+    captured_pdrd_motion.discard_refresh()
     global _active_upload_steps
     steps, _active_upload_steps = _active_upload_steps, None
     if steps is not None:
@@ -443,10 +445,19 @@ def prepare_upload(
         # suspension re-evaluates the frame and fires external handlers.
         from .bones import _validate_static_pose_scales
         _validate_static_pose_scales(context, None, None, explicit_only=True)
+    from . import captured_bone_motion, captured_pdrd_motion
+    context.view_layer.update()
+    rigid_proof = captured_pdrd_motion.for_encode(context)
+    captured_bones = captured_bone_motion.for_transfer(context) if want_param and bone_motion is None else None
+    if captured_bones is not None:
+        bone_motion = captured_bones
     # One source-pose suspension covers preflight and both payloads.  The
     # nested encoder suspensions are no-ops until this outer scope exits.
     from contextlib import ExitStack
-    with transfer_author_transaction(context) as commit_notification:
+    with (captured_pdrd_motion.refresh_transaction(context),
+          captured_pdrd_motion.evaluating(rigid_proof),
+          captured_bone_motion.evaluating(captured_bones or bone_motion),
+          transfer_author_transaction(context) as commit_notification):
         # The mass transaction starts after follow has prepared geometry, but
         # exits only after playback restoration and the notification succeed.
         with ExitStack() as mass_scope:

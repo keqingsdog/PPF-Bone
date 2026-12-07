@@ -173,6 +173,8 @@ class SessionExport:
                 launcher_bytes = handle.read()
             with open(command_path, "wb") as handle:
                 handle.write(_product_launcher_bytes(launcher_bytes, product))
+        from ._pdrd_object_motion_ import require_command as require_object_motion
+        require_object_motion(fixed, command_path)
         return command_path
 
     def animation(

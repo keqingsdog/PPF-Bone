@@ -231,6 +231,8 @@ pub fn app_param() -> ParamHolder {
         "Ratio of tangential friction to normal friction for air drag/lift."));
     m.insert("line-search-max-t".into(), entry(1.25f64, "Extended Line Search Maximum Time",
         "Factor to extend TOI for CCD to avoid possible solver divergence."));
+    m.insert("pdrd-shape-guard".into(), entry(false, "Legacy PDRD Checkpoint Parameter",
+        "Retained for older saved sessions. The upstream rigid fit and contact rotation bound are automatic."));
     m.insert("constraint-ghat".into(), entry(1e-3f64, "Gap Distance for Boundary Conditions",
         "Gap distance to activate boundary condition barriers."));
     m.insert("constraint-tol".into(), entry(0.01f64, "Moving Constraint Minimum Gap Tolerance",

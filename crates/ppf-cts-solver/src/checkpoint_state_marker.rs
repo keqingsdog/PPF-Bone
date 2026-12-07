@@ -21,6 +21,8 @@ const GLOBAL_SAND_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_SAND_NATIVE_PCG
 const GLOBAL_PLANE_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_PLANE_NATIVE_PCG_V2";
 const PLASTIC_MARKER: &[u8] = b"PPF_PLASTIC_BOUND_V1";
 const PLASTIC_MAGIC: &[u8] = b"PPFPLS01";
+const SPRING_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_OBJECT_SPRING_V1";
+const SPRING_MAGIC: &[u8; 8] = b"PPFSPR01";
 // No new hard State-size policy: the existing loader is unbounded.
 // Explicit bounded callers may use decode_bounded.
 
@@ -47,6 +49,7 @@ pub struct DecodedState {
     pub payload: Vec<u8>,
     pub(crate) sand: Option<Vec<u8>>,
     pub(crate) plane: Option<Vec<u8>>,
+    pub(crate) spring: Option<Vec<u8>>,
     pub(crate) plastic_binding: Option<Option<(u64,String)>>,
 }
 
@@ -57,15 +60,17 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedState,String> {
     decode_bounded(bytes,u64::MAX-1)
 }
 pub fn decode_bounded(bytes:&[u8],limit:u64)->Result<DecodedState,String>{
-    decode_member(bytes, limit, true)
+    decode_member(bytes, limit, true, true)
 }
 
-fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool)->Result<DecodedState,String>{
+fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:bool)->Result<DecodedState,String>{
     let mut decoder=GzDecoder::new(bytes);
     let comment=decoder.header().and_then(|h|h.comment()).map(|b|b.to_vec());
     let bound=comment.as_deref()==Some(PLASTIC_MARKER);
+    let spring=comment.as_deref()==Some(SPRING_MARKER);
     let global_pcg = matches!(comment.as_deref(), Some(c) if c == GLOBAL_STATE_MARKER || c == GLOBAL_HISTORY_MARKER || c == GLOBAL_SAND_MARKER || c == GLOBAL_PLANE_MARKER);
     let (requirement, native_pcg)=match comment.as_deref(){
+        Some(c) if c==SPRING_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, false),
         Some(c) if c==GLOBAL_STATE_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, true),
         Some(c) if c==GLOBAL_HISTORY_MARKER => (HistoryRequirement::RequiredV1, true),
         Some(c) if c==GLOBAL_SAND_MARKER => (HistoryRequirement::RequiredSandV1, true),
@@ -90,6 +95,15 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool)->Result<Decod
         .map_err(|e|format!("CHECKPOINT_STATE_INVALID: gzip decode: {e}"))?;
     if payload.len() as u64 > limit {return Err("CHECKPOINT_STATE_INVALID: expanded state oversized".into());}
     if !decoder.into_inner().is_empty(){return Err("CHECKPOINT_STATE_INVALID: trailing or concatenated gzip bytes".into());}
+    if spring {
+        if !allow_spring { return Err("CHECKPOINT_SPRING_INVALID: nested envelope".into()); }
+        let (state, rows) = split_extension(&payload, SPRING_MAGIC)
+            .ok_or("CHECKPOINT_SPRING_INVALID: missing spring state")?;
+        let mut inner = decode_member(state, limit, true, false)?;
+        inner.spring = Some(rows.to_vec());
+        return Ok(inner);
+    }
+    if payload.starts_with(SPRING_MAGIC) {return Err("CHECKPOINT_SPRING_INVALID: missing spring marker".into());}
     if bound {
         if !allow_plastic_binding || !payload.starts_with(PLASTIC_MAGIC) || payload.len() < 81 {
             return Err("CHECKPOINT_PLASTIC_INVALID: invalid or nested envelope".into());
@@ -100,7 +114,7 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool)->Result<Decod
         if len==0 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("CHECKPOINT_PLASTIC_INVALID: digest or sidecar length".into());
         }
-        let mut inner=decode_member(&payload[80..],limit,false)?;
+        let mut inner=decode_member(&payload[80..],limit,false,false)?;
         inner.plastic_binding=Some(Some((len,hash.to_owned())));
         return Ok(inner);
     }
@@ -120,11 +134,21 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool)->Result<Decod
         } else {
             (None, Some(history.to_vec()))
         };
-        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, plastic_binding:None });
+        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, spring:None, plastic_binding:None });
     }
     if payload.starts_with(crate::checkpoint_sand::MAGIC) {return Err("CHECKPOINT_SAND_INVALID: missing sand marker".into());}
     if payload.starts_with(crate::checkpoint_plane_friction::MAGIC) {return Err("CHECKPOINT_PLANE_FRICTION_INVALID: missing plane marker".into());}
-    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,plastic_binding:None})
+    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,spring:None,plastic_binding:None})
+}
+
+pub(crate) fn bind_spring(state: Vec<u8>, block: Option<&[u8]>) -> Result<Vec<u8>,String> {
+    let Some(block) = block else { return Ok(state); };
+    let mut encoder = GzBuilder::new().comment(SPRING_MARKER).write(Vec::new(), Compression::default());
+    for part in [SPRING_MAGIC.as_slice(), &(state.len() as u64).to_le_bytes(),
+                 &(block.len() as u64).to_le_bytes(), &state, block] {
+        encoder.write_all(part).map_err(|e| e.to_string())?;
+    }
+    encoder.finish().map_err(|e| e.to_string())
 }
 
 fn split_extension<'a>(payload: &'a [u8], magic: &[u8; 8]) -> Option<(&'a [u8], &'a [u8])> {
@@ -255,6 +279,9 @@ pub fn select_immutable_bytes<'a>(existing:Option<&'a [u8]>,candidate:&'a [u8])-
             }
             if old.plane != new.plane {
                 return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different plane friction history".into());
+            }
+            if old.spring != new.spring {
+                return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different spring history".into());
             }
             if !binding_ok || old.payload!=new.payload || ((old.sand.is_some() || new.sand.is_some()) && old.sand!=new.sand) {return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different State, plastic binding or grain spin".into());}
             Ok(Cow::Borrowed(old_bytes))

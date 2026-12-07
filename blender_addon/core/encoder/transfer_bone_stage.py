@@ -79,7 +79,11 @@ def can_slice_bone_motion(context):
         _check_scene(context)
     except ValueError:
         return False
-    return not active()
+    from . import captured_pdrd_motion
+    from .pdrd_reference import has_reference_inputs
+    from ...models.groups import iterate_active_object_groups
+    return (not active() and captured_pdrd_motion.for_encode(context) is None
+            and not has_reference_inputs(iterate_active_object_groups(context.scene)))
 
 
 class SlicedBoneStage:

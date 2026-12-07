@@ -136,7 +136,9 @@ def verify_windows_launcher_bytes(actual, interpreter, helper, product_root, sce
     if not tail.endswith(b'\n'):
         return False
     flags = tail[:-1].split()
-    allowed = {b'--require-collision-filter-v1', b'--require-restoring-curves-v1'}
+    allowed = {b'--require-collision-filter-v1', b'--require-restoring-curves-v1',
+               b'--require-pdrd-object-animation-v1', b'--require-pdrd-object-force-v1',
+               b'--require-pdrd-object-spring-v1'}
     return len(flags) == len(set(flags)) and all(flag in allowed for flag in flags) and tail[:-1] == b''.join(b' ' + flag for flag in flags)
 
 
@@ -167,5 +169,7 @@ def verify_posix_launcher_bytes(actual, interpreter, helper, product_root, scene
     if not tail.endswith(b'\n'):
         return False
     flags = tail[:-1].split()
-    allowed = {b'--require-collision-filter-v1', b'--require-restoring-curves-v1'}
+    allowed = {b'--require-collision-filter-v1', b'--require-restoring-curves-v1',
+               b'--require-pdrd-object-animation-v1', b'--require-pdrd-object-force-v1',
+               b'--require-pdrd-object-spring-v1'}
     return len(flags) == len(set(flags)) and all(x in allowed for x in flags) and tail[:-1] == b''.join(b' '+x for x in flags)

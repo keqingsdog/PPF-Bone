@@ -1600,9 +1600,10 @@ class DYNAMICS_PT_Groups(Panel):
                 row.prop(group, "show_overlay_color")
                 if group.show_overlay_color:
                     row.prop(group, "color", text="")
+                box.prop(group, "sync_viewport_selection")
                 box.template_list(
                     "OBJECT_UL_AssignedObjectsList",
-                    "",
+                    group.uuid,
                     group,
                     "assigned_objects",
                     group,
@@ -1623,6 +1624,13 @@ class DYNAMICS_PT_Groups(Panel):
                     "object.remove_object_from_group", icon="REMOVE"
                 )
                 remove_op.group_index = actual_index
+
+                if group.object_type == "PDRD" and 0 <= group.assigned_objects_index < len(group.assigned_objects):
+                    motion_assigned = group.assigned_objects[group.assigned_objects_index]
+                    motion = box.column()
+                    motion.enabled = motion_assigned.included
+                    from .pdrd_force import draw_motion_mode
+                    draw_motion_mode(motion, motion_assigned)
 
                 # Second row: Bake Animation + Bake Single Frame
                 row = box.row()

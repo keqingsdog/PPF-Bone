@@ -82,7 +82,8 @@ def _busy(context) -> bool:
     the modal loop, which would grey the button right after a run + fetch,
     exactly when the user wants to export.
     """
-    if is_bake_running() or is_capture_running() or is_pin_capture_running():
+    from ...core.capture_origin import active_joint_capture
+    if active_joint_capture() is not None or is_bake_running() or is_capture_running() or is_pin_capture_running():
         return True
     return is_running(com.info.response)
 

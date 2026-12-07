@@ -4,6 +4,31 @@ import bpy
 from .frame_time import set_scene_frame
 
 
+_joint_owner = None
+
+
+def active_joint_capture():
+    return _joint_owner
+
+
+def claim_joint_capture(owner):
+    global _joint_owner
+    if _joint_owner is not None and _joint_owner is not owner:
+        raise RuntimeError("Another deformation capture is in progress")
+    _joint_owner = owner
+
+
+def release_joint_capture(owner):
+    global _joint_owner
+    if _joint_owner is owner:
+        _joint_owner = None
+
+
+def abort_joint_before_save():
+    if _joint_owner is not None:
+        _joint_owner.abort_for_save()
+
+
 def remember_origin(job, scene):
     from .uuid_registry import get_object_by_uuid
     entries = job.get('objects', job.get('entries', ()))
@@ -216,6 +241,34 @@ def cancel_capture_jobs(*, restore=True):
     from .encoder.captured_bone_motion import clear
     clear()
     errors = []
+    joint = active_joint_capture()
+    if joint is not None:
+        joint._capture_cancelled = True
+        if not restore:
+            joint.restored = True
+        operator = getattr(joint, '_timer_owner', None)
+        try:
+            if operator is not None and getattr(operator, '_joint_capture', None) is joint:
+                operator._cleanup_active(None)
+            else:
+                joint.close()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            try:
+                joint.close()
+            except Exception as exc:
+                errors.append(exc)
+            if operator is not None:
+                try:
+                    operator._end_timer(None, {"CANCELLED"})
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    detach_capture_timer(operator)
+                    if getattr(operator, '_joint_capture', None) is joint:
+                        operator._joint_capture = None
+                    operator._phase = None
     combined_seen = set()
     for module in (static_deform_ops, pin_capture_ops):
         job = module._capture_job

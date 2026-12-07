@@ -6,6 +6,7 @@ mod twist_overlay;
 // License: Apache v2.0
 
 mod args;
+mod object_motion_wire;
 mod restoring_mass_authority;
 mod restoring_curve_gpu;
 mod restoring_curve;
@@ -23,6 +24,7 @@ mod checkpoint_layout;
 mod checkpoint_commit;
 mod checkpoint_history;
 mod checkpoint_state_marker;
+mod checkpoint_object_spring;
 mod checkpoint_sand;
 mod checkpoint_plane_friction;
 mod checkpoint_values;
@@ -166,6 +168,23 @@ fn main() {
     let host_args:Vec<String>=std::env::args().skip(1).collect();
     // Read-only build capability: never opens a device or reads a scene.
     // Reject mixed flags before other pre-parser probes can consume them.
+    for (option, name) in [("--pdrd-object-animation-capability-json", "animation"),
+                           ("--pdrd-object-force-capability-json", "force"),
+                           ("--pdrd-object-spring-capability-json", "spring")] {
+        if host_args.len() == 1 && host_args[0] == option {
+            let mut capability = serde_json::json!({
+                "kind": format!("ppf.pdrd_object_{name}.capability"), "version": 1,
+                "required_feature": format!("pdrd_object_{name}_v1"),
+                "supported": cfg!(any(cuda_backend, feature="cpu"))
+            });
+            if name == "force" {
+                capability["supports_force_curves"] = capability["supported"].clone();
+            }
+            capability["supports_reference_body"] = capability["supported"].clone();
+            println!("{capability}");
+            return;
+        }
+    }
     if host_args.iter().any(|arg|arg=="--probe-fem-retry") {
         if host_args.len()!=1 {
             eprintln!("--probe-fem-retry must be used alone");
@@ -412,6 +431,9 @@ fn main() {
         restoring_backend_verified = true;
     }
     let sim_args = scene.args();
+    if program_args.require_pdrd_shape_guard || sim_args.pdrd_shape_guard {
+        info!("PDRD: using the upstream rigid fit and rotation bound for this legacy shape-guard input");
+    }
     let mut param = builder::make_param(&sim_args);
     let retry_request = AdaptiveCgRequest::from_env().unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
     let mixed_pcg = sim_args.pcg_precision != args::PcgPrecision::Fp32;
@@ -429,6 +451,18 @@ fn main() {
             program_args.output,
             ppf_cts_formats::files::DATASET
         )));
+        // A refused restore must leave the existing checkpoints and frame outputs intact.
+        let (keyed_bodies, _, spring_bodies) = object_motion_wire::load(
+            std::path::Path::new(&program_args.path),
+            program_args.require_pdrd_object_animation_v1,
+            program_args.require_pdrd_object_force_v1,
+            program_args.require_pdrd_object_spring_v1,
+            dataset.prop.pdrd_body.size as usize,
+        ).unwrap_or_else(|e| { eprintln!("PDRD_OBJECT_DRIVE_INVALID: {e}"); std::process::exit(2) });
+        if !keyed_bodies.is_empty() {
+            eprintln!("PDRD_OBJECT_DRIVE_RESUME: the checkpoint does not store the continuous Euler state; run this keyed scene from its first frame");
+            std::process::exit(2);
+        }
         // The dataset's rest shape (the `inv_rest*` matrices and rest angles)
         // is the build-time one, because the dataset is written once. A scene
         // whose rest shape creeps also writes it per frame, so overwrite those
@@ -480,7 +514,10 @@ fn main() {
         let state_requirement=decoded_state.requirement;
         // Consume exactly the State bytes whose gzip provenance was inspected.
         let mut backend = backend::Backend::load_state_payload(&program_args.output,&decoded_state.payload);
-        let required=mixed_pcg||state_requirement!=checkpoint_state_marker::HistoryRequirement::LegacyUnmarkedAmbiguous||scene.joint_input.is_some()||prepared_curves.is_some()||
+        backend.resume_spring = checkpoint_object_spring::restore(decoded_state.spring.as_deref(),
+            &spring_bodies, program_args.load, backend.state.time)
+            .unwrap_or_else(|e|{ eprintln!("{e}"); std::process::exit(2) });
+        let required=sim_args.pdrd_shape_guard||mixed_pcg||state_requirement!=checkpoint_state_marker::HistoryRequirement::LegacyUnmarkedAmbiguous||scene.joint_input.is_some()||prepared_curves.is_some()||
             [joint::JOINT_FILE,joint_root_motion_binding::ROOT_MOTION_FILE,soft_joint::FILE,cross_links::FILE,pmx_joints::FILE,connected_collision_native::CROSS_FILE].iter().any(|p|std::path::Path::new(&program_args.path).join(p).exists());
         let versioned_history=checkpoint_history::read_versioned(std::path::Path::new(&program_args.output),program_args.load,required)
             .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
@@ -554,7 +591,12 @@ fn main() {
         }
         // AUTO/initial frames are verified against fresh sealed authority, never
         // checkpoint deformation or plastic rest. No device is initialized here.
-        let authority=if required||history.is_some(){Some(fresh_authority_dataset(&mut scene))}else{None};
+        let authority = if required || history.is_some() || program_args.require_pdrd_object_force_v1
+            || program_args.require_pdrd_object_spring_v1 {
+            Some(fresh_authority_dataset(&mut scene))
+        } else {
+            None
+        };
         let installed_curves=prepared_curves.as_ref().map(|p|restoring_native::verify_and_pack(p,&scene,authority.as_ref().expect("rest authority"),std::path::Path::new(&program_args.path)))
             .transpose().unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let installed_curves=cross_links::merge_curves(scene.joint_input.as_ref(),installed_curves,&scene,authority.as_ref())

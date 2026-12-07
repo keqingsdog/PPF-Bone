@@ -1360,6 +1360,8 @@ class FixedScene:
         """
         from ._collision_filter_ import seal
         self._write_root_sidecar(path)
+        from ._pdrd_object_motion_ import write_sidecars as write_object_motion
+        write_object_motion(self, path)
         from ._fem_body_controls_ import write_sidecar as write_fem_control_sidecar
         write_fem_control_sidecar(self,path)
         from ._cross_links_ import write_sidecar as write_cross_links, FEATURE as CROSS_LINK_FEATURE

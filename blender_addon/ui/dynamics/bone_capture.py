@@ -121,7 +121,7 @@ class BoneSampling:
 class StandaloneBoneCapture:
     def __init__(self, context):
         from . import pin_capture_ops as pin, static_deform_ops as static
-        if is_active() or pin.is_pin_capture_running() or static.is_capture_running():
+        if origin.active_joint_capture() is not None or is_active() or pin.is_pin_capture_running() or static.is_capture_running():
             raise RuntimeError(iface_("Another deformation capture is in progress"))
         prepare_capture_authoring(context)
         from ...core.rigid_pose import _capture_native_channels
@@ -232,7 +232,7 @@ class SOLVER_OT_CaptureBoneMotion(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         from . import static_deform_ops as static, pin_capture_ops as pin
-        if not context.window or context.mode not in {"OBJECT", "POSE"} or is_active() or static.is_capture_running() or pin.is_pin_capture_running():
+        if not context.window or context.mode not in {"OBJECT", "POSE"} or origin.active_joint_capture() is not None or is_active() or static.is_capture_running() or pin.is_pin_capture_running():
             return False
         from ..solver import com, is_bake_running, is_running, _staged_encode_active
         return (not is_bake_running() and not _staged_encode_active() and not com.busy() and not is_running(com.info.response)
@@ -317,7 +317,7 @@ class SOLVER_OT_ClearBoneCapture(bpy.types.Operator):
         from ...core.encoder.captured_bone_motion import has_capture
         from ..solver import _staged_encode_active, com, is_bake_running, is_running
         from . import static_deform_ops as static, pin_capture_ops as pin
-        return (has_capture(context.scene) and not is_active()
+        return (has_capture(context.scene) and origin.active_joint_capture() is None and not is_active()
                 and not static.is_capture_running() and not pin.is_pin_capture_running()
                 and not _staged_encode_active() and not is_bake_running()
                 and not com.busy() and not is_running(com.info.response))

@@ -256,6 +256,7 @@ __all__ = [
 
 def register():
     """Register all classes and handlers"""
+    from . import pdrd_force
     group_ops.register()
     intersection_allowance_ops.register()
     bake_ops.register()
@@ -277,10 +278,13 @@ def register():
     panels.register()
     statistics.register()
     overlay.register()
+    pdrd_force.register()
 
 
 def unregister():
     """Unregister all classes and handlers"""
+    from . import pdrd_force
+    pdrd_force.unregister()
     overlay.unregister()
     statistics.unregister()
     panels.unregister()

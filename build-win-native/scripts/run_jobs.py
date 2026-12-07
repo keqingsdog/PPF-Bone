@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -43,7 +44,25 @@ def run(command: str) -> subprocess.CompletedProcess:
                           errors="replace")
 
 
+def read_jobs_file(path: str) -> str:
+    data = Path(path).read_bytes()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if os.name != "nt":
+            raise
+        # build-cuda.bat writes jobs with cmd.exe's console code page.
+        # The OEM page is the default when the build has no attached console.
+        import ctypes
+        code_page = ctypes.windll.kernel32.GetConsoleOutputCP()
+        if code_page in (0, 65001):
+            code_page = ctypes.windll.kernel32.GetOEMCP()
+        return data.decode(f"cp{code_page}")
+
+
 def main() -> int:
+    # Native tools can mix their own output encoding with the active console.
+    sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("jobs_file")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1,
@@ -51,16 +70,14 @@ def main() -> int:
     args = ap.parse_args()
 
     jobs: list[tuple[str, str]] = []
-    with open(args.jobs_file, encoding="utf-8") as handle:
-        for raw in handle:
-            line = raw.rstrip("\r\n")
-            if not line.strip():
-                continue
-            label, sep, command = line.partition("|")
-            if not sep or not command.strip():
-                print(f"ERROR: malformed job line (expected label|command): {line!r}")
-                return 2
-            jobs.append((label.strip(), command))
+    for line in read_jobs_file(args.jobs_file).splitlines():
+        if not line.strip():
+            continue
+        label, sep, command = line.partition("|")
+        if not sep or not command.strip():
+            print(f"ERROR: malformed job line (expected label|command): {line!r}")
+            return 2
+        jobs.append((label.strip(), command))
     if not jobs:
         print(f"ERROR: {args.jobs_file} holds no jobs")
         return 2

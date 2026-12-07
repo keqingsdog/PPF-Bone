@@ -140,6 +140,7 @@ mod plasticity;
 mod refusal;
 /// The PDRD reduced six-DOF solve's host orchestration.
 mod pdrd;
+mod pdrd_shape;
 mod anchored_flight;
 mod joints;
 mod restoring;
@@ -296,6 +297,11 @@ pub(crate) mod pose_output;
 mod hard;
 mod hard_snapshot;
 mod roots;
+mod object_motion;
+mod drive_reference;
+mod object_force;
+mod object_spring;
+mod object_motion_chart;
 mod rest_shape;
 /// The PDRD reduction's topology: which vertices a rigid body carries, and
 /// where every free vertex sits in the reduced vector.
@@ -1096,7 +1102,7 @@ pub unsafe extern "C" fn initialize(data: *const DataSet, param: *const ParamSet
 /// `result` must point at a writable `StepResult`.
 #[no_mangle]
 pub unsafe extern "C" fn advance(result: *mut StepResult) {
-    let _ = advance_entry(result, None);
+    let _ = advance_entry(result, None, false);
 }
 
 /// Opt-in step entry. `continuation` is zero for a new physical start and the
@@ -1108,9 +1114,14 @@ pub unsafe extern "C" fn advance_retry(
     continuation: u64,
     rejection_budget: u32,
 ) -> u64 {
-    advance_entry(result, Some((continuation, rejection_budget)))
+    advance_entry(result, Some((continuation, rejection_budget)), false)
 }
 
+pub(crate) unsafe fn advance_static_inputs(
+    result: &mut StepResult, retry: Option<(u64,u32)>,
+) -> u64 {
+    advance_entry(result, retry, true)
+}
 /// Capture the exact pre-override previous-position seed. Angular velocity
 /// seeds accumulate, so every candidate must restore these bytes before its
 /// h-specific overrides are applied.
@@ -1425,7 +1436,7 @@ unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:
     else {Ok(HostAdvanceOutcome::Refused(result))}
 }
 
-unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>) -> u64 {
+unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>, allow_contact_subdivision: bool) -> u64 {
     if result.is_null() {
         return 0;
     }
@@ -1483,11 +1494,8 @@ unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>) -> u
     // step loop calls one backend entry point at a time, so no other reference
     // to the scene's buffers is alive here.
     let outcome = match with_device(|device| {
-        if retry.is_some() {
-            step::advance_retry(device, &*dataset, param, state, skip_boundary, budget)
-        } else {
-            step::advance(device, &*dataset, param, state)
-        }
+        step::advance_standard(device, &*dataset, param, state,
+            retry.map(|_|(skip_boundary,budget)), allow_contact_subdivision)
     }) {
         Ok(outcome) => outcome,
         Err(fatal) => {
@@ -2402,6 +2410,46 @@ pub(crate) fn install_joints_from_rest(owned:&crate::joint::OwnedJointScene,seal
         drop(guard); fatal_exit(fatal);
     }
 }
+pub(crate) fn install_object_drives(
+    motion: &[crate::object_motion_wire::ObjectMotionBody],
+    forces: &[crate::object_motion_wire::ObjectForceBody],
+    springs: &[crate::object_motion_wire::ObjectSpringBody],
+    world_scaling: f32, initial: Option<&[f32]>,
+    material_bindings: &[crate::soft_pose_output::MaterialBinding],
+) -> FatalResult<()> {
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("object drive: poisoned solver"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("object drive before initialization"))?;
+    let view = require_scene("install_object_drives");
+    with_device(|device| unsafe {
+        object_motion::install_native(device, view.data(), state, motion, initial, material_bindings)?;
+        object_force::install_native(device, view.data(), state, forces, springs, world_scaling, initial, material_bindings)
+    })
+}
+
+pub(crate) use object_spring::SpringAngleRow;
+
+pub(crate) fn export_object_spring_angles() -> FatalResult<Option<(f64, Vec<SpringAngleRow>)>> {
+    let guard = SOLVER.lock().map_err(|_| Fatal::invariant("object drive: poisoned solver"))?;
+    let state = guard.as_ref().ok_or_else(|| Fatal::invariant("object drive checkpoint before initialization"))?;
+    Ok(state.object_force.springs.snapshot_angles())
+}
+
+pub(crate) fn import_object_spring_angles(
+    rows: Option<&[SpringAngleRow]>, time: f64, previous_time: f64,
+) -> FatalResult<()> {
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("object drive: poisoned solver"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("object drive restore before initialization"))?;
+    with_device(|device| {
+        if rows.is_some() && state.object_force.springs.angular_active() {
+            state.positions.download(device)?;
+            state.positions_prev.download(device)?;
+            state.object_force.springs.restore_angles(rows, state.positions.host(), state.positions_prev.host(), time, previous_time)
+        } else {
+            state.object_force.springs.restore_angles(rows, &[], &[], time, previous_time)
+        }
+    })
+}
+
 pub(crate) fn enable_mixed_pcg(precision: crate::args::PcgPrecision) -> FatalResult<()> {
     let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("mixed PCG install: poisoned solver"))?;
     let state = guard.as_mut().ok_or_else(|| Fatal::invariant("mixed PCG install before initialization"))?;

@@ -349,7 +349,10 @@ pub fn param_export_to_disk(
         // Use bool-only set for the defaults that don't already exist
         // is unnecessary here: every key from `holder.items()` already
         // lives in the underlying app_param() default set.
-        let _ = pm.set(&k, Some(pv));
+        let result = pm.set(&k, Some(pv));
+        if k == "pdrd-shape-guard" {
+            result.map_err(|error| PyValueError::new_err(error.to_string()))?;
+        }
     }
 
     if let Some(dyn_dict) = dyn_param {

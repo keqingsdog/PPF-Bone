@@ -10,20 +10,20 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 安装和使用
 
-**当前下载：** Blender 插件 **1.0.70**；Windows x64 求解器 **2026.11.30**。插件和求解器分别发版。
+**当前下载**　Blender 插件 **1.0.75**，Windows x64 求解器 **2026.12.07**。插件和求解器分别发版。
 
-1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.11.30/PPF-Bone-Windows-CPU-CUDA-2026.11.30.zip)，其中包含便携 Python。
-2. 下载 [Blender 插件 1.0.70 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.70/PPF-Bone-Blender-1.0.70.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向上一步解压后的文件夹。
+1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.07/PPF-Bone-Windows-CPU-CUDA-2026.12.07.zip)，其中包含便携 Python。
+2. 下载 [Blender 插件 1.0.75 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.75/PPF-Bone-Blender-1.0.75.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向解压得到的 `blender_runtime_g_d2` 文件夹。
 3. 配置骨骼代理和连接，传输场景并运行模拟，再获取结果和烘焙动画。
 
 本分支发布的预编译求解器仅支持 Windows x64，目前没有 Linux 或 macOS 的预编译求解器。
 
 ### 本次更新
 
-- 已传输的场景可用“更新远程参数”提交 CG 容差、已有 MMD 关节的角限位或弹簧等数值。服务复用已传几何重新构建，完成后点“运行”从头模拟。改过几何仍需完整传输。同一 Blender 会话里，重复传输可复用未改动的骨骼动作采样。[Blender 插件 1.0.70](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.70)
-- 在支持的世界缩放与步长范围内，新 MMD 会话的关节限位刚度按刚体质量、惯量和名义步长设上限，轻小刚体的动作可能更柔。一个 60 帧 MMD 场景在 CG 容差 0.01 下，CPU 原生求解由 474.6 秒降至 84.8 秒，CUDA 由 340.8 秒降至 35.8 秒。已有会话续算沿用原策略。[Windows 求解器 2026.11.30](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.30)
+- 每个 PDRD 刚体都可选择力驱动、强制关键帧或关键帧弹簧。推力和扭矩的六个分量可分别打键。强制模式只控制打键通道，弹簧模式通过刚度和阻尼追踪目标，受阻时允许偏离。驱动可参考物体或骨骼，曲线可与骨骼动画一键捕获。动力学组列表新增与视口双向同步选择的开关。[Blender 插件 1.0.75](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.75)
+- Windows CPU 和 CUDA 支持上述驱动。求解器采用上游刚体姿态拟合和接触时的转角限制，减轻复杂接触中的刚体拉长，并改进中间帧的刚体姿态插值。修正点与三角面内部接触时可能出现的额外切向力。[Windows 求解器 2026.12.07](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.07)
 
-[下载 2026.11.30 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.30.zip)。
+[下载 2026.12.07 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.07.zip)。
 
 ## English
 
@@ -33,20 +33,20 @@ In Blender, create rigid or soft proxies for individual bones, connect bone chai
 
 ### Installation and use
 
-**Current downloads:** Blender add-on **1.0.70** and Windows x64 solver **2026.11.30**. The add-on and solver have separate releases.
+**Current downloads:** Blender add-on **1.0.75** and Windows x64 solver **2026.12.07**. The add-on and solver have separate releases.
 
-1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.11.30/PPF-Bone-Windows-CPU-CUDA-2026.11.30.zip), which includes portable Python.
-2. Download the [Blender add-on 1.0.70 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.70/PPF-Bone-Blender-1.0.70.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the folder extracted in step 1.
+1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.07/PPF-Bone-Windows-CPU-CUDA-2026.12.07.zip), which includes portable Python.
+2. Download the [Blender add-on 1.0.75 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.75/PPF-Bone-Blender-1.0.75.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the extracted `blender_runtime_g_d2` folder.
 3. Configure bone proxies and connections, transfer the scene and run the simulation, then fetch the results and bake animation.
 
 Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Linux or macOS solver is provided by this fork.
 
 ### What's new
 
-- Use **Update Params on Remote** to change CG tolerance or an existing MMD joint’s angular limits or springs. The service rebuilds using the uploaded geometry. Choose **Run** to start a new simulation with the edited values. Geometry edits require a full transfer. Repeating a transfer in the same Blender session can reuse unchanged bone animation samples. [Blender add-on 1.0.70](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.70)
-- At supported world scales and time steps, new MMD sessions cap joint-limit stiffness using rigid-body mass, inertia and the nominal time step. Light bodies can move more freely at their limits. In one 60-frame MMD scene at CG tolerance 0.01, CPU solve time fell from 474.6 to 84.8 seconds and CUDA from 340.8 to 35.8 seconds. Existing sessions resume with their saved policy. [Windows solver 2026.11.30](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.30)
+- Each PDRD body can use Force Drive, Forced Keyframes or Keyframe Spring. Key force and torque on all six components individually. Forced Keyframes constrain only the keyed channels. Springs track the targets with stiffness and damping and can yield under load. Drives can reference objects or bones and share one capture pass with bone animation. Group lists can sync selection with the viewport in either direction. [Blender add-on 1.0.75](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.75)
+- The Windows CPU and CUDA solvers support these drive modes. The upstream rigid-pose fit and contact rotation limit reduce stretching in dense contact, and intermediate frames now interpolate rigid poses. The solver also corrects spurious tangential forces in point-to-triangle interior contact. [Windows solver 2026.12.07](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.07)
 
-[Download the 2026.11.30 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.30.zip).
+[Download the 2026.12.07 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.07.zip).
 
 ## License and attribution / 许可与署名
 

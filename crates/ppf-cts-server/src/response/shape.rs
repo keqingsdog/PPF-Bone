@@ -19,6 +19,10 @@ use ppf_cts_core::state::{Build, ServerState, Solver};
 pub fn base_map(state: &ServerState, config: &EngineConfig) -> Map<String, Value> {
     let mut m: Map<String, Value> = Map::new();
     m.insert("status".into(), Value::String(state.status_string().into()));
+    // Protocol support. Build verifies the selected device executable separately.
+    m.insert("pdrd_object_motion_v1".into(), Value::Bool(true));
+    m.insert("pdrd_object_spring_v1".into(), Value::Bool(true));
+    m.insert("pdrd_reference_motion_v1".into(), Value::Bool(true));
     m.insert("data".into(), Value::String(state.data_string().into()));
     m.insert("frame".into(), json!(state.frame));
     m.insert("sealed_target_frame".into(),json!(state.total_frames));

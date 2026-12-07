@@ -26,6 +26,9 @@ use std::time::Instant;
 #[path = "animation_work.rs"]
 pub(crate) mod animation_work;
 
+#[path = "backend_rigid_frame.rs"]
+mod rigid_frame;
+
 #[cfg(all(test,feature="cpu"))]
 #[path="backend_sampler_test.rs"]
 mod backend_sampler_test;
@@ -737,6 +740,10 @@ pub struct Backend {
     #[serde(skip)]
     pub(crate) sealed_initial:Option<Vec<f32>>,
     #[serde(skip)]
+    spring_program: Vec<crate::object_motion_wire::ObjectSpringBody>,
+    #[serde(skip)]
+    pub(crate) resume_spring: Option<crate::checkpoint_object_spring::Angles>,
+    #[serde(skip)]
     checkpoint_adaptive:Option<crate::driver::adaptive_controller::Controller>,
     #[serde(skip)]
     checkpoint_intervals: Option<crate::driver::adaptive_controller::PendingIntervals>,
@@ -979,7 +986,7 @@ impl Backend {
             "#v = {}, #f = {}, #tet = {}",
             mesh.mesh.mesh.vertex_count, num_face, num_tet
         );
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
@@ -1026,6 +1033,7 @@ impl Backend {
         let path_state=format!("{dirpath}/{}",ppf_cts_formats::files::state_filename(frame));
         let bytes=std::fs::read(&path_state).expect("checkpoint State read");
         let decoded=crate::checkpoint_state_marker::decode(&bytes).unwrap_or_else(|e|panic!("{e}"));
+        if decoded.spring.is_some(){panic!("CHECKPOINT_SPRING_INVALID: use validated spring resume path");}
         if decoded.sand.is_some(){panic!("CHECKPOINT_SAND_INVALID: use validated resume path for grain checkpoint");}
         if decoded.plane.is_some(){panic!("CHECKPOINT_PLANE_FRICTION_INVALID: use the validated plane checkpoint resume path");}
         if decoded.requirement.uses_recursive_mesh(){panic!("CHECKPOINT_MESH_PCG_INVALID: use validated mesh PCG resume path");}
@@ -1038,12 +1046,30 @@ impl Backend {
         let path_mesh=format!("{dirpath}/{}",ppf_cts_formats::files::MESHSET);
         let mesh=super::read(&super::read_gz(&path_mesh));
         let state=super::read(payload);
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
         use crate::driver::adaptive_controller::AdaptiveCgPolicy::{Disabled, Sticky};
         self.adaptive_cg_policy.unwrap_or_else(|| if adaptive_cg_retry_enabled() { Sticky } else { Disabled })
+    }
+
+    fn rigid_frame<'a>(
+        &'a self,
+        dataset: &'a DataSet,
+        alpha: f32,
+        inv_world: f32,
+    ) -> Option<rigid_frame::RigidFrame<'a>> {
+        if dataset.prop.pdrd_body.size == 0 {
+            return None;
+        }
+        rigid_frame::RigidFrame::new(
+            dataset.prop.vertex.as_slice(),
+            &self.state.prev_vertex,
+            &self.state.curr_vertex,
+            alpha,
+            inv_world,
+        )
     }
 
     /// Write `vert_<n>.bin`, `time_per_frame.out`, and
@@ -1056,8 +1082,10 @@ impl Backend {
     /// fps`), not at the variable, TOI-limited post-step time the solver
     /// happened to land on. The step that crossed this frame boundary ran
     /// from `t_prev` to `t_curr`, bracketing it, so the written vertex
-    /// positions are linearly interpolated between `prev_vertex` and
-    /// `curr_vertex` to `t_frame`. This keeps each output frame on the
+    /// positions are interpolated between `prev_vertex` and
+    /// `curr_vertex` to `t_frame`. PDRD bodies take the rotational arc and
+    /// the other unpinned vertices follow their linear interpolation.
+    /// This keeps each output frame on the
     /// scene's framerate base instead of drifting by up to one substep,
     /// which otherwise shows up as a sawtooth in relative frame time. For
     /// the rest pose (frame 0) the caller passes `t_prev == t_curr`, which
@@ -1214,6 +1242,7 @@ impl Backend {
             crate::driver::fem_control_output(t_frame,t_prev,t_curr).expect("FEM accepted segment output")
         }else{None};
         if let Some(controls)=&fem_control_output {for &(index,(f,p,c)) in &controls.pins {pin_at_frame.insert(index,(Vec3f::from(f.map(|x|x as f32)),Vec3f::from(p.map(|x|x as f32)),Vec3f::from(c.map(|x|x as f32))));}}
+        let rigid_frame = self.rigid_frame(dataset, alpha, inv_world);
 
         // Write visible vertices in chunks while retaining the exact full pose
         // for solver-side object statistics. Interior SOLID vertices are not
@@ -1246,14 +1275,19 @@ impl Backend {
                     }
                 }
                 None => {
-                    for k in 0..3 {
-                        let pf = f32::from(p[k]);
-                        let cf = f32::from(c[k]);
-                        output[k] = (pf + alpha * (cf - pf)) * inv_world;
-                        let pf64 = f64::from(p[k]);
-                        let cf64 = f64::from(c[k]);
-                        analysis_output[k] =
-                            (pf64 + alpha as f64 * (cf64 - pf64)) * inv_world as f64;
+                    if let Some(position) = rigid_frame.as_ref().and_then(|fit| fit.position(v)) {
+                        output = position.map(|value| value as f32);
+                        analysis_output = position;
+                    } else {
+                        for k in 0..3 {
+                            let pf = f32::from(p[k]);
+                            let cf = f32::from(c[k]);
+                            output[k] = (pf + alpha * (cf - pf)) * inv_world;
+                            let pf64 = f64::from(p[k]);
+                            let cf64 = f64::from(c[k]);
+                            analysis_output[k] =
+                                (pf64 + alpha as f64 * (cf64 - pf64)) * inv_world as f64;
+                        }
                     }
                 }
             }
@@ -1530,6 +1564,7 @@ impl Backend {
             crate::driver::fem_control_output(t_frame,t_prev,t_curr).expect("FEM accepted segment output")
         }else{None};
         if let Some(controls)=&fem_control_output {for &(index,(f,p,c)) in &controls.pins {pin_at_frame.insert(index,(Vec3f::from(f.map(|x|x as f32)),Vec3f::from(p.map(|x|x as f32)),Vec3f::from(c.map(|x|x as f32))));}}
+        let rigid_frame = self.rigid_frame(dataset, alpha, inv_world);
 
         // Write visible vertices in chunks while retaining the exact full pose
         // for solver-side object statistics. Interior SOLID vertices are not
@@ -1562,14 +1597,19 @@ impl Backend {
                     }
                 }
                 None => {
-                    for k in 0..3 {
-                        let pf = f32::from(p[k]);
-                        let cf = f32::from(c[k]);
-                        output[k] = (pf + alpha * (cf - pf)) * inv_world;
-                        let pf64 = f64::from(p[k]);
-                        let cf64 = f64::from(c[k]);
-                        analysis_output[k] =
-                            (pf64 + alpha as f64 * (cf64 - pf64)) * inv_world as f64;
+                    if let Some(position) = rigid_frame.as_ref().and_then(|fit| fit.position(v)) {
+                        output = position.map(|value| value as f32);
+                        analysis_output = position;
+                    } else {
+                        for k in 0..3 {
+                            let pf = f32::from(p[k]);
+                            let cf = f32::from(c[k]);
+                            output[k] = (pf + alpha * (cf - pf)) * inv_world;
+                            let pf64 = f64::from(p[k]);
+                            let cf64 = f64::from(c[k]);
+                            analysis_output[k] =
+                                (pf64 + alpha as f64 * (cf64 - pf64)) * inv_world as f64;
+                        }
                     }
                 }
             }
@@ -1695,6 +1735,17 @@ impl Backend {
         // Refresh actual device curr/prev/dynamic history, never a stale frame mirror.
         self.fetch_state(dataset,param);
         if self.state.time.to_bits()!=param.time.to_bits(){panic!("CHECKPOINT_CLOCK_INVALID: host/device accepted boundary differs");}
+        let spring = if self.spring_program.is_empty() {
+            None
+        } else {
+            let angles = crate::driver::export_object_spring_angles().unwrap_or_else(|e|panic!("{}",e.detail));
+            crate::checkpoint_object_spring::encode(&self.spring_program, self.state.curr_frame, self.state.time, angles)
+                .unwrap_or_else(|e|panic!("{e}"))
+        };
+        let bind_extensions = |encoded: &[u8], plastic: Option<&[u8]>| {
+            let inner = crate::checkpoint_state_marker::bind_plastic(encoded, plastic)?;
+            crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())
+        };
         let history=self.checkpoint_context.as_ref().map(|(scene_uuid,scene_inputs_sha256,param_bytes)|{
             let runtime=crate::driver::export_checkpoint(self.state.time).unwrap_or_else(|e|panic!("{}",e.detail));
             crate::checkpoint_history::History{kind:"ppf.bone_checkpoint_history".into(),version:1,
@@ -1773,7 +1824,7 @@ impl Backend {
                 } else {
                     crate::checkpoint_state_marker::encode_state(&self.state,true).expect("checkpoint State serialize")
                 };
-                crate::checkpoint_state_marker::bind_plastic(&encoded, plastic.as_deref()).expect("plastic binding")
+                bind_extensions(&encoded, plastic.as_deref()).expect("State extensions")
             } else { Vec::new() };
             if sand_mask.is_none() && output.join(files::state_filename(self.state.curr_frame)).exists(){
                 let old=crate::checkpoint_history::read_versioned(output,self.state.curr_frame,true).unwrap_or_else(|e|panic!("{e}")).expect("required history");
@@ -1849,7 +1900,7 @@ impl Backend {
                 let n=mask.len().checked_mul(3).expect("CHECKPOINT_SAND_INVALID: size overflow");
                 let omega=crate::driver::export_sand_checkpoint(n).unwrap_or_else(|e|panic!("{}",e.detail));
                 let sand=crate::checkpoint_sand::encode(output,&self.state,mask,&omega).unwrap_or_else(|e|panic!("{e}"));
-                state_bytes=crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_sand_state_policy(&self.state,&sand,native_pcg,global_pcg).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
+                state_bytes=bind_extensions(&crate::checkpoint_state_marker::encode_sand_state_policy(&self.state,&sand,native_pcg,global_pcg).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
                 let old=crate::checkpoint_history::read_versioned(output,self.state.curr_frame,true).unwrap_or_else(|e|panic!("{e}")).expect("required history");
                 let migration=match (&payload,&old) {
                     (crate::checkpoint_history::HistoryPayload::V2(next),crate::checkpoint_history::HistoryPayload::V1(prev)) =>
@@ -1930,7 +1981,7 @@ impl Backend {
                 let n=mask.len().checked_mul(3).expect("CHECKPOINT_SAND_INVALID: size overflow");
                 let omega=crate::driver::export_sand_checkpoint(n).unwrap_or_else(|e|panic!("{}",e.detail));
                 let sand=crate::checkpoint_sand::encode(output,&self.state,mask,&omega).unwrap_or_else(|e|panic!("{e}"));
-                state_bytes=crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_sand_state_policy(&self.state,&sand,native_pcg,global_pcg).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
+                state_bytes=bind_extensions(&crate::checkpoint_state_marker::encode_sand_state_policy(&self.state,&sand,native_pcg,global_pcg).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
             }
             crate::checkpoint_commit::publish(output,self.state.curr_frame,&state_bytes,&history_bytes,plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
             let saved_before_pruning=ppf_cts_core::datamodel::list_saved_states(output);
@@ -1955,7 +2006,7 @@ impl Backend {
         } else {
             crate::checkpoint_state_marker::encode_state(&self.state, false)
         }.expect("checkpoint State serialize");
-        let state=crate::checkpoint_state_marker::bind_plastic(&state,plastic.as_deref()).expect("plastic binding");
+        let state=bind_extensions(&state,plastic.as_deref()).expect("State extensions");
         crate::checkpoint_commit::publish_without_history(Path::new(&program_args.output),self.state.curr_frame,&state,plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
         super::remove_old_files(&program_args.output,files::PLASTIC_PREFIX,files::PLASTIC_SUFFIX,sim_args.keep_states,self.state.curr_frame);
         super::remove_old_files(
@@ -2210,6 +2261,30 @@ impl Backend {
             if let Some(owned)=soft_owned.as_ref() {
                 crate::driver::install_soft_joints_from_rest(owned,resuming).unwrap_or_else(|fatal|panic!("FEM joint install: {}",fatal.detail));
                 crate::soft_joint::write_receipt(std::path::Path::new(&program_args.output),owned,0,self.state.time,"INITIALIZED").expect("FEM joint receipt");
+            }
+            let (motion, forces, springs) = crate::object_motion_wire::load(
+                Path::new(&program_args.path), program_args.require_pdrd_object_animation_v1,
+                program_args.require_pdrd_object_force_v1, program_args.require_pdrd_object_spring_v1,
+                dataset.prop.pdrd_body.size as usize,
+            ).unwrap_or_else(|e| panic!("PDRD_OBJECT_DRIVE_INVALID: {e}"));
+            if !motion.is_empty() || !forces.is_empty() || !springs.is_empty() {
+                if program_args.load != 0 && (!motion.is_empty() || self.sealed_initial.is_none()) {
+                    panic!("PDRD_OBJECT_DRIVE_RESUME: saved rest frame or continuous Euler state unavailable; start this driven scene from its first frame");
+                }
+                let material_bindings = soft_owned.as_ref().map(crate::soft_pose_output::bindings_from_owned)
+                    .transpose().expect("object drive material reference bindings").unwrap_or_default();
+                crate::driver::install_object_drives(&motion, &forces, &springs, sim_args.world_scaling,
+                    self.sealed_initial.as_deref(), &material_bindings)
+                    .unwrap_or_else(|e| panic!("PDRD_OBJECT_DRIVE: {}", e.detail));
+                if program_args.load != 0 && !springs.is_empty() {
+                    crate::driver::import_object_spring_angles(
+                        self.resume_spring.as_ref().map(|s| s.rows.as_slice()),
+                        self.state.time, self.resume_spring.as_ref().map_or(0., |s| s.previous_time),
+                    ).unwrap_or_else(|e|panic!("CHECKPOINT_SPRING_INVALID: {}", e.detail));
+                }
+                if crate::checkpoint_object_spring::needs_history(&springs) {
+                    self.spring_program = springs;
+                }
             }
             if let Some(curves)=restoring {
                 if let Some(seal)=restoring_seal {seal.verify_unchanged(std::path::Path::new(&program_args.path)).unwrap_or_else(|e|panic!("restoring upload seal: {e}"));}
@@ -2517,7 +2592,11 @@ impl Backend {
         }
         animation_events.sort_unstable_by(f64::total_cmp);
         animation_events.dedup_by(|a, b| a.to_bits() == b.to_bits());
-        let animation_inputs_need_preparation = scene.has_time_sensitive_inputs() || collision_windows_enabled
+        let time_sensitive_inputs = scene.has_time_sensitive_inputs();
+        let static_contact_inputs = !time_sensitive_inputs && !collision_windows_enabled
+            && rest_shape_keyframes.is_empty() && !scene.has_material_animation()
+            && !crate::plastic_state::PlasticKinds::of(&dataset).any();
+        let animation_inputs_need_preparation = time_sensitive_inputs || collision_windows_enabled
             || !rest_shape_keyframes.is_empty() || material_keyframes.as_ref().is_some_and(|keys| !keys.is_empty());
         let mut animation_steps = AnimationStepPolicy::new();
         let mut eager_steps = EagerAnimationStepPolicy::default();
@@ -2707,7 +2786,7 @@ impl Backend {
                 .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
             let host_newton_root_retry=host_material_retry && rest_shape_keyframes.is_empty() && crate::driver::host_newton_root_scope(param.playback)
                 .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
-            let host_kinematics_retry=(scene.has_time_sensitive_inputs() || collision_windows_enabled)
+            let host_kinematics_retry=(time_sensitive_inputs || collision_windows_enabled)
                 && !host_fem_retry && !host_swing_retry && !host_material_retry
                 && crate::driver::host_kinematics_retry_scope(param.playback).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
             let host_domain_retry=host_fem_retry||host_swing_retry||host_material_retry||host_kinematics_retry;
@@ -2785,7 +2864,10 @@ impl Backend {
                 unsafe { crate::driver::advance_host_swing(continuation,remaining_rejections,retry_for_cg,prepared) }
             } else {
                 let mut result=StepResult::default();
-                let returned=if retry_for_cg {unsafe{advance_retry(&mut result,continuation,remaining_rejections)}}else{unsafe{advance(&mut result)};0};
+                let returned=if retry_for_cg && static_contact_inputs {
+                    unsafe {crate::driver::advance_static_inputs(&mut result,
+                        retry_for_cg.then_some((continuation,remaining_rejections)))}
+                }else if retry_for_cg {unsafe{advance_retry(&mut result,continuation,remaining_rejections)}}else{unsafe{advance(&mut result)};0};
                 if result.success(){Ok(crate::driver::HostAdvanceOutcome::Accepted(result))}
                 else if result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {Ok(crate::driver::HostAdvanceOutcome::PcgCap{result,continuation:returned,failed_dt:candidate_h})}
                 else {Ok(crate::driver::HostAdvanceOutcome::Refused(result))}
@@ -3502,7 +3584,7 @@ mod collision_checkpoint_save_tests {
                 _=>crate::checkpoint_layout::record(&dir),
             }
             let before=fs::read(&path).unwrap();let marker_before=fs::read(&marker).ok();
-            let args=ProgramArgs{twist_resume_mode:None,path:source.to_string_lossy().into_owned(),output:dir.to_string_lossy().into_owned(),load:0,require_collision_filter_v1:false,require_pcg_precision_v1:false,require_restoring_curves_v1:false,restoring_curves_mass_query:None,target_frame:None,resume_capability_json:false,async_output:false,mesh_pcg_acceptance:None};
+            let args=ProgramArgs{twist_resume_mode:None,path:source.to_string_lossy().into_owned(),output:dir.to_string_lossy().into_owned(),load:0,require_collision_filter_v1:false,require_pcg_precision_v1:false,require_restoring_curves_v1:false,restoring_curves_mass_query:None,target_frame:None,resume_capability_json:false,async_output:false,mesh_pcg_acceptance:None,require_pdrd_object_animation_v1:false,require_pdrd_object_force_v1:false,require_pdrd_object_spring_v1:false,require_pdrd_shape_guard:false};
             let mut param=crate::builder::make_param(&config.param);
             param.time=backend.state.time;
             let result=catch_unwind(AssertUnwindSafe(||backend.save_state(&args,&config.param,&dataset,&param)));

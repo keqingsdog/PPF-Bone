@@ -67,6 +67,8 @@ _READ_ONCE_REASON = (
 
 def is_sampled_path(data_path: str) -> bool:
     """Whether the encoder samples an active-action curve on *data_path*."""
+    if re.fullmatch(r"zozo_contact_solver\.object_group_\d+\.assigned_objects\[\d+\]\.pdrd_(force|torque)_vector", data_path):
+        return True
     match = _STATE_PROP.match(data_path)
     if match is not None:
         return match.group(1) in SAMPLED_STATE_PROPS

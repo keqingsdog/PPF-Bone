@@ -4,6 +4,15 @@
 # License: Apache v2.0
 # Fork modifications: register bone physics, author-follow and related extension features.
 
+bl_info = {
+    "name": "ZOZO's Contact Solver",
+    "author": "keqingsdog",
+    "version": (1, 0, 75),
+    "blender": (4, 2, 0),
+    "category": "Physics",
+}
+
+
 def _bootstrap_cbor2():
     """Load the bundled dependency without retaining a global search path."""
     import importlib
@@ -95,8 +104,9 @@ _deferred_timers: list = []
 @persistent
 def _abort_capture_before_save(*_args):
     """Save stable author state rather than a capture job's temporary state."""
-    from .core.capture_origin import abort_before_save, restore_sampling_cache_display
+    from .core.capture_origin import abort_before_save, abort_joint_before_save, restore_sampling_cache_display
     restore_sampling_cache_display()
+    abort_joint_before_save()
     from .core.encoder import cancel_upload_steps
     cancel_upload_steps()
     from .core.encoder.transfer_bone_stage import cancel as cancel_sliced

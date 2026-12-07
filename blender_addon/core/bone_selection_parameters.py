@@ -420,7 +420,7 @@ class PPF_SelectionParameters(bpy.types.PropertyGroup):
 
 def register():
     definitions={key:PPF_BonePhysics.__annotations__[key] for key in FIELDS}
-    definitions['friction']=FloatProperty(name='摩擦系数',default=.3,min=0.,max=1.,description='修改所选骨骼的接触摩擦；不同值显示活动骨骼值，输入后统一。关键帧请展开右侧按钮，使用活动骨骼真实材质字段',options=set())
+    definitions['friction']=FloatProperty(name='摩擦系数',default=.3,min=0.,max=100.,description='修改所选骨骼的接触摩擦；不同值显示活动骨骼值，输入后统一。关键帧请展开右侧按钮，使用活动骨骼真实材质字段',options=set())
     for key,definition in definitions.items():
         kwargs={k:v for k,v in definition.keywords.items() if k not in {'get','set','update','options'}}
         kwargs.update(get=_get(key,definition),set=_set(key,definition),options={'SKIP_SAVE'})

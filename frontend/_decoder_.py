@@ -490,6 +490,8 @@ class BlenderApp:
             raise ValueError("animation solver_mode is no longer supported")
         self._fixed_scene._solver_mode = solver_mode
         bone_receipt = param_decoder.apply_bones(self._fixed_scene)
+        from ._pdrd_object_motion_ import install as install_pdrd_object_motion
+        install_pdrd_object_motion(self._fixed_scene, param_decoder._data)
         self._report_progress(0.94, "Initializing session...")
         self._session = Session(
             self._name,

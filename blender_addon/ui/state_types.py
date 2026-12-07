@@ -11,6 +11,7 @@ from ..i18n.props import (  # pyright: ignore
     FloatProperty,
     FloatVectorProperty,
     IntProperty,
+    PointerProperty,
     StringProperty,
 )
 from bpy.types import PropertyGroup  # pyright: ignore
@@ -324,7 +325,7 @@ class InvisibleColliderItem(PropertyGroup):
         name="Friction",
         default=0.0,
         min=0.0,
-        max=1.0,
+        max=100.0,
         precision=2,
         description="Friction coefficient",
         options=NOT_ANIMATABLE,
@@ -611,6 +612,81 @@ class AssignedObject(PropertyGroup):
     velocity_keyframes_index: IntProperty(default=0, options=NOT_ANIMATABLE)  # pyright: ignore
     collision_windows: CollectionProperty(type=CollisionWindowEntry)  # pyright: ignore
     collision_windows_index: IntProperty(default=0, options=NOT_ANIMATABLE)  # pyright: ignore
+    pdrd_motion_mode: EnumProperty(
+        name="Motion Mode",
+        items=[
+            ("NORMAL", "Normal Rigid Body", "Simulate the body with the standard rigid-body controls"),
+            ("FORCE", "Force Drive", "Apply authored force and torque to this body"),
+            ("KEYFRAMED", "Forced Keyframes", "Drive only the object's keyed translation and Euler rotation channels"),
+            ("SPRING", "Keyframe Spring", "Pull keyed translation and Euler rotation channels toward their targets"),
+        ],
+        default="NORMAL",
+        update=_invalidate_overlay,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+
+    pdrd_motion_reference: PointerProperty(
+        name="Reference Object",
+        description="Use this object or one of its bones as the drive reference",
+        type=bpy.types.Object,
+        update=_invalidate_overlay,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_motion_reference_bone: StringProperty(
+        name="Reference Bone",
+        description="Leave blank to use the armature object's frame",
+        update=_invalidate_overlay,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_spring_axis_space: EnumProperty(
+        name="Spring Axes",
+        items=[
+            ("LOCAL", "Local", "Follow the body's current axes"),
+            ("WORLD", "World", "Use world axes or the selected reference body's axes"),
+        ],
+        default="LOCAL",
+        update=_invalidate_overlay,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_spring_linear_stiffness: FloatProperty(
+        name="Linear Stiffness (N/m)", default=100.0, min=0.0, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_spring_linear_damping: FloatProperty(
+        name="Linear Damping (N·s/m)", default=10.0, min=0.0, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_spring_angular_stiffness: FloatProperty(
+        name="Angular Stiffness (N·m/rad)", default=10.0, min=0.0, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_spring_angular_damping: FloatProperty(
+        name="Angular Damping (N·m·s/rad)", default=1.0, min=0.0, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+
+    pdrd_force_basis: EnumProperty(
+        name="Force Space",
+        items=[
+            ("LOCAL", "Local", "Follow the body's orientation"),
+            ("WORLD", "World", "Use fixed world axes"),
+            ("REFERENCE", "Reference", "Follow the selected reference body's axes"),
+        ],
+        default="LOCAL",
+        update=_invalidate_overlay,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_force_vector: FloatVectorProperty(
+        name="Force (N)", size=3, subtype="XYZ",
+        update=_invalidate_overlay,
+    )  # pyright: ignore
+    pdrd_torque_vector: FloatVectorProperty(
+        name="Torque (N·m)", size=3, subtype="XYZ",
+        update=_invalidate_overlay,
+    )  # pyright: ignore
+    pdrd_force_frame_start: IntProperty(
+        name="Start", default=1, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    pdrd_force_frame_end: IntProperty(
+        name="End", default=250, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+
     # PDRD hinge joint (per object): pin the body and lock its rotation to a
     # single principal (PCA) axis. Per-object because one PDRD group can hold
     # several bodies (e.g. a gear train), each on its own axle.

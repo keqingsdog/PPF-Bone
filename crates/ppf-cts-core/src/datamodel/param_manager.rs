@@ -38,6 +38,10 @@ pub enum ParamManagerError {
     UnderscoreInKey,
     #[error("Key {0} does not exist")]
     UnknownKey(String),
+    #[error("pdrd-shape-guard requires a boolean value")]
+    InvalidPdrdShapeGuard,
+    #[error("pdrd-shape-guard is a fixed session parameter")]
+    DynamicPdrdShapeGuard,
     #[error("I/O failure: {0}")]
     Io(#[from] std::io::Error),
     #[error("Value must be float, int, bool, or list. {0:?} is given.")]
@@ -80,6 +84,9 @@ impl ParamManager {
             return Err(ParamManagerError::UnderscoreInKey);
         }
         let v = value.unwrap_or(ParamValue::Bool(true));
+        if key == "pdrd-shape-guard" && !matches!(v, ParamValue::Bool(_)) {
+            return Err(ParamManagerError::InvalidPdrdShapeGuard);
+        }
         self.holder
             .set(key, v)
             .map_err(|_| ParamManagerError::UnknownKey(key.to_string()))?;
@@ -131,6 +138,9 @@ impl ParamManager {
         key: &str,
         entries: Vec<(f64, ParamValue)>,
     ) -> Result<(), ParamManagerError> {
+        if key == "pdrd-shape-guard" {
+            return Err(ParamManagerError::DynamicPdrdShapeGuard);
+        }
         if !self.holder.key_list().contains(&key) {
             return Err(ParamManagerError::UnknownKey(key.to_string()));
         }
@@ -158,6 +168,10 @@ impl ParamManager {
                 continue;
             }
             if key == "mesh-pcg-acceptance" && matches!(val, ParamValue::String(s) if s.is_empty()) {
+                continue;
+            }
+            // Only older opt-in sessions have this field in their sealed inputs.
+            if key == "pdrd-shape-guard" && matches!(val, ParamValue::Bool(false)) {
                 continue;
             }
             let key = key.replace('-', "_");
@@ -395,6 +409,21 @@ mod tests {
         assert!(p.to_toml_string(false).contains("pcg_precision = \"mixed-fp16-arithmetic-v2\""));
         p.clear("pcg-precision").unwrap();
         assert!(!p.to_toml_string(false).contains("pcg_precision"));
+    }
+
+    #[test]
+    fn legacy_shape_guard_preserves_sealed_session_parameter_bytes() {
+        let key = "pdrd-shape-guard";
+        let mut params = ParamManager::new();
+        let off = params.to_toml_string(false);
+        assert_eq!(params.get(key).unwrap(), &ParamValue::Bool(false));
+        assert!(!off.contains("pdrd_shape_guard"));
+        assert!(params.set(key, Some(ParamValue::Int(1))).is_err());
+        assert!(params.inject_dyn_entries(key, vec![(0.0, ParamValue::Bool(true))]).is_err());
+        params.set(key, Some(ParamValue::Bool(true))).unwrap();
+        assert!(params.to_toml_string(false).contains("pdrd_shape_guard = true\n"));
+        params.set(key, Some(ParamValue::Bool(false))).unwrap();
+        assert_eq!(params.to_toml_string(false), off);
     }
 
     #[test]

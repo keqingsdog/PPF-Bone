@@ -391,7 +391,9 @@ def _process_one_frame(context, depsgraph, entry, frame: int) -> tuple[bool, str
 
 def _start_job(context, entries: list, *, _joint_owner=None) -> tuple[bool, str]:
     from .bone_capture import is_active as bone_running
-    if _capture_job["active"] or bone_running():
+    from ...core.capture_origin import active_joint_capture
+    active_owner = active_joint_capture()
+    if (active_owner is not None and active_owner is not _joint_owner) or _capture_job["active"] or bone_running():
         return False, iface_("Another Capture Deformation job is in progress")
     # Refuse to start if a pin-deformation capture is in flight: the two
     # share the depsgraph + frame_set side effects and would corrupt each

@@ -962,7 +962,9 @@ pub mod id {
     pub const BODY_FACTOR_APPLY: KernelId = KernelId(395);
     pub const JOINT_PCG_BATCH8_FACTOR_FAULT: KernelId = KernelId(396);
     pub const AABB_REFIT_MERGE_THREE: KernelId = KernelId(397);
-    pub const COUNT: usize = 398;
+    pub const OBJECT_MOTION_PROJECT: KernelId = KernelId(398);
+    pub const OBJECT_MOTION_ADD_PARTICULAR: KernelId = KernelId(399);
+    pub const COUNT: usize = 400;
 }
 
 // ===========================================================================
@@ -990,6 +992,7 @@ pub mod id {
 // drift. It names `HostRef`, `KernelId`, `KernelArgs` and the `id` module from
 // this module's scope and declares none of them.
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzz_root/root_motion.entry.rs"));
+include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_object_motion/object_motion.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_joint_ext/angular_control.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzzzzzzz_restoring/restoring_apply.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_joint_ext/angular_extension.entry.rs"));
@@ -4772,6 +4775,11 @@ pub static TABLE: [KernelDecl; id::COUNT] = [
         id::AABB_REFIT_MERGE_THREE, AABB_REFIT_MERGE_THREE_NAME, Scatter::Disjoint, 15.0,
         size_of::<AabbRefitMergeThreeArgs>(), AABB_REFIT_MERGE_THREE_HOST_REF_OFFSETS,
     ),
+    decl_generated(id::OBJECT_MOTION_PROJECT, OBJECT_MOTION_PROJECT_NAME, Scatter::Disjoint,
+        40.0, size_of::<ObjectMotionProjectArgs>(), OBJECT_MOTION_PROJECT_HOST_REF_OFFSETS),
+    decl_generated(id::OBJECT_MOTION_ADD_PARTICULAR, OBJECT_MOTION_ADD_PARTICULAR_NAME,
+        Scatter::Disjoint, 8.0, size_of::<ObjectMotionAddParticularArgs>(),
+        OBJECT_MOTION_ADD_PARTICULAR_HOST_REF_OFFSETS),
 ];
 
 #[cfg(test)]

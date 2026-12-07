@@ -630,7 +630,7 @@ fn guard_cpu() {
 /// both in the list below now, each having landed in the change that removed its
 /// entry from `refusal.rs`. `sand_rigid` needs `contact/grain_pair` with it,
 /// the per-grain angular accumulators being contact's to produce.
-const KERNELS: [&str; 132] = [
+const KERNELS: [&str; 133] = [
     // The linear solve.
     "solver/spmv",
     "solver/block_jacobi",
@@ -849,6 +849,7 @@ const KERNELS: [&str; 132] = [
     "zz_device_tree_factor/body_factor",
     "zz_joint_batch8_fault/joint_batch8_fault",
     "contact/aabb_refit_siblings",
+    "zz_object_motion/object_motion",
 ];
 
 /// Buffer fields the driver fills with an (arena, offset) handle rather than a
@@ -1014,6 +1015,10 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
     ("zzzz_root/root_motion", "RootTargetVerticesArgs.list"),
     ("zzzz_root/root_motion", "RootTargetVerticesArgs.rest"),
     ("zzzz_root/root_motion", "RootTargetVerticesArgs.target"),
+    ("zz_object_motion/object_motion", "ObjectMotionProjectArgs.constraints"),
+    ("zz_object_motion/object_motion", "ObjectMotionProjectArgs.vector"),
+    ("zz_object_motion/object_motion", "ObjectMotionAddParticularArgs.constraints"),
+    ("zz_object_motion/object_motion", "ObjectMotionAddParticularArgs.vector"),
     ("zzzzzz_root_rotation/curve_analytic", "RootCurveAnalyticArgs.targets"),
     ("zzzzzz_root_rotation/curve_analytic", "RootCurveAnalyticArgs.list"),
     ("zzzzzz_root_rotation/curve_analytic", "RootCurveAnalyticArgs.x0"),
