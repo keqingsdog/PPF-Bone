@@ -2,6 +2,26 @@
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
 
+## 功能演示 · Quick Look
+
+### 骨骼链 · Skeletal chains
+
+24 条骨骼链共含 768 个刚体和 744 个球铰。画面来自 11 月 24 日版本的 CPU 与 CUDA 实算。
+
+The November 24 build simulates 24 articulated chains on CPU and CUDA, with 768 rigid bodies connected by 744 ball joints.
+
+<https://github.com/user-attachments/assets/9c51263d-8b3a-4505-9f6c-ac686f36304e>
+
+### 机械传动 · Torque-driven puzzle car
+
+动力齿轮和方向盘分别施加扭矩。看齿面接触怎样把动力传到后轴，以及转向拉杆怎样带动前轮掉头。视频还展示了越障与 40° 爬坡。
+
+Separate torque inputs drive the gearbox and steering wheel. Follow the power through the gear teeth to the rear axle, then watch the steering linkage turn the front wheels for a U-turn. The car also crosses a step and climbs a 40° ramp.
+
+<https://github.com/user-attachments/assets/4b61eb03-6722-442a-a277-0f800bb86a18>
+
+[B 站视频合集 · More demos on Bilibili](https://space.bilibili.com/506630118/lists/9636899?type=season)
+
 ## 中文
 
 PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它基于 9 月 27 日（0927）源码及提交上游的错误修复，相关基线实际相当于 10 月 1 日（1001）的状态。
