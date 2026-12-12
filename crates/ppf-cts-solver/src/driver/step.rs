@@ -913,7 +913,12 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 return outcome.map(|mut result|{result.retry_rejections=rejections;result});
             }
             state.fem_roots.abort();
-            let adaptive_cap=adaptive_retry&&outcome.as_ref().is_ok_and(|r|r.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
+            let typed_pcg_cap = adaptive_retry && outcome.as_ref()
+                .is_ok_and(|r| r.retry_reason == crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
+            if typed_pcg_cap && committed {
+                return Err(Fatal::invariant("CG_RETRY_COMMIT_MISMATCH: PCG refusal after accepted commit"));
+            }
+            let adaptive_cap = typed_pcg_cap && !committed;
             let ordinary_newton_cap = if ordinary_contact_cap && !committed {
                 newton_candidate.zip(outcome.as_ref().ok()).and_then(|(cap, result)| {
                     // B0 is pre-C3. Since the outer loop halves its requested

@@ -1143,7 +1143,78 @@ fn ordinary_retry_state_supported(
         && !state.joints.curves.active() && !state.joints.soft.active()
         && !state.object_motion.active() && !state.object_force.active()
         && !state.plastic.any() && state.plane_friction.is_none() && state.sizes.grains == 0
-        && matches!(state.pcg.residual_policy, crate::args::MeshResidualPolicy::Strict)
+        && !state.factor_tet.uses_assembled()
+        && !ordinary_retry_has_experimental_solver_state()
+        && matches!(state.pcg.residual_policy,
+            crate::args::MeshResidualPolicy::Strict | crate::args::MeshResidualPolicy::Native)
+}
+
+fn ordinary_retry_has_experimental_solver_state() -> bool {
+    static CONFIGURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        // Ordinary rollback rebuilds cold PCG work and contact assembly. Do
+        // not rely on that guarantee for optional search/product reuse lanes.
+        std::env::var_os("PPF_PCG_WARM_START").is_some_and(|v| v == "1" || v == "2")
+            || ["PPF_BODY_FULL_NATIVE", "PPF_PCG_COALESCE_MIXED", "PPF_CPU_KRYLOV_TET_FORCE_ONLY"]
+                .iter().any(|key| std::env::var_os(key).is_some_and(|v| v == "1"))
+    })
+}
+
+fn ordinary_retry_audit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PPF_ORDINARY_RETRY_AUDIT").is_some_and(|v| v == "1"))
+}
+
+/// Opt-in private numerical witness. Never touches trial data and never
+/// performs normal-run readbacks. Capture actual device bytes, not mirrors.
+#[derive(PartialEq, Eq)]
+struct OrdinaryBoundary {
+    current: String,
+    previous: String,
+    rigid: String,
+    rotation: String,
+    friction: String,
+    fixed: String,
+}
+
+impl OrdinaryBoundary {
+    fn capture(device: &mut impl ppf_cts_compute::Device, state: &state::SolverState)
+        -> FatalResult<Self>
+    {
+        use sha2::{Digest, Sha256};
+        fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+        fn read<T>(
+            device: &mut impl ppf_cts_compute::Device, buffer: ppf_cts_compute::Handle, count: usize,
+        ) -> FatalResult<String> {
+            let length = count.checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(|| Fatal::invariant("ORDINARY_RETRY_AUDIT: read size overflow"))?;
+            let mut bytes = vec![0; length];
+            if length != 0 { device.read(buffer, 0, &mut bytes)?; }
+            Ok(digest(&bytes))
+        }
+        let friction = state.mesh_friction.as_ref().filter(|memory| memory.has_accepted_slip())
+            .map(|memory| memory.snapshot(device)).transpose()?;
+        let friction = bincode::serialize(&friction)
+            .map_err(|e| Fatal::invariant(format!("ORDINARY_RETRY_AUDIT: {e}")))?;
+        Ok(Self {
+            current: read::<f32>(device, state.positions.handle(), state.positions.len())?,
+            previous: read::<f32>(device, state.positions_prev.handle(), state.positions_prev.len())?,
+            rigid: read::<crate::data::PdrdRigidState>(device, state.rigid_state.handle(), state.rigid_state.len())?,
+            rotation: if state.rigid_rotation_seeded {
+                read::<f32>(device, state.rigid_running_rotation.handle(), state.rigid_running_rotation.len())?
+            } else {
+                "unseeded".to_owned()
+            },
+            friction: digest(&friction),
+            fixed: read::<crate::data::FixPair>(device, state.fix.handle(), state.fix.len())?,
+        })
+    }
+
+    fn emit(&self, verdict: &str, start_bits: u64, requested: f32, clock: (u64, u32, u32)) {
+        ::log::info!("ORDINARY_RETRY_AUDIT: verdict={verdict} start_bits={start_bits:016x} requested={requested:.9e} end_bits={:016x} time_f32_bits={:08x} prev_dt_bits={:08x} current={} previous={} rigid={} rotation={} friction={} fixed={}",
+            clock.0, clock.1, clock.2, self.current, self.previous, self.rigid,
+            self.rotation, self.friction, self.fixed);
+    }
 }
 
 pub(crate) fn ordinary_retry_scope(
@@ -1554,8 +1625,25 @@ unsafe fn advance_entry(
     // step loop calls one backend entry point at a time, so no other reference
     // to the scene's buffers is alive here.
     let outcome = match with_device(|device| {
-        step::advance_standard(device, &*dataset, param, state,
-            retry.map(|_|(skip_boundary,budget)), route)
+        let audit = ordinary && ordinary_retry_audit_enabled();
+        let before = audit.then(|| OrdinaryBoundary::capture(device, state)).transpose()?;
+        let requested = (*param).dt;
+        let outcome = step::advance_standard(device, &*dataset, param, state,
+            retry.map(|_|(skip_boundary,budget)), route)?;
+        if let Some(before) = before {
+            let after = OrdinaryBoundary::capture(device, state)?;
+            let before_clock = start_clock.expect("ordinary audit clock");
+            let after_clock = accepted_clock();
+            if adaptive_retry::ordinary_retryable(&outcome) {
+                if before != after || before_clock != after_clock {
+                    return Err(Fatal::invariant("ORDINARY_RETRY_AUDIT: refused trial changed accepted device state"));
+                }
+                after.emit("rollback_identical", before_clock.0, requested, after_clock);
+            } else if outcome.success() {
+                after.emit("accepted", before_clock.0, requested, after_clock);
+            }
+        }
+        Ok(outcome)
     }) {
         Ok(outcome) => outcome,
         Err(fatal) => {
