@@ -723,6 +723,7 @@ pub struct Backend {
     pub(crate) resume_sand:Option<Vec<f32>>,
     #[serde(skip)]
     pub(crate) plane_friction_checkpoint: Option<crate::checkpoint_plane_friction::Session>,
+    pub(crate) resume_mesh_friction: Option<crate::driver::friction_memory::FrictionMemoryState>,
     #[serde(skip)]
     pub(crate) mesh_residual_policy: crate::args::MeshResidualPolicy,
     #[serde(skip)]
@@ -986,7 +987,7 @@ impl Backend {
             "#v = {}, #f = {}, #tet = {}",
             mesh.mesh.mesh.vertex_count, num_face, num_tet
         );
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
@@ -1046,7 +1047,7 @@ impl Backend {
         let path_mesh=format!("{dirpath}/{}",ppf_cts_formats::files::MESHSET);
         let mesh=super::read(&super::read_gz(&path_mesh));
         let state=super::read(payload);
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
@@ -1742,9 +1743,13 @@ impl Backend {
             crate::checkpoint_object_spring::encode(&self.spring_program, self.state.curr_frame, self.state.time, angles)
                 .unwrap_or_else(|e|panic!("{e}"))
         };
+        let mesh_friction = crate::driver::export_mesh_friction_history()
+            .unwrap_or_else(|e| panic!("checkpoint mesh friction: {}", e.detail))
+            .map(|state| bincode::serialize(&state).expect("checkpoint mesh friction serialize"));
         let bind_extensions = |encoded: &[u8], plastic: Option<&[u8]>| {
             let inner = crate::checkpoint_state_marker::bind_plastic(encoded, plastic)?;
-            crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())
+            let inner = crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())?;
+            crate::checkpoint_state_marker::bind_mesh_friction(inner, mesh_friction.as_deref())
         };
         let history=self.checkpoint_context.as_ref().map(|(scene_uuid,scene_inputs_sha256,param_bytes)|{
             let runtime=crate::driver::export_checkpoint(self.state.time).unwrap_or_else(|e|panic!("{}",e.detail));
@@ -2240,6 +2245,10 @@ impl Backend {
         }
         let mut collision_windows_enabled=false;
         if unsafe { initialize(&dataset, &param) } {
+            if let Some(accepted) = self.resume_mesh_friction.take() {
+                crate::driver::import_mesh_friction_history(&dataset, &accepted)
+                    .unwrap_or_else(|e| panic!("mesh friction checkpoint restore: {}", e.detail));
+            }
             if let Some(session) = &mut self.plane_friction_checkpoint {
                 crate::driver::configure_plane_friction(true).unwrap_or_else(|e| panic!("{}", e.detail));
                 if let Some(accepted) = session.restored.take() {

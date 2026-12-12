@@ -514,6 +514,17 @@ fn main() {
         let state_requirement=decoded_state.requirement;
         // Consume exactly the State bytes whose gzip provenance was inspected.
         let mut backend = backend::Backend::load_state_payload(&program_args.output,&decoded_state.payload);
+        if let Some(block) = decoded_state.mesh_friction.as_deref() {
+            use bincode::Options as _;
+            let accepted = bincode::DefaultOptions::new().with_fixint_encoding()
+                .with_limit(block.len() as u64).reject_trailing_bytes()
+                .deserialize::<driver::friction_memory::FrictionMemoryState>(block)
+                .unwrap_or_else(|e| panic!("CHECKPOINT_MESH_FRICTION_INVALID: {e}"));
+            accepted.check(dataset.vertex.curr.size as usize)
+                .unwrap_or_else(|e| panic!("CHECKPOINT_MESH_FRICTION_INVALID: {}", e.detail));
+            backend.resume_mesh_friction = Some(accepted);
+        }
+
         backend.resume_spring = checkpoint_object_spring::restore(decoded_state.spring.as_deref(),
             &spring_bodies, program_args.load, backend.state.time)
             .unwrap_or_else(|e|{ eprintln!("{e}"); std::process::exit(2) });

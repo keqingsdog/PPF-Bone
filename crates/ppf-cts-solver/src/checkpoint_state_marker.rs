@@ -23,6 +23,8 @@ const PLASTIC_MARKER: &[u8] = b"PPF_PLASTIC_BOUND_V1";
 const PLASTIC_MAGIC: &[u8] = b"PPFPLS01";
 const SPRING_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_OBJECT_SPRING_V1";
 const SPRING_MAGIC: &[u8; 8] = b"PPFSPR01";
+const MESH_FRICTION_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_MESH_FRICTION_V1";
+const MESH_FRICTION_MAGIC: &[u8; 8] = b"PPFMFR01";
 // No new hard State-size policy: the existing loader is unbounded.
 // Explicit bounded callers may use decode_bounded.
 
@@ -50,6 +52,7 @@ pub struct DecodedState {
     pub(crate) sand: Option<Vec<u8>>,
     pub(crate) plane: Option<Vec<u8>>,
     pub(crate) spring: Option<Vec<u8>>,
+    pub(crate) mesh_friction: Option<Vec<u8>>,
     pub(crate) plastic_binding: Option<Option<(u64,String)>>,
 }
 
@@ -60,17 +63,18 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedState,String> {
     decode_bounded(bytes,u64::MAX-1)
 }
 pub fn decode_bounded(bytes:&[u8],limit:u64)->Result<DecodedState,String>{
-    decode_member(bytes, limit, true, true)
+    decode_member(bytes, limit, true, true, true)
 }
 
-fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:bool)->Result<DecodedState,String>{
+fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:bool,allow_mesh_friction:bool)->Result<DecodedState,String>{
     let mut decoder=GzDecoder::new(bytes);
     let comment=decoder.header().and_then(|h|h.comment()).map(|b|b.to_vec());
     let bound=comment.as_deref()==Some(PLASTIC_MARKER);
     let spring=comment.as_deref()==Some(SPRING_MARKER);
+    let mesh_friction=comment.as_deref()==Some(MESH_FRICTION_MARKER);
     let global_pcg = matches!(comment.as_deref(), Some(c) if c == GLOBAL_STATE_MARKER || c == GLOBAL_HISTORY_MARKER || c == GLOBAL_SAND_MARKER || c == GLOBAL_PLANE_MARKER);
     let (requirement, native_pcg)=match comment.as_deref(){
-        Some(c) if c==SPRING_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, false),
+        Some(c) if c==SPRING_MARKER || c==MESH_FRICTION_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, false),
         Some(c) if c==GLOBAL_STATE_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, true),
         Some(c) if c==GLOBAL_HISTORY_MARKER => (HistoryRequirement::RequiredV1, true),
         Some(c) if c==GLOBAL_SAND_MARKER => (HistoryRequirement::RequiredSandV1, true),
@@ -95,11 +99,25 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         .map_err(|e|format!("CHECKPOINT_STATE_INVALID: gzip decode: {e}"))?;
     if payload.len() as u64 > limit {return Err("CHECKPOINT_STATE_INVALID: expanded state oversized".into());}
     if !decoder.into_inner().is_empty(){return Err("CHECKPOINT_STATE_INVALID: trailing or concatenated gzip bytes".into());}
+    if mesh_friction {
+        if !allow_mesh_friction { return Err("CHECKPOINT_MESH_FRICTION_INVALID: nested envelope".into()); }
+        let (state, rows) = split_extension(&payload, MESH_FRICTION_MAGIC)
+            .ok_or("CHECKPOINT_MESH_FRICTION_INVALID: missing accepted history")?;
+        let mut inner = decode_member(state, limit, true, true, false)?;
+        if inner.sand.is_some() || inner.plane.is_some() {
+            return Err("CHECKPOINT_MESH_FRICTION_INVALID: conflicts with specialized history".into());
+        }
+        inner.mesh_friction = Some(rows.to_vec());
+        return Ok(inner);
+    }
+    if payload.starts_with(MESH_FRICTION_MAGIC) {
+        return Err("CHECKPOINT_MESH_FRICTION_INVALID: missing marker".into());
+    }
     if spring {
         if !allow_spring { return Err("CHECKPOINT_SPRING_INVALID: nested envelope".into()); }
         let (state, rows) = split_extension(&payload, SPRING_MAGIC)
             .ok_or("CHECKPOINT_SPRING_INVALID: missing spring state")?;
-        let mut inner = decode_member(state, limit, true, false)?;
+        let mut inner = decode_member(state, limit, true, false, false)?;
         inner.spring = Some(rows.to_vec());
         return Ok(inner);
     }
@@ -114,7 +132,7 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         if len==0 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("CHECKPOINT_PLASTIC_INVALID: digest or sidecar length".into());
         }
-        let mut inner=decode_member(&payload[80..],limit,false,false)?;
+        let mut inner=decode_member(&payload[80..],limit,false,false,false)?;
         inner.plastic_binding=Some(Some((len,hash.to_owned())));
         return Ok(inner);
     }
@@ -134,17 +152,31 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         } else {
             (None, Some(history.to_vec()))
         };
-        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, spring:None, plastic_binding:None });
+        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, spring:None, mesh_friction:None, plastic_binding:None });
     }
     if payload.starts_with(crate::checkpoint_sand::MAGIC) {return Err("CHECKPOINT_SAND_INVALID: missing sand marker".into());}
     if payload.starts_with(crate::checkpoint_plane_friction::MAGIC) {return Err("CHECKPOINT_PLANE_FRICTION_INVALID: missing plane marker".into());}
-    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,spring:None,plastic_binding:None})
+    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,spring:None,mesh_friction:None,plastic_binding:None})
 }
 
 pub(crate) fn bind_spring(state: Vec<u8>, block: Option<&[u8]>) -> Result<Vec<u8>,String> {
     let Some(block) = block else { return Ok(state); };
     let mut encoder = GzBuilder::new().comment(SPRING_MARKER).write(Vec::new(), Compression::default());
     for part in [SPRING_MAGIC.as_slice(), &(state.len() as u64).to_le_bytes(),
+                 &(block.len() as u64).to_le_bytes(), &state, block] {
+        encoder.write_all(part).map_err(|e| e.to_string())?;
+    }
+    encoder.finish().map_err(|e| e.to_string())
+}
+
+/// Mesh history is inside the same immutable State transaction as its pose.
+/// Older Bone readers reject the new outer marker instead of silently
+/// accepting a trajectory they cannot resume with the same sticking state.
+pub(crate) fn bind_mesh_friction(state: Vec<u8>, block: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let Some(block) = block else { return Ok(state); };
+    let mut encoder = GzBuilder::new().comment(MESH_FRICTION_MARKER)
+        .write(Vec::new(), Compression::default());
+    for part in [MESH_FRICTION_MAGIC.as_slice(), &(state.len() as u64).to_le_bytes(),
                  &(block.len() as u64).to_le_bytes(), &state, block] {
         encoder.write_all(part).map_err(|e| e.to_string())?;
     }
@@ -280,6 +312,9 @@ pub fn select_immutable_bytes<'a>(existing:Option<&'a [u8]>,candidate:&'a [u8])-
             if old.plane != new.plane {
                 return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different plane friction history".into());
             }
+            if old.mesh_friction != new.mesh_friction {
+                return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different mesh friction history".into());
+            }
             if old.spring != new.spring {
                 return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different spring history".into());
             }
@@ -295,6 +330,20 @@ mod tests {
  #[derive(Debug,PartialEq,serde::Serialize,serde::Deserialize)]
  struct MiniState{frame:i32,time:f64,previous_dt:f32,positions:Vec<[f32;3]>}
  fn state()->MiniState{MiniState{frame:22,time:0.224752152338624,previous_dt:0.005,positions:vec![[0.,1.,2.],[3.,4.,5.]]}}
+ #[test]
+ fn mesh_friction_wrap_preserves_legacy_metadata_and_is_immutable(){
+     let raw = encode_state(&state(), true).unwrap();
+     let plastic = bind_plastic(&raw, Some(b"rest at frame 22")).unwrap();
+     let spring = bind_spring(plastic, Some(b"spring at frame 22")).unwrap();
+     let accepted = bind_mesh_friction(spring.clone(), Some(b"contact rows at frame 22")).unwrap();
+     let restored = decode(&accepted).unwrap();
+     let mut expected = decode(&spring).unwrap();
+     expected.mesh_friction = Some(b"contact rows at frame 22".to_vec());
+     assert_eq!(restored, expected);
+     assert!(select_immutable_bytes(Some(&accepted), &accepted).is_ok());
+     assert!(select_immutable_bytes(Some(&accepted), &spring).is_err());
+     assert!(decode(&bind_mesh_friction(accepted, Some(b"nested")).unwrap()).is_err());
+ }
  #[test]fn plastic_binding_accepts_matching_and_refuses_swapped_and_legacy(){
   let raw=encode_state(&state(),true).unwrap();let wrapped=bind_plastic(&raw,Some(b"frame 22")).unwrap();let d=decode(&wrapped).unwrap();
   assert!(validate_plastic(&d.plastic_binding,Some(b"frame 22"),true).is_ok());

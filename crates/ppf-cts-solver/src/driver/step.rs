@@ -1158,6 +1158,20 @@ unsafe fn advance_trial_impl<D: Device>(
         )));
     }
 
+    // Granular scenes retain Bone's special spin and condensed friction path.
+    // The analytic plane experiment also retains its exact named legacy
+    // fallback. Ordinary mesh and mixed analytic/mesh scenes can use the
+    // frozen mesh rows alongside their original analytic rows.
+    let mesh_friction_enabled = !prm.disable_contact && grains == 0
+        && state.plane_friction.is_none()
+        && state.contact.is_some()
+        && (state.mesh_friction.is_some() || super::friction_memory::scene_has_mesh_friction(data));
+    if mesh_friction_enabled && state.mesh_friction.is_none() {
+        state.mesh_friction = Some(super::friction_memory::allocate_for_scene(device, data, vertices)?);
+    }
+    let mut mesh_record_closed = false;
+    let mut mesh_record_finish_retries = 0;
+
     // THE REFUSALS ARE ASSERTED, NOT ASSUMED. Each of these is refused by name
     // at `initialize()`; reaching one here means the gate and the driver
     // disagree, which is the one failure this backend must never answer with a
@@ -2122,6 +2136,7 @@ unsafe fn advance_trial_impl<D: Device>(
             // FIRST, before the self-contact assembly, and reading the SAME
             // elastic snapshot. The self-contact block below says why the order
             // is load-bearing.
+            let mut mesh_memory = None;
             let constraint_result = if shell.is_ok() && rod.is_ok() {
                 // Single optional D2D slot, only the iteration immediately before the original cap.
                 let record_analytic_ledger=analytic_assembly_ledger.selected(step,prm.max_newton_steps)
@@ -2137,6 +2152,7 @@ unsafe fn advance_trial_impl<D: Device>(
                 let SolverState {
                     analytic: analytic_state,
                     plane_friction,
+                    mesh_friction,
                     contact: contact_state,
                     force,
                     diagonal,
@@ -2211,6 +2227,16 @@ unsafe fn advance_trial_impl<D: Device>(
                     if observed.is_err() {analytic_assembly_ledger.post_complete=false;analytic_assembly_ledger.error=Some("optional after-copy panicked".into());}
                 }
                 if outcome.is_ok() && !prm.disable_contact {
+                    if mesh_friction_enabled {
+                        // Freeze one shared residual for both mesh halves;
+                        // analytic collider rows retain their separate legacy
+                        // force and are already present in this snapshot.
+                        device.copy(residual, 0, force.handle(), 0, 3 * vertices * size_of::<f32>())?;
+                        // Bone's separate final pass can keep the same step
+                        // number as the first pass. Freeze by actual assembly,
+                        // not that loop label, including when both label "1".
+                        mesh_memory = Some(mesh_friction.as_mut().unwrap().open(device, residual, !mesh_record_closed)?);
+                    }
                     if let Some(contact) = contact_state.as_mut() {
                         outcome = contact.assemble_collision_mesh_prepared(
                             device,
@@ -2226,6 +2252,7 @@ unsafe fn advance_trial_impl<D: Device>(
                             push,
                             residual,
                             statistics,
+                            mesh_memory,
                         );
                     }
                 }
@@ -2243,7 +2270,7 @@ unsafe fn advance_trial_impl<D: Device>(
             // the end. The second copy therefore carries the analytic and
             // collision-mesh forces, which is what the self-contact pass must
             // anchor on.
-            {
+            if !mesh_friction_enabled {
                 let bytes = 3 * state.sizes.vertices * size_of::<f32>();
                 let (residual, force) = (state.residual.handle(), state.force.handle());
                 device.copy(residual, 0, force, 0, bytes)?;
@@ -2271,6 +2298,7 @@ unsafe fn advance_trial_impl<D: Device>(
                     grain_torque: torque,
                     grain_stiffness: stiffness,
                     grain_normal: normal,
+                    diagonal,
                     residual: residual_buffer,
                     ..
                 } = &mut *state;
@@ -2298,6 +2326,8 @@ unsafe fn advance_trial_impl<D: Device>(
                         grain_normal,
                         residual,
                         statistics,
+                        mesh_memory,
+                        diagonal.handle(),
                     ),
                     None => Err(Fatal::invariant(
                         "solver driver: the contact assembly was reached with no contact \
@@ -2326,6 +2356,12 @@ unsafe fn advance_trial_impl<D: Device>(
                 analytic_gap_trace.flush(&error.detail,(*param).ccd_eps,prm.line_search_max_t);
             }
             constraint_result?;
+            if mesh_memory.is_some() {
+                let memory = state.mesh_friction.as_mut().unwrap();
+                memory.close(device, curr, state.eval_x.handle(), (*param).friction_eps,
+                             state.force.handle(), state.residual.handle())?;
+                mesh_record_closed = true;
+            }
             // A PAIR THE ASSEMBLY FOUND ALREADY COLLAPSED TO ITS OFFSET ends
             // the advance here, and the report is a HOST CONTRACT: the kind
             // string, the pair, the world-space lengths, and for a
@@ -2390,7 +2426,9 @@ unsafe fn advance_trial_impl<D: Device>(
             // (sphere, floor). A useful proxy for how crowded the collision
             // scene is at this iteration.
             let total = self_contact + static_contact + constraint;
-            last_mesh_contact = self_contact != 0 || static_contact != 0;
+            let frozen_contact = mesh_record_closed
+                && state.mesh_friction.as_ref().is_some_and(|memory| memory.has_records());
+            last_mesh_contact = self_contact != 0 || static_contact != 0 || frozen_contact;
             log::mark("advance", "num_contact", total as f64);
             log::mark("advance", "num_contact_dynamic", self_contact as f64);
             log::mark("advance", "num_contact_static_mesh", static_contact as f64);
@@ -2398,8 +2436,8 @@ unsafe fn advance_trial_impl<D: Device>(
             // Keep the original backend-specific contact gate. The opt-in
             // anchored path requires every contact family to be empty.
             (
-                if device.info().backend == "host" { total != 0 } else { self_contact != 0 },
-                total == 0,
+                frozen_contact || if device.info().backend == "host" { total != 0 } else { self_contact != 0 },
+                total == 0 && !frozen_contact,
             )
         };
         // Name: Matrix Assembly Time
@@ -4268,6 +4306,16 @@ unsafe fn advance_trial_impl<D: Device>(
         // against the previous iterate's positions.
         if !result.success() {break;}
         if final_step {
+            if mesh_record_closed && state.mesh_friction.as_ref().is_some_and(|m| !m.complete()) {
+                // Bounds are unchanged. An incomplete record cannot be
+                // committed; the next final pass grows it and re-records it.
+                if prm.max_newton_steps == 0 || mesh_record_finish_retries >= 2 {
+                    return Err(Fatal::invariant("mesh friction could not finish recording within the final iteration allowance"));
+                }
+                mesh_record_finish_retries += 1;
+                step += 1;
+                continue;
+            }
             if let Some(attempt)=root_attempt.as_ref().filter(|a|!a.body_indices.is_empty()) {
                 // Probe native member evidence; never call a committing function.
                 // API/nonfinite/improper failures remain hard refusals.
@@ -4691,8 +4739,15 @@ unsafe fn advance_trial_impl<D: Device>(
             memory.prepare_commit(device, data, state.positions.handle(), state.eval_x.handle(),
                 state.tmp_fixed_values.handle(), (*param).friction_eps)
         }).transpose()?;
+        let mesh_friction_commit = if mesh_record_closed {
+            Some(state.mesh_friction.as_mut().unwrap().prepare_commit(device,
+                state.positions.handle(), state.eval_x.handle(), (*param).friction_eps)?)
+        } else { None };
         state.positions_prev.copy_from(device, &state.positions)?;
         state.positions.copy_from(device, &state.eval_x)?;
+        if let Some(count) = mesh_friction_commit {
+            state.mesh_friction.as_mut().unwrap().finish_commit(count);
+        }
         if let (Some(memory), Some(accepted)) = (&mut state.plane_friction, plane_friction_commit) {
             memory.accepted = accepted;
         } else if let Some(memory) = state.plane_friction.as_mut().filter(|m| m.legacy_trial) {

@@ -121,6 +121,7 @@ pub(crate) mod phase;
 // deliberately does not.
 mod generated_entries;
 mod collider;
+pub(crate) mod friction_memory;
 mod collision_window;
 pub(crate) mod force_field;
 pub mod contact;
@@ -2596,6 +2597,31 @@ pub(crate) fn configure_plane_friction(enable: bool) -> FatalResult<()> {
     analytic.normal_only_floor = true;
     eprintln!("PPF_PLANE_FRICTION backend=cpu surface_vertices={}", data.surface_vert_count);
     Ok(())
+}
+
+pub(crate) fn export_mesh_friction_history() -> FatalResult<Option<friction_memory::FrictionMemoryState>> {
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("mesh friction: poisoned solver"))?;
+    let Some(state) = guard.as_mut() else { return Ok(None); };
+    state.mesh_friction.as_ref().filter(|memory| memory.has_accepted_slip())
+        .map(|memory| with_device(|device| memory.snapshot(device))).transpose()
+}
+
+pub(crate) fn import_mesh_friction_history(
+    data: &crate::data::DataSet,
+    history: &friction_memory::FrictionMemoryState,
+) -> FatalResult<()> {
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("mesh friction: poisoned solver"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("mesh friction restore before initialization"))?;
+    if state.contact.is_none() || state.sizes.grains != 0 || state.plane_friction.is_some() {
+        return Err(Fatal::invariant("mesh friction history incompatible with active contact model"));
+    }
+    let vertices = state.sizes.vertices;
+    with_device(|device| {
+        let mut memory = friction_memory::allocate_for_scene(device, data, vertices)?;
+        memory.restore(device, history)?;
+        state.mesh_friction = Some(memory);
+        Ok(())
+    })
 }
 
 pub(crate) fn export_plane_friction_history() -> FatalResult<Option<PlaneFrictionHistory>> {

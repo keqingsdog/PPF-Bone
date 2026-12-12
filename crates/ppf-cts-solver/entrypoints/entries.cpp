@@ -508,3 +508,8 @@
 #include "zz_joint_batch8_fault/joint_batch8_fault.entry.cpp"
 #include "contact/aabb_refit_siblings.entry.cpp"
 #include "zz_object_motion/object_motion.entry.cpp"
+
+#include "contact/friction_memory.entry.cpp"
+#include "contact/friction_frame.entry.cpp"
+
+#include "contact/friction_mesh_embed.entry.cpp"

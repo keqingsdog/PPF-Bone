@@ -66,6 +66,7 @@ use ppf_cts_compute::{AllocLabel, Device, EncoderExt, Fault, Pod, ReadbackBuffer
 use super::kernels::OverlapFirstFlaggedLeafArgs;
 use super::dyncsr::DynCsrMat;
 use super::fixedcsr::FixedCsr;
+use super::friction_memory::FrictionMemoryRefs;
 use super::intersection::{self, Report};
 use super::kernels::{
     AabbEdgeContactQueryArgs, AabbEdgeContactQueryMaskedArgs, AabbEdgeScanQueryArgs,
@@ -1077,6 +1078,8 @@ impl Contact {
         // `NarrowPhaseInputs::residual`.
         residual: ppf_cts_compute::Handle,
         statistics: StatisticsRefs,
+        memory: Option<FrictionMemoryRefs>,
+        diagonal: ppf_cts_compute::Handle,
     ) -> FatalResult<()> {
         self.matrix.start_rebuild();
         self.assembled = 0;
@@ -1100,7 +1103,7 @@ impl Contact {
         let inputs =
             self.narrow_phase_inputs(
                 data, mesh, param, assembly_dt, x0, x, reference, grain_omega,
-                grain_torque, grain_stiffness, grain_normal, residual, statistics,
+                grain_torque, grain_stiffness, grain_normal, residual, statistics, memory,
             );
         let queries = (self.point_query.handle(), self.edge_query.handle());
         #[cfg(feature = "cpu")]
@@ -1146,6 +1149,9 @@ impl Contact {
                 }
             }
         }
+        if let Some(memory) = inputs.memory {
+            self.embed_frozen_mesh_friction(device, &inputs, &memory, fixed, force, diagonal)?;
+        }
         self.assembled_device.download(device)?;
         self.assembled = self.assembled_device.host().iter().map(|&count| u64::from(count)).sum();
         self.matrix.finalize();
@@ -1155,6 +1161,33 @@ impl Contact {
         // `Drop` on a buffer, abandon the previous seven rather than free them.
         self.matrix.to_flat_into(device, &mut self.flat)?;
         self.flat.transpose_into(device, &mut self.transpose)?;
+        Ok(())
+    }
+
+    /// Route the upstream frozen pairs into the same operator as Bone's
+    /// traversals, including cross-element Hessian blocks outside fixed CSR.
+    unsafe fn embed_frozen_mesh_friction<D: Device>(
+        &mut self,
+        device: &mut D,
+        a: &NarrowPhaseInputs,
+        memory: &FrictionMemoryRefs,
+        fixed: &mut FixedCsr<'_>,
+        force: ppf_cts_compute::Handle,
+        diagonal: ppf_cts_compute::Handle,
+    ) -> FatalResult<()> {
+        let entries = memory.frozen_capacity as usize;
+        if entries == 0 {
+            return Ok(());
+        }
+        let capacity = 10 * entries;
+        self.matrix.reserve_device_staging(device, capacity)?;
+        let staging = self.matrix.device_staging(device, capacity)?;
+        let (_, _, values, _) = fixed.device_push_refs();
+        super::friction_memory::launch_frozen(
+            device, memory, a.x0, a.x, a.friction_eps,
+            (a.fixed_index, a.fixed_offset, values, a.row_count), force, diagonal, &staging,
+        )?;
+        self.matrix.take_device_staged(device, capacity)?;
         Ok(())
     }
 
@@ -1299,7 +1332,21 @@ impl Contact {
         let capacity = 16 * queries;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let args = ContactPointFaceTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             x0: a.x0,
             x: a.x,
             face: a.face,
@@ -1426,7 +1473,21 @@ impl Contact {
         let capacity = 16 * queries;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let record = ContactPointEdgeTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             statistics_contact_count: a.statistics.contact_count,
             statistics_contact_count_size: a.statistics.contact_count_size,
             statistics_object_index: a.statistics.object_index,
@@ -1556,7 +1617,21 @@ impl Contact {
         let capacity = 16 * queries;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let mut record = ContactEdgeEdgeTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             statistics_contact_count: a.statistics.contact_count,
             statistics_contact_count_size: a.statistics.contact_count_size,
             statistics_object_index: a.statistics.object_index,
@@ -1651,7 +1726,21 @@ impl Contact {
         let capacity = 16 * queries;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let record = ContactPointPointTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             statistics_contact_count: a.statistics.contact_count,
             statistics_contact_count_size: a.statistics.contact_count_size,
             statistics_object_index: a.statistics.object_index,
@@ -2477,13 +2566,14 @@ impl Contact {
         // `CollisionInputs::residual`.
         residual: ppf_cts_compute::Handle,
         statistics: StatisticsRefs,
+        memory: Option<FrictionMemoryRefs>,
     ) -> FatalResult<()> {
         self.assembled_collision_mesh = 0;
         if !self.has_collision_mesh() {
             return Ok(());
         }
         let inputs =
-            self.collision_inputs(data, mesh, param, assembly_dt, x0, x, reference, residual, statistics);
+            self.collision_inputs(data, mesh, param, assembly_dt, x0, x, reference, residual, statistics, memory);
         let mut counts = [0usize; 3];
         // THE THREE PASSES, IN THE ORDER `ColliderPass` DECLARES THEM, each
         // traversing and embedding in one dispatch. Written out rather than
@@ -2579,7 +2669,21 @@ impl Contact {
         let capacity = 0usize;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let args = CollisionPointFaceM2cTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             x0: a.x0,
             x: a.x,
             vertex_prop: a.vertex_prop,
@@ -2674,7 +2778,21 @@ impl Contact {
         let capacity = 0usize;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let args = CollisionPointFaceC2mTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             x0: a.x0,
             x: a.x,
             face: a.face,
@@ -2769,7 +2887,21 @@ impl Contact {
         let capacity = 0usize;
         self.matrix.reserve_device_staging(device, capacity)?;
         let dyn_stage = self.matrix.device_staging(device, capacity)?;
+        // A live placeholder is required by the generated arena ABI. Its
+        // slots are never accessed with the memory bridge disabled.
+        let fallback = a.residual;
         let args = CollisionEdgeEdgeTraverseArgs {
+            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
+            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
+            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
+            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
+            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
+            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
+            record_float: a.memory.map_or(fallback, |m| m.record_float),
+            record_count: a.memory.map_or(fallback, |m| m.record_count),
+            memory_count: a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from(a.memory.is_some()),
             x0: a.x0,
             x: a.x,
             edge: a.edge,
@@ -2848,11 +2980,13 @@ impl Contact {
         reference: &mut FixedCsr<'_>,
         residual: ppf_cts_compute::Handle,
         statistics: StatisticsRefs,
+        memory: Option<FrictionMemoryRefs>,
     ) -> CollisionInputs {
         let pattern = reference.pattern();
         let _statics = &data.constraint.mesh;
         CollisionInputs {
             statistics,
+            memory,
             x0: x0,
             x: x,
             face: mesh.face,
@@ -3175,6 +3309,7 @@ impl StatisticsRefs {
 }
 
 struct NarrowPhaseInputs {
+    memory: Option<FrictionMemoryRefs>,
     /// The per-object statistics channel; see [`StatisticsRefs`].
     statistics: StatisticsRefs,
     /// The SAND grain inputs and the three per-pair blocks the point-point
@@ -3234,6 +3369,7 @@ struct NarrowPhaseInputs {
 /// one-sided PUSH barrier at all three sites rather than the family the scene
 /// selects, so `ParamSet::barrier` is not one of the fields they read.
 struct CollisionInputs {
+    memory: Option<FrictionMemoryRefs>,
     /// The per-object statistics channel; see [`StatisticsRefs`].
     statistics: StatisticsRefs,
     x0: ppf_cts_compute::Handle,
@@ -3292,10 +3428,12 @@ impl Contact {
         grain_normal: ppf_cts_compute::Handle,
         residual: ppf_cts_compute::Handle,
         statistics: StatisticsRefs,
+        memory: Option<FrictionMemoryRefs>,
     ) -> NarrowPhaseInputs {
         let pattern = reference.pattern();
         NarrowPhaseInputs {
             statistics,
+            memory,
             grain_inv_inertia: self.grain_inv_inertia.handle(),
             grain_omega,
             grain_torque,
@@ -4585,6 +4723,7 @@ mod tests {
                     // `tests/kernels/friction_branches.cpp`.
                     residual.handle(),
                     statistics,
+                    None,
                 )
                 .expect("the assembly runs");
             {

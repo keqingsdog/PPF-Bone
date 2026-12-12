@@ -64,6 +64,7 @@
 #include "analytic_contact.kernel.cpp"
 #include "contact_assembly.kernel.cpp"
 #include "contact_statistics.kernel.cpp"
+#include "friction_memory.kernel.cpp"
 
 // Only the CPU scratch launch can use the reserved witness capacity.
 [[seam::device_fn]] inline bool contact_query_witness_mode(unsigned dyn_capacity) {
@@ -128,7 +129,19 @@ template <unsigned N, bool InteriorVF = false>
     // another pair had already moved. The copy holds the momentum, elastic and
     // strain-limit terms plus the analytic and collision-mesh contacts, which
     // assemble first for exactly this reason.
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt, unsigned mesh_kind, unsigned mesh_key_a, unsigned mesh_key_b,
     const unsigned *index,
     const SVecf<N> &weight, float ghat, float offset,
     float friction, unsigned multiplicity, bool include_friction, unsigned left,
@@ -245,7 +258,13 @@ template <unsigned N, bool InteriorVF = false>
         stiffness * barrier_edge_gradient(separation, ghat, offset, barrier);
     Mat3x3f hessian =
         stiffness * barrier_edge_hessian(separation, ghat, offset, barrier);
-    if (include_friction) {
+    if (include_friction && mesh_memory_active != 0u && !has_grain) {
+        if (record_capacity > 0u && friction > 0.0f) {
+            mesh_friction_record<N>(index, weight, normal, force, friction,
+                (float)multiplicity,
+                mesh_kind, mesh_key_a, mesh_key_b, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity);
+        }
+    } else if (include_friction) {
         Vec3f friction_gradient;
         Mat3x3f friction_hessian;
         Vec3f tangent;
@@ -377,7 +396,19 @@ template <unsigned N, bool InteriorVF = false>
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, unsigned barrier_id, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     unsigned first_index, unsigned second_index,
     unsigned *out_slot,
     compute::atomic_float_t *out_vertex_force,
@@ -489,7 +520,7 @@ template <unsigned N, bool InteriorVF = false>
     Vec3f unused_normal;
     const bool accepted = embed_contact<4, true>(
                     x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value,
-                    row_count, barrier_id, friction_eps, residual, dt, index,
+                    row_count, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, friction_memory_surface_kind((t1 - t0).cross(t2 - t0), p - t0), vertex_index, vertex_prop[index[1]].object_index, index,
                     weight, ghat,
                     offset, friction, 1u, true, vertex_index, face_index,
                     out_vertex_force, out_fixed_value, dyn_claim, dyn_row,
@@ -536,7 +567,19 @@ template <unsigned N, bool InteriorVF = false>
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, unsigned barrier_id, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     unsigned first_index, unsigned second_index,
     unsigned *out_slot,
     compute::atomic_float_t *out_vertex_force,
@@ -668,9 +711,22 @@ template <unsigned N, bool InteriorVF = false>
     Vec3f unused_friction;
     float unused_lambda;
     Vec3f unused_normal;
+    // THE SIDE, from a face the edge bounds, so the key agrees with the one
+    // the vertex had on that face; an edge bounding no face (a rod) has one.
+    unsigned surface_kind = FRICTION_KIND_POINT_SURFACE;
+    if (has_edge_face != 0u &&
+        edge_face_offset[edge_index + 1] > edge_face_offset[edge_index]) {
+        const Vec3u g = face[edge_face_index[edge_face_offset[edge_index]]];
+        const Vec3f g0 = x[g[0]];
+        const Vec3f g1 = x[g[1]];
+        const Vec3f g2 = x[g[2]];
+        surface_kind = friction_memory_surface_kind(
+            ((g1 - g0)).cross((g2 - g0)),
+            (p - g0));
+    }
     const bool accepted = embed_contact<3>(
                     x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value,
-                    row_count, barrier_id, friction_eps, residual, dt, index,
+                    row_count, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, surface_kind, vertex_index, vertex_prop[index[1]].object_index, index,
                     weight, ghat,
                     offset, friction, multiplicity, include_friction,
                     vertex_index, edge_index,
@@ -722,6 +778,17 @@ template <unsigned N, bool InteriorVF = false>
     // `dt` IS NOT REPEATED HERE. The grain block below already carries it, and
     // the friction anchor divides the pair's mass by the same substep.
     const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
     unsigned first_index, unsigned second_index,
     // THE SAND GRAIN INPUTS. A non-zero inverse inertia is what makes a vertex
     // a grain, and `dt` turns its angular velocity into the surface
@@ -894,7 +961,7 @@ template <unsigned N, bool InteriorVF = false>
     }
     const bool accepted = embed_contact<2>(
                     x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value,
-                    row_count, barrier_id, friction_eps, residual, dt, index,
+                    row_count, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, FRICTION_KIND_POINT_POINT, vertex_index, other, index,
                     weight, ghat,
                     offset, friction, multiplicity, include_friction,
                     vertex_index, other, out_vertex_force, out_fixed_value,
@@ -967,7 +1034,19 @@ template <unsigned N, bool InteriorVF = false>
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, unsigned barrier_id, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     unsigned first_index, unsigned second_index,
     unsigned *out_slot,
     compute::atomic_float_t *out_vertex_force,
@@ -1078,7 +1157,7 @@ template <unsigned N, bool InteriorVF = false>
     Vec3f unused_normal;
     const bool accepted = embed_contact<4>(
                     x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value,
-                    row_count, barrier_id, friction_eps, residual, dt, index,
+                    row_count, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, FRICTION_KIND_EDGE_EDGE, edge_index, vertex_prop[index[2]].object_index, index,
                     weight, ghat,
                     offset, friction, 1u, true, edge_index, other,
                     out_vertex_force, out_fixed_value, dyn_claim, dyn_row,
@@ -1149,6 +1228,17 @@ struct ContactPointFaceEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     compute::atomic_float_t *out_vertex_force;
     compute::atomic_float_t *out_fixed_value;
@@ -1185,7 +1275,7 @@ struct ContactPointFaceEmbed {
         overlap.elem1 = 0u;
         overlap.d2 = 0.0f;
         overlap.offset = 0.0f;
-        if (contact_point_face_at(x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, vertex_param, face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, query_index, primitive, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, contact_query_witness_mode(dyn_capacity))) {
+        if (contact_point_face_at(x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, vertex_param, face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, query_index, primitive, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, contact_query_witness_mode(dyn_capacity))) {
             ++count;
         }
         if (!contact_query_witness_mode(dyn_capacity) && overlap.flagged != 0u && out_overlap[query_index].flagged == 0u) {
@@ -1225,7 +1315,19 @@ struct ContactPointFaceEmbed {
     float friction_eps,
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     compute::atomic_float_t *out_vertex_force,
     compute::atomic_float_t *out_fixed_value,
     compute::atomic_uint_t *dyn_claim,
@@ -1249,7 +1351,7 @@ struct ContactPointFaceEmbed {
     if (!box.active) {
         return;
     }
-    ContactPointFaceEmbed embed{x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, vertex_param, face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, out_overlap, element, diag, 0u};
+    ContactPointFaceEmbed embed{x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, vertex_param, face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, out_overlap, element, diag, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
     if (witness_only) {
         compute::atomic_store(assembled + element, embed.count > 0u ? 1u : 0u);
@@ -1308,7 +1410,7 @@ struct ContactPointFaceEmbed {
     overlap.elem1 = 0u;
     overlap.d2 = 0.0f;
     overlap.offset = 0.0f;
-    const bool accepted = contact_point_face_at(x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, vertex_param, face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, pair[2 * k], pair[2 * k + 1], slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, false);
+    const bool accepted = contact_point_face_at(x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, vertex_param, face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, dt, pair[2 * k], pair[2 * k + 1], slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, false);
     if (overlap.flagged != 0u && out_overlap[k].flagged == 0u) {
         out_overlap[k] = overlap;
     }
@@ -1352,6 +1454,17 @@ struct ContactPointEdgeEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     compute::atomic_float_t *out_vertex_force;
     compute::atomic_float_t *out_fixed_value;
@@ -1385,7 +1498,7 @@ struct ContactPointEdgeEmbed {
         overlap.elem1 = 0u;
         overlap.d2 = 0.0f;
         overlap.offset = 0.0f;
-        if (contact_point_edge_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, vertex_param, edge_param, edge_face_index, edge_face_offset, has_edge_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, query_index, primitive, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, contact_query_witness_mode(dyn_capacity))) {
+        if (contact_point_edge_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, vertex_param, edge_param, edge_face_index, edge_face_offset, has_edge_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, query_index, primitive, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, contact_query_witness_mode(dyn_capacity))) {
             ++count;
         }
         if (!contact_query_witness_mode(dyn_capacity) && overlap.flagged != 0u && out_overlap[query_index].flagged == 0u) {
@@ -1420,7 +1533,19 @@ struct ContactPointEdgeEmbed {
     float friction_eps,
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     compute::atomic_float_t *out_vertex_force,
     compute::atomic_float_t *out_fixed_value,
     compute::atomic_uint_t *dyn_claim,
@@ -1444,7 +1569,7 @@ struct ContactPointEdgeEmbed {
     if (!box.active) {
         return;
     }
-    ContactPointEdgeEmbed embed{x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, vertex_param, edge_param, edge_face_index, edge_face_offset, has_edge_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, out_overlap, element, diag, 0u};
+    ContactPointEdgeEmbed embed{x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, vertex_param, edge_param, edge_face_index, edge_face_offset, has_edge_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, out_overlap, element, diag, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
     if (witness_only) {
         compute::atomic_store(assembled + element, embed.count > 0u ? 1u : 0u);
@@ -1505,7 +1630,7 @@ struct ContactPointEdgeEmbed {
     overlap.elem1 = 0u;
     overlap.d2 = 0.0f;
     overlap.offset = 0.0f;
-    const bool accepted = contact_point_edge_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, vertex_param, edge_param, edge_face_index, edge_face_offset, has_edge_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, pair[2 * k], pair[2 * k + 1], slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, false);
+    const bool accepted = contact_point_edge_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, vertex_param, edge_param, edge_face_index, edge_face_offset, has_edge_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, dt, pair[2 * k], pair[2 * k + 1], slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag, false);
     if (overlap.flagged != 0u && out_overlap[k].flagged == 0u) {
         out_overlap[k] = overlap;
     }
@@ -1555,6 +1680,17 @@ struct ContactPointPointEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     const float *grain_inv_inertia;
     const Vec3f *grain_omega;
@@ -1597,7 +1733,7 @@ struct ContactPointPointEmbed {
         overlap.elem1 = 0u;
         overlap.d2 = 0.0f;
         overlap.offset = 0.0f;
-        if (!contact_point_point_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, vertex_edge_index, vertex_edge_offset, has_vertex_edge, vertex_face_index, vertex_face_offset, has_vertex_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, query_index, primitive, grain_inv_inertia, grain_omega, dt, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, torque, stiffness, normal, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag)) {
+        if (!contact_point_point_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, vertex_edge_index, vertex_edge_offset, has_vertex_edge, vertex_face_index, vertex_face_offset, has_vertex_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, query_index, primitive, grain_inv_inertia, grain_omega, dt, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, torque, stiffness, normal, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag)) {
             if (overlap.flagged != 0u && out_overlap[query_index].flagged == 0u) {
             out_overlap[query_index] = overlap;
         }
@@ -1653,6 +1789,17 @@ struct ContactPointPointEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
     const float *grain_inv_inertia,
     const Vec3f *grain_omega,
     float dt,
@@ -1681,7 +1828,7 @@ struct ContactPointPointEmbed {
     if (!box.active) {
         return;
     }
-    ContactPointPointEmbed embed{x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, vertex_edge_index, vertex_edge_offset, has_vertex_edge, vertex_face_index, vertex_face_offset, has_vertex_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, grain_inv_inertia, grain_omega, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, grain_torque_vertex,
+    ContactPointPointEmbed embed{x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, vertex_edge_index, vertex_edge_offset, has_vertex_edge, vertex_face_index, vertex_face_offset, has_vertex_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, grain_inv_inertia, grain_omega, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, grain_torque_vertex,
                                  grain_stiffness_vertex, grain_normal_vertex,
                                  grains_present, out_overlap, element, diag, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
@@ -1759,7 +1906,7 @@ struct ContactPointPointEmbed {
     overlap.elem1 = 0u;
     overlap.d2 = 0.0f;
     overlap.offset = 0.0f;
-    const bool accepted = contact_point_point_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, vertex_edge_index, vertex_edge_offset, has_vertex_edge, vertex_face_index, vertex_face_offset, has_vertex_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, pair[2 * k], pair[2 * k + 1], grain_inv_inertia, grain_omega, dt, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, grain_torque, grain_stiffness, grain_normal, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag);
+    const bool accepted = contact_point_point_at(x0, x, face, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, vertex_edge_index, vertex_edge_offset, has_vertex_edge, vertex_face_index, vertex_face_offset, has_vertex_face, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, pair[2 * k], pair[2 * k + 1], grain_inv_inertia, grain_omega, dt, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, grain_torque, grain_stiffness, grain_normal, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag);
     if (overlap.flagged != 0u && out_overlap[k].flagged == 0u) {
         out_overlap[k] = overlap;
     }
@@ -1804,6 +1951,17 @@ struct ContactEdgeEdgeEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     compute::atomic_float_t *out_vertex_force;
     compute::atomic_float_t *out_fixed_value;
@@ -1837,7 +1995,7 @@ struct ContactEdgeEdgeEmbed {
         overlap.elem1 = 0u;
         overlap.d2 = 0.0f;
         overlap.offset = 0.0f;
-        if (contact_edge_edge_at(x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, query_index, primitive, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag)) {
+        if (contact_edge_edge_at(x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, query_index, primitive, slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag)) {
             ++count;
         }
         if (overlap.flagged != 0u && out_overlap[query_index].flagged == 0u) {
@@ -1867,7 +2025,19 @@ struct ContactEdgeEdgeEmbed {
     float friction_eps,
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     compute::atomic_float_t *out_vertex_force,
     compute::atomic_float_t *out_fixed_value,
     compute::atomic_uint_t *dyn_claim,
@@ -1891,7 +2061,7 @@ struct ContactEdgeEdgeEmbed {
     if (!box.active) {
         return;
     }
-    ContactEdgeEdgeEmbed embed{x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, out_overlap, element, diag, 0u};
+    ContactEdgeEdgeEmbed embed{x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, out_overlap, element, diag, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
     if (witness_only) {
         compute::atomic_store(assembled + element, embed.count > 0u ? 1u : 0u);
@@ -1949,7 +2119,7 @@ struct ContactEdgeEdgeEmbed {
     overlap.elem1 = 0u;
     overlap.d2 = 0.0f;
     overlap.offset = 0.0f;
-    const bool accepted = contact_edge_edge_at(x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, dt, pair[2 * k], pair[2 * k + 1], slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag);
+    const bool accepted = contact_edge_edge_at(x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, barrier_id, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, dt, pair[2 * k], pair[2 * k + 1], slot, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, overlap, diag);
     if (overlap.flagged != 0u && out_overlap[k].flagged == 0u) {
         out_overlap[k] = overlap;
     }

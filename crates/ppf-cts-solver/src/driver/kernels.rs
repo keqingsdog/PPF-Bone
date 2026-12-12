@@ -964,7 +964,16 @@ pub mod id {
     pub const AABB_REFIT_MERGE_THREE: KernelId = KernelId(397);
     pub const OBJECT_MOTION_PROJECT: KernelId = KernelId(398);
     pub const OBJECT_MOTION_ADD_PARTICULAR: KernelId = KernelId(399);
-    pub const COUNT: usize = 400;
+    pub const FRICTION_MEMORY_GATHER_WORD: KernelId = KernelId(400);
+    pub const FRICTION_MEMORY_SETTLE: KernelId = KernelId(401);
+    pub const FRICTION_MEMORY_HEAD: KernelId = KernelId(402);
+    pub const FRICTION_MEMORY_MERGE: KernelId = KernelId(403);
+    pub const FRICTION_LOAD_PREPARE: KernelId = KernelId(404);
+    pub const FRICTION_CONE_GATHER: KernelId = KernelId(405);
+    pub const FRICTION_LOAD_SETTLE: KernelId = KernelId(406);
+    pub const FRICTION_FRAME_APPLY: KernelId = KernelId(407);
+    pub const FRICTION_FROZEN_EMBED: KernelId = KernelId(408);
+    pub const COUNT: usize = 409;
 }
 
 // ===========================================================================
@@ -991,6 +1000,9 @@ pub mod id {
 // literal offsets the C++ renderings assert, so the four languages cannot
 // drift. It names `HostRef`, `KernelId`, `KernelArgs` and the `id` module from
 // this module's scope and declares none of them.
+include!(concat!(env!("OUT_DIR"), "/kernelgen/contact/friction_mesh_embed.entry.rs"));
+include!(concat!(env!("OUT_DIR"), "/kernelgen/contact/friction_memory.entry.rs"));
+include!(concat!(env!("OUT_DIR"), "/kernelgen/contact/friction_frame.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzz_root/root_motion.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_object_motion/object_motion.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_joint_ext/angular_control.entry.rs"));
@@ -4780,6 +4792,90 @@ pub static TABLE: [KernelDecl; id::COUNT] = [
     decl_generated(id::OBJECT_MOTION_ADD_PARTICULAR, OBJECT_MOTION_ADD_PARTICULAR_NAME,
         Scatter::Disjoint, 8.0, size_of::<ObjectMotionAddParticularArgs>(),
         OBJECT_MOTION_ADD_PARTICULAR_HOST_REF_OFFSETS),
+    decl_generated(
+        id::FRICTION_MEMORY_GATHER_WORD,
+        FRICTION_MEMORY_GATHER_WORD_NAME,
+        // An entry writes its own word.
+        Scatter::Disjoint,
+        2.0,
+        size_of::<FrictionMemoryGatherWordArgs>(),
+        FRICTION_MEMORY_GATHER_WORD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_MEMORY_SETTLE,
+        FRICTION_MEMORY_SETTLE_NAME,
+        // An entry writes its own memory slot.
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FrictionMemorySettleArgs>(),
+        FRICTION_MEMORY_SETTLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_MEMORY_HEAD,
+        FRICTION_MEMORY_HEAD_NAME,
+        // An entry writes its own flag.
+        Scatter::Disjoint,
+        4.0,
+        size_of::<FrictionMemoryHeadArgs>(),
+        FRICTION_MEMORY_HEAD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_MEMORY_MERGE,
+        FRICTION_MEMORY_MERGE_NAME,
+        // A run's head writes the run's own memory slot.
+        Scatter::Disjoint,
+        10.0,
+        size_of::<FrictionMemoryMergeArgs>(),
+        FRICTION_MEMORY_MERGE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_LOAD_PREPARE,
+        FRICTION_LOAD_PREPARE_NAME,
+        // A vertex writes its own load.
+        Scatter::Disjoint,
+        4.0,
+        size_of::<FrictionLoadPrepareArgs>(),
+        FRICTION_LOAD_PREPARE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_CONE_GATHER,
+        FRICTION_CONE_GATHER_NAME,
+        // Every pair adds into the sums of the vertices it names, which other
+        // pairs share.
+        Scatter::Atomic,
+        10.0,
+        size_of::<FrictionConeGatherArgs>(),
+        FRICTION_CONE_GATHER_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_LOAD_SETTLE,
+        FRICTION_LOAD_SETTLE_NAME,
+        // A vertex writes its own load.
+        Scatter::Disjoint,
+        4.0,
+        size_of::<FrictionLoadSettleArgs>(),
+        FRICTION_LOAD_SETTLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_FRAME_APPLY,
+        FRICTION_FRAME_APPLY_NAME,
+        // Every entry adds into the rows of the vertices and frames it names,
+        // which other entries share.
+        Scatter::Atomic,
+        30.0,
+        size_of::<FrictionFrameApplyArgs>(),
+        FRICTION_FRAME_APPLY_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FRICTION_FROZEN_EMBED,
+        FRICTION_FROZEN_EMBED_NAME,
+        // Every entry adds into the force rows and matrix blocks of the
+        // vertices it names, which other entries share.
+        Scatter::Atomic,
+        20.0,
+        size_of::<FrictionFrozenEmbedArgs>(),
+        FRICTION_FROZEN_EMBED_HOST_REF_OFFSETS,
+    ),
 ];
 
 #[cfg(test)]
