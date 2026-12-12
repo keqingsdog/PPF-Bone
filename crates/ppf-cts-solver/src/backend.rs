@@ -1051,8 +1051,8 @@ impl Backend {
     }
 
     fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
-        use crate::driver::adaptive_controller::AdaptiveCgPolicy::{Disabled, Sticky};
-        self.adaptive_cg_policy.unwrap_or_else(|| if adaptive_cg_retry_enabled() { Sticky } else { Disabled })
+        self.adaptive_cg_policy
+            .unwrap_or(crate::driver::adaptive_controller::AdaptiveCgPolicy::Ordinary)
     }
 
     fn rigid_frame<'a>(
@@ -1757,7 +1757,7 @@ impl Backend {
                 frame:self.state.curr_frame,accepted_time:self.state.time,previous_dt:self.state.prev_dt,
                 sealed_frames:sim_args.frames,fps:sim_args.fps,param_bytes:param_bytes.clone(),scene_uuid:scene_uuid.clone(),scene_inputs_sha256:scene_inputs_sha256.clone(),
                 filtered_links:self.checkpoint_filtered,joint_accepted:self.checkpoint_accepted,
-                adaptive:self.checkpoint_adaptive.clone().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(crate::builder::make_param(sim_args).dt)),adaptive_enabled:self.cg_retry_policy().enabled(),adaptive_start_time:self.checkpoint_adaptive_start,runtime}
+                adaptive:self.checkpoint_adaptive.clone().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(crate::builder::make_param(sim_args).dt)),adaptive_enabled:self.cg_retry_policy().is_interval(),adaptive_start_time:self.checkpoint_adaptive_start,runtime}
         });
         let sand_mask=crate::checkpoint_sand::mask(dataset).unwrap_or_else(|e|panic!("{e}"));
         if sand_mask.is_some() && history.is_none(){panic!("CHECKPOINT_SAND_INVALID: accepted history context missing");}
@@ -2609,6 +2609,7 @@ impl Backend {
         // ordinary default may try the new, narrowly audited CPU fallback.
         let ordinary_retry_enabled = env!("PPF_BACKEND") == "cpu"
             && !std::env::var_os("PPF_ADAPTIVE_CG_RETRY").is_some_and(|v| v == "0");
+        let local_host_cg_retry = adaptive_cg_retry_enabled();
         let animation_inputs_need_preparation = time_sensitive_inputs || collision_windows_enabled
             || !rest_shape_keyframes.is_empty() || material_keyframes.as_ref().is_some_and(|keys| !keys.is_empty());
         let mut animation_steps = AnimationStepPolicy::new();
@@ -2774,7 +2775,7 @@ impl Backend {
             // make_constraint, interp_rest_shape, and advance all use the same,
             // freshly-interpolated param.dt; otherwise a dt keyframe would land
             // one step late, targeting pins/rest at the previous step's dt.
-            let adaptive_retry = adaptive_cg_policy.enabled();
+            let adaptive_retry = adaptive_cg_policy.is_interval();
             let host_fem_retry = soft_owned.as_ref().is_some_and(|o|!o.records.is_empty());
             let host_material_retry = self.material_spin_overlay.is_some();
             // Only an installed, selected continuous scene can opt into the
@@ -2789,7 +2790,7 @@ impl Backend {
             let cg_limit = param.cg_max_iter;
             let cg_tolerance = param.cg_tol;
             let retry_run = crate::driver::adaptive_controller::logical_step(
-                adaptive_retry, host_fem_retry||host_material_retry||animation_requested, &mut adaptive_controller,
+                &mut adaptive_controller,
                 adaptive_intervals.as_mut(), &mut param,
                 logical_start_time, &adaptive_configuration, cg_limit, cg_tolerance,
                 |param| scene.update_param(sim_args, logical_start_time, param),
@@ -2837,7 +2838,10 @@ impl Backend {
             } else {
                 selection.initial_trial_h
             };
-            let retry_for_cg = adaptive_retry || (animation_active
+            // Preserve existing explicit PCG retries in proven native host
+            // transactions, but do not carry their h into the next step.
+            let retry_for_cg = adaptive_retry || (host_domain_retry && local_host_cg_retry)
+                || (animation_active
                 && (initial_trial_h > nominal_h || (work_animation && initial_trial_h < nominal_h)));
             let seed_snapshot = std::rc::Rc::new(std::cell::RefCell::new(AdaptiveSeedSnapshotGuard::new()));
             let attempt_seed = seed_snapshot.clone();
@@ -2911,7 +2915,7 @@ impl Backend {
             let run = if host_domain_retry {
                 crate::driver::adaptive_retry::run_host_attempts(&mut prepare,|token| { let r=crate::driver::cancel_host_retry(token); #[cfg(all(test, feature="cpu"))] if r.is_ok(){backend_save_fixture::observe_cancel();} r },
                     move || {let r=host_finish_seed.borrow_mut().finish(); #[cfg(all(test, feature="cpu"))] if r.is_ok(){backend_save_fixture::observe_finish();} r},initial_trial_h,logical_start_time,
-                    crate::driver::adaptive_retry::MAX_REJECTIONS,selection.controller_ceiling_h)
+                    crate::driver::adaptive_retry::MAX_REJECTIONS)
                     .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal))
             } else {
                 let mut retry_ops = crate::driver::adaptive_retry::ClosureRetryAttemptOps::new(
@@ -2935,7 +2939,7 @@ impl Backend {
                 use crate::driver::adaptive_retry::RetryAttemptOps as _;
                 let attempt = retry_ops.prepare_and_advance(nominal_h, 0, 0, 0);
                 retry_ops.finish();
-                crate::driver::adaptive_retry::RetryRun { save_requested:false, result: attempt.result, requested_h: nominal_h, retry_count: 0, events: Vec::new(),cg_ceiling_candidate:None,final_remaining_budget:None }
+                crate::driver::adaptive_retry::RetryRun { save_requested:false, result: attempt.result, requested_h: nominal_h, retry_count: 0, events: Vec::new(),final_remaining_budget:None }
                 }
             };
             let measured_work = work_scope.map(animation_work::WorkScope::finish);
