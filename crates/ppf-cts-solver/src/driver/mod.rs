@@ -124,6 +124,8 @@ mod collider;
 pub(crate) mod friction_memory;
 mod collision_window;
 pub(crate) mod force_field;
+#[cfg(feature = "cpu")]
+mod ordered_geom_cache;
 pub mod contact;
 #[cfg(feature = "cpu")]
 mod rigid_query_cull;
