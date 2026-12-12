@@ -507,14 +507,21 @@ fn contact_cap_retry_duration(cap: NewtonCap, result: &StepResult, start: f64) -
 
 #[cfg(test)]
 pub unsafe fn advance<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState)->FatalResult<StepResult> {
-    advance_standard(device,data,param,state,None,false)
+    advance_standard(device, data, param, state, None, StandardRetryRoute::Normal)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StandardRetryRoute {
+    Normal,
+    LegacyStaticContact,
+    Ordinary,
 }
 
 pub(super) unsafe fn advance_standard<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState,
-    adaptive_cg:Option<(bool,u32)>, allow_contact_subdivision:bool)->FatalResult<StepResult> {
-    // The adaptive route already snapshots the four mutable trial buffers.
-    // Keep the no-adaptive-CG path free of per-step snapshot allocations.
-    let contact_subdivision = allow_contact_subdivision && adaptive_cg.is_some()
+    adaptive_cg:Option<(bool,u32)>, route:StandardRetryRoute)->FatalResult<StepResult> {
+    // A Newton cap has a rollback proof only for this existing static,
+    // ordinary pure-rigid contact scope. Do not infer it for other scenes.
+    let static_contact_cap = route != StandardRetryRoute::Normal && adaptive_cg.is_some()
         && (*param).playback == 1.0
         && (*param).fix_xz == 0.0 && !(*param).disable_contact
         && state.rigid.n_bodies != 0 && state.contact.is_some()
@@ -525,7 +532,9 @@ pub(super) unsafe fn advance_standard<D:Device>(device:&mut D,data:&DataSet,para
         && !state.joints.active() && !state.joints.has_control() && !state.joints.curves.active() && !state.hard.active()
         && !state.object_motion.active() && state.plane_friction.is_none() && state.sizes.grains == 0;
     advance_impl(device,data,param,state,adaptive_cg.is_some_and(|(skip,_)|skip),adaptive_cg.map(|(_,budget)|budget),
-        adaptive_cg.is_some(),false,false,false,None,None,None,false,None,contact_subdivision)
+        adaptive_cg.is_some(),false,false,false,None,None,None,false,None,
+        static_contact_cap && route == StandardRetryRoute::LegacyStaticContact,
+        static_contact_cap && route == StandardRetryRoute::Ordinary)
 }
 
 pub(crate) struct FemHostRefusal {
@@ -558,7 +567,7 @@ pub(super) unsafe fn advance_host<D:Device>(device:&mut D,data:&DataSet,param:*m
     let mut pcg_failed_dt=None;
     let route_domain=allow_kinematics||allow_fem||allow_swing||state.joints.material_spin_active()||state.joints.soft.material_spin_active();
     let result=advance_impl(device,data,param,state,control_boundary_already_applied,Some(rejection_budget),allow_cg,allow_fem,allow_swing,allow_newton,
-        if route_domain{Some(&mut refusal)}else{None},prepared,Some(&mut pcg_failed_dt),allow_kinematics,affine_pins,false)?;
+        if route_domain{Some(&mut refusal)}else{None},prepared,Some(&mut pcg_failed_dt),allow_kinematics,affine_pins,false,false)?;
     Ok((result,refusal,pcg_failed_dt))
 }
 
@@ -611,7 +620,8 @@ mod object_hint_fallback_tests {
 unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState,
     control_boundary_already_applied:bool,retry_budget:Option<u32>,allow_cg:bool,allow_fem:bool,allow_swing:bool,allow_newton:bool,
     mut domain_sink:Option<&mut Option<HostDomainRefusal>>,prepared:Option<crate::joint_root_motion_state::NativeStep>,mut pcg_sink:Option<&mut Option<f32>>,allow_kinematics:bool,
-    affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>, contact_subdivision:bool)->FatalResult<StepResult> {
+    affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>, contact_subdivision:bool,
+    ordinary_contact_cap:bool)->FatalResult<StepResult> {
     if !control_boundary_already_applied {
         super::roots::control_boundary(device,data,state,param)?;
     }
@@ -904,9 +914,20 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             }
             state.fem_roots.abort();
             let adaptive_cap=adaptive_retry&&outcome.as_ref().is_ok_and(|r|r.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
+            let ordinary_newton_cap = if ordinary_contact_cap && !committed {
+                newton_candidate.zip(outcome.as_ref().ok()).and_then(|(cap, result)| {
+                    // B0 is pre-C3. Since the outer loop halves its requested
+                    // duration, require that B0 actually tried that duration.
+                    (cap.dt.to_bits() == history.2.to_bits())
+                        .then_some(cap)
+                        .filter(|cap| contact_cap_retry_duration(*cap, result, history.0).is_some())
+                })
+            } else {
+                None
+            };
             // A new non-root angular path must preserve unrelated/postcommit
             // native failures. Only the precommit domain marker requests rollback.
-            if !rotating_root && !wants_retry && !adaptive_cap {state.roots.retry_step(None);return outcome.map(|mut result|{result.retry_rejections=rejections;result});}
+            if !rotating_root && !wants_retry && !adaptive_cap && ordinary_newton_cap.is_none() {state.roots.retry_step(None);return outcome.map(|mut result|{result.retry_rejections=rejections;result});}
             // No accepted pose/history or plastic creep can have run: the curve
             // gate is before C3. Check that explicitly before restoring trial data.
             if ((*param).time,(*param).prev_dt,(*param).dt)!=history {
@@ -917,9 +938,16 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             state.grain_omega.copy_from(device,&omega)?;
             state.eval_x.copy_from(device,&state.positions)?;
             if let Some(tx)=state.roots.transaction.as_mut(){tx.abort_trial();}
-            if adaptive_cap {
+            if adaptive_cap || ordinary_newton_cap.is_some() {
                 state.roots.retry_step(None);
-                return outcome.map(|mut result|{result.retry_rejections=rejections;result});
+                return outcome.map(|mut result| {
+                    if let Some(cap) = ordinary_newton_cap {
+                        result.retry_reason = super::adaptive_retry::REASON_ORDINARY_NEWTON_CAP;
+                        result.retry_iterations = cap.step;
+                    }
+                    result.retry_rejections = rejections;
+                    result
+                });
             }
             if !wants_retry {state.roots.retry_step(None);return outcome;}
             let root_request=if state.roots.curve_retry {state.roots.retry_request()}else{None};

@@ -1105,7 +1105,7 @@ pub unsafe extern "C" fn initialize(data: *const DataSet, param: *const ParamSet
 /// `result` must point at a writable `StepResult`.
 #[no_mangle]
 pub unsafe extern "C" fn advance(result: *mut StepResult) {
-    let _ = advance_entry(result, None, false);
+    let _ = advance_entry(result, None, step::StandardRetryRoute::Normal);
 }
 
 /// Opt-in step entry. `continuation` is zero for a new physical start and the
@@ -1117,14 +1117,54 @@ pub unsafe extern "C" fn advance_retry(
     continuation: u64,
     rejection_budget: u32,
 ) -> u64 {
-    advance_entry(result, Some((continuation, rejection_budget)), false)
+    advance_entry(result, Some((continuation, rejection_budget)), step::StandardRetryRoute::Normal)
 }
 
 pub(crate) unsafe fn advance_static_inputs(
     result: &mut StepResult, retry: Option<(u64,u32)>,
 ) -> u64 {
-    advance_entry(result, retry, true)
+    advance_entry(result, retry, step::StandardRetryRoute::LegacyStaticContact)
 }
+
+/// This is separate from the shared nominal-dt lifecycle. Only the native
+/// CPU and a currently audited rollback state can produce a new fallback
+/// token; all other target/scene routes retain their existing behavior.
+fn ordinary_retry_state_supported(
+    state: &state::SolverState,
+    playback: f32,
+    fix_xz: f32,
+    has_translation_locks: bool,
+) -> bool {
+    env!("PPF_BACKEND") == "cpu"
+        && playback == 1.0 && fix_xz == 0.0 && !has_translation_locks
+        && !state.hard.active()
+        && state.roots.transaction.is_none() && state.fem_roots.runtime.is_none()
+        && !state.joints.active() && !state.joints.has_control()
+        && !state.joints.curves.active() && !state.joints.soft.active()
+        && !state.object_motion.active() && !state.object_force.active()
+        && !state.plastic.any() && state.plane_friction.is_none() && state.sizes.grains == 0
+        && matches!(state.pcg.residual_policy, crate::args::MeshResidualPolicy::Strict)
+}
+
+pub(crate) fn ordinary_retry_scope(
+    playback: f32,
+    fix_xz: f32,
+    has_translation_locks: bool,
+) -> Result<bool, Fatal> {
+    if env!("PPF_BACKEND") != "cpu" {
+        return Ok(false);
+    }
+    let guard = SOLVER.lock().map_err(|_| Fatal::invariant("ORDINARY_RETRY: solver lock poisoned"))?;
+    let state = guard.as_ref().ok_or_else(|| Fatal::invariant("ORDINARY_RETRY: no live state"))?;
+    Ok(ordinary_retry_state_supported(state, playback, fix_xz, has_translation_locks))
+}
+
+pub(crate) unsafe fn advance_ordinary_inputs(
+    result: &mut StepResult, continuation: u64, rejection_budget: u32,
+) -> u64 {
+    advance_entry(result, Some((continuation, rejection_budget)), step::StandardRetryRoute::Ordinary)
+}
+
 /// Capture the exact pre-override previous-position seed. Angular velocity
 /// seeds accumulate, so every candidate must restore these bytes before its
 /// h-specific overrides are applied.
@@ -1207,6 +1247,7 @@ pub(crate) enum HostAdvanceOutcome {
     Accepted(StepResult),
     Refused(StepResult),
     PcgCap{result:StepResult,continuation:u64,failed_dt:f32},
+    OrdinaryRetry{result:StepResult,continuation:u64},
     FemMaterialRejected{refusal:step::FemHostRefusal,continuation:u64},
     SwingSampleRejected{refusal:step::SwingHostRefusal,continuation:u64},
     ChartPathRejected{refusal:step::ChartHostRefusal,continuation:u64},
@@ -1439,7 +1480,9 @@ unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:
     else {Ok(HostAdvanceOutcome::Refused(result))}
 }
 
-unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>, allow_contact_subdivision: bool) -> u64 {
+unsafe fn advance_entry(
+    result: *mut StepResult, retry: Option<(u64, u32)>, route: step::StandardRetryRoute,
+) -> u64 {
     if result.is_null() {
         return 0;
     }
@@ -1477,6 +1520,20 @@ unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>, allo
             "solver driver: initialize() accepted this scene without sizing the solver state",
         ));
     };
+    let ordinary = route == step::StandardRetryRoute::Ordinary;
+    if ordinary && (retry.is_none_or(|(_, budget)| budget > adaptive_retry::ORDINARY_MAX_REJECTIONS)
+        || !ordinary_retry_state_supported(
+        state, (*param).playback, (*param).fix_xz, (*dataset).translation_lock.size != 0,
+    )) {
+        drop(guard);
+        fatal_exit(Fatal::invariant("ORDINARY_RETRY: live native state is outside the rollback scope"));
+    }
+    // Use the accepted clock from before any candidate work. A typed failure
+    // alone is not permission to continue if accepted history has advanced.
+    let accepted_clock = || (
+        (*param).time.to_bits(), (*param).time_f32.to_bits(), (*param).prev_dt.to_bits(),
+    );
+    let start_clock = ordinary.then(|| accepted_clock());
     let (skip_boundary, budget) = retry.map(|(token, budget)| {
         if token == 0 {
             if state.adaptive_retry_token != 0 {
@@ -1498,7 +1555,7 @@ unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>, allo
     // to the scene's buffers is alive here.
     let outcome = match with_device(|device| {
         step::advance_standard(device, &*dataset, param, state,
-            retry.map(|_|(skip_boundary,budget)), allow_contact_subdivision)
+            retry.map(|_|(skip_boundary,budget)), route)
     }) {
         Ok(outcome) => outcome,
         Err(fatal) => {
@@ -1507,9 +1564,16 @@ unsafe fn advance_entry(result: *mut StepResult, retry: Option<(u64, u32)>, allo
         }
     };
     let returned_token = if let Some((continuation, budget)) = retry {
-        let can_retry = adaptive_retry::may_continue(
-            outcome.retry_reason, outcome.retry_rejections, budget,
-        );
+        let can_retry = if ordinary {
+            let typed = adaptive_retry::ordinary_retryable(&outcome);
+            if typed && start_clock != Some(accepted_clock()) {
+                drop(guard);
+                fatal_exit(Fatal::invariant("ORDINARY_RETRY: failed trial changed the accepted clock"));
+            }
+            typed && outcome.retry_rejections < budget
+        } else {
+            adaptive_retry::may_continue(outcome.retry_reason, outcome.retry_rejections, budget)
+        };
         if can_retry {
             let token = if continuation == 0 {
                 match NEXT_ADAPTIVE_RETRY_TOKEN.fetch_update(

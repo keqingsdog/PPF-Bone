@@ -2605,6 +2605,10 @@ impl Backend {
         let static_contact_inputs = !time_sensitive_inputs && !collision_windows_enabled
             && rest_shape_keyframes.is_empty() && !scene.has_material_animation()
             && !crate::plastic_state::PlasticKinds::of(&dataset).any();
+        // Preserve the explicitly disabled baseline; with no setting the
+        // ordinary default may try the new, narrowly audited CPU fallback.
+        let ordinary_retry_enabled = env!("PPF_BACKEND") == "cpu"
+            && !std::env::var_os("PPF_ADAPTIVE_CG_RETRY").is_some_and(|v| v == "0");
         let animation_inputs_need_preparation = time_sensitive_inputs || collision_windows_enabled
             || !rest_shape_keyframes.is_empty() || material_keyframes.as_ref().is_some_and(|keys| !keys.is_empty());
         let mut animation_steps = AnimationStepPolicy::new();
@@ -2799,6 +2803,17 @@ impl Backend {
                 && !host_fem_retry && !host_swing_retry && !host_material_retry
                 && crate::driver::host_kinematics_retry_scope(param.playback).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
             let host_domain_retry=host_fem_retry||host_swing_retry||host_material_retry||host_kinematics_retry;
+            // Query the live scene as it may acquire new scheduled input
+            // at a hold/reload. A frozen "static at launch" flag is not
+            // sufficient permission to retry with freshly sampled inputs.
+            let ordinary_retry = ordinary_retry_enabled && !adaptive_retry && !host_domain_retry
+                && !animation_requested && !collision_windows_enabled && !scene.has_time_sensitive_inputs()
+                && !scene.has_authored_collision_windows() && self.connected_collision.is_none()
+                && rest_shape_keyframes.is_empty() && !scene.has_material_animation()
+                && !crate::plastic_state::PlasticKinds::of(&dataset).any()
+                && crate::driver::ordinary_retry_scope(param.playback, param.fix_xz,
+                    dataset.translation_lock.size != 0)
+                    .unwrap_or_else(|fatal| crate::driver::report_host_fatal(fatal));
             // With external time-dependent inputs, only use the already
             // prepared host paths that resample the actual trial endpoint.
             // Root/FEM programs owned by the native solver still plan their
@@ -2873,11 +2888,16 @@ impl Backend {
                 unsafe { crate::driver::advance_host_swing(continuation,remaining_rejections,retry_for_cg,prepared) }
             } else {
                 let mut result=StepResult::default();
-                let returned=if retry_for_cg && static_contact_inputs {
+                let returned=if ordinary_retry {
+                    unsafe { crate::driver::advance_ordinary_inputs(&mut result, continuation, remaining_rejections) }
+                } else if retry_for_cg && static_contact_inputs {
                     unsafe {crate::driver::advance_static_inputs(&mut result,
                         retry_for_cg.then_some((continuation,remaining_rejections)))}
                 }else if retry_for_cg {unsafe{advance_retry(&mut result,continuation,remaining_rejections)}}else{unsafe{advance(&mut result)};0};
                 if result.success(){Ok(crate::driver::HostAdvanceOutcome::Accepted(result))}
+                else if ordinary_retry {
+                    Ok(crate::driver::HostAdvanceOutcome::OrdinaryRetry{result,continuation:returned})
+                }
                 else if result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {Ok(crate::driver::HostAdvanceOutcome::PcgCap{result,continuation:returned,failed_dt:candidate_h})}
                 else {Ok(crate::driver::HostAdvanceOutcome::Refused(result))}
             };
@@ -2898,7 +2918,8 @@ impl Backend {
                     |h,index,token,budget| match prepare(h,index,token,budget).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal)) {
                         crate::driver::HostAdvanceOutcome::KinematicsShortened{..}=>unreachable!("C ABI cannot return a kinematics retry"),
                         crate::driver::HostAdvanceOutcome::Accepted(result)|crate::driver::HostAdvanceOutcome::Refused(result)=>crate::driver::adaptive_retry::RetryAttempt{result,continuation:0},
-                        crate::driver::HostAdvanceOutcome::PcgCap{result,continuation,..}=>crate::driver::adaptive_retry::RetryAttempt{result,continuation},
+                        crate::driver::HostAdvanceOutcome::PcgCap{result,continuation,..}
+                        |crate::driver::HostAdvanceOutcome::OrdinaryRetry{result,continuation}=>crate::driver::adaptive_retry::RetryAttempt{result,continuation},
                         crate::driver::HostAdvanceOutcome::FemMaterialRejected{..}=>unreachable!("C ABI cannot return a FEM retry"),
                         crate::driver::HostAdvanceOutcome::SwingSampleRejected{..}=>unreachable!("C ABI cannot return a swing retry"),
                         crate::driver::HostAdvanceOutcome::ChartPathRejected{..}=>unreachable!("C ABI cannot return a host chart retry"),
@@ -2908,7 +2929,9 @@ impl Backend {
                     },
                     |token| unsafe { adaptive_retry_cancel(token) },
                     move || unsafe { finish_seed.borrow_mut().finish() });
-                if retry_for_cg {crate::driver::adaptive_retry::run_adaptive_attempts(&mut retry_ops,initial_trial_h,logical_start_time,crate::driver::adaptive_retry::MAX_REJECTIONS)} else {
+                if ordinary_retry {
+                    crate::driver::adaptive_retry::run_ordinary_attempts(&mut retry_ops, nominal_h, logical_start_time)
+                } else if retry_for_cg {crate::driver::adaptive_retry::run_adaptive_attempts(&mut retry_ops,initial_trial_h,logical_start_time,crate::driver::adaptive_retry::MAX_REJECTIONS)} else {
                 use crate::driver::adaptive_retry::RetryAttemptOps as _;
                 let attempt = retry_ops.prepare_and_advance(nominal_h, 0, 0, 0);
                 retry_ops.finish();
@@ -2916,10 +2939,10 @@ impl Backend {
                 }
             };
             let measured_work = work_scope.map(animation_work::WorkScope::finish);
-            // When adaptive CG is disabled, logical_step's legacy no-host
-            // branch does not install a dt restore guard. A swing-only host
-            // refusal may have changed dt even though the authored dt did not.
-            if (host_swing_retry || host_kinematics_retry) && !adaptive_retry {param.dt=nominal_h;}
+            if ordinary_retry && run.retry_count != 0 {
+                info!("ORDINARY_STEP_RETRY: start={logical_start_time:.17e} authored_h={nominal_h:.9e} last_h={:.9e} retries={} accepted={}",
+                    run.requested_h, run.retry_count, run.result.success());
+            }
             if animation_active && run.result.success() {
                 let accepted_h = run.result.time - logical_start_time;
                 let rejections = run.retry_count.saturating_add(run.result.retry_rejections);

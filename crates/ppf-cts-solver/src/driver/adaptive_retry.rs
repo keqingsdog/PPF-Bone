@@ -1,10 +1,16 @@
-//! Small policy surface shared by the opt-in adaptive step path and host tests.
-//! It classifies only typed finite PCG iteration-cap reports; it does not
-//! inspect logs, commit time, or mutate solver state.
+//! Bounded retry policy for the ordinary and explicitly adaptive host lanes.
+//! Only the native step may prove a typed precommit refusal; scope, rollback
+//! and input resampling are prerequisites, not inferred from a log message.
 
 use crate::data::StepResult;
 
 pub const MAX_REJECTIONS: u32 = 16;
+/// Ordinary rollback is deliberately bounded more tightly than the legacy
+/// controller, with one shared budget for either refusal.
+pub(crate) const ORDINARY_MAX_REJECTIONS: u32 = 4;
+/// Internal StepResult reason, minted only after the native ordinary
+/// rigid-contact Newton-cap rollback. Not used by the legacy C entries.
+pub(crate) const REASON_ORDINARY_NEWTON_CAP: u32 = 3;
 /// Identifies the typed, bounded pre-C5 FEM material retry host contract.
 pub(crate) const FEM_RETRY_HOST_CAPABILITY: &str = "typed_b32_v1";
 pub const REASON_NONE: u32 = crate::data::RETRY_REASON_NONE;
@@ -86,6 +92,42 @@ pub fn run_adaptive_attempts<O: RetryAttemptOps>(
     start_time: f64,
     rejection_budget: u32,
 ) -> RetryRun {
+    run_attempts(ops, nominal_h, start_time, rejection_budget, |result| {
+        !result.success() && result.retry_reason == REASON_PCG_CAP
+    })
+}
+
+/// The caller starts at the authored duration every logical step. A consumed
+/// budget or destroyed continuation cannot turn any other failure into retry.
+pub(crate) fn run_ordinary_attempts<O: RetryAttemptOps>(
+    ops: &mut O,
+    nominal_h: f32,
+    start_time: f64,
+) -> RetryRun {
+    run_attempts(ops, nominal_h, start_time, ORDINARY_MAX_REJECTIONS, ordinary_retryable)
+}
+
+pub(crate) fn ordinary_retryable(result: &StepResult) -> bool {
+    if result.success() || !result.ccd_success || !result.intersection_free
+        || !result.pin_feasible || !result.contact_separated
+    {
+        return false;
+    }
+    match result.retry_reason {
+        REASON_PCG_CAP => !result.pcg_success && result.newton_progress
+            && result.retry_iterations > 0 && result.retry_residual.is_finite(),
+        REASON_ORDINARY_NEWTON_CAP => result.pcg_success && !result.newton_progress,
+        _ => false,
+    }
+}
+
+fn run_attempts<O: RetryAttemptOps>(
+    ops: &mut O,
+    nominal_h: f32,
+    start_time: f64,
+    rejection_budget: u32,
+    classify: impl Fn(&StepResult) -> bool,
+) -> RetryRun {
     let mut requested_h = nominal_h;
     let mut remaining = rejection_budget;
     let mut continuation = 0u64;
@@ -98,9 +140,7 @@ pub fn run_adaptive_attempts<O: RetryAttemptOps>(
             continuation,
             remaining,
         );
-        let retryable = !attempt.result.success()
-            && attempt.result.retry_reason == REASON_PCG_CAP
-            && attempt.continuation != 0;
+        let retryable = attempt.continuation != 0 && classify(&attempt.result);
         if retryable {
             let next_budget = remaining_after(remaining, attempt.result.retry_rejections, true);
             let next_h = next_half_h(requested_h, start_time);
@@ -180,6 +220,7 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
                 remaining=remaining_after(remaining,result.retry_rejections,false).ok_or_else(||super::scene::Fatal::invariant("HOST_RETRY: refused native rejection budget overflow"))?;
                 return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,cg_ceiling_candidate:Some(ceiling),final_remaining_budget:Some(remaining)});
             }
+            O::OrdinaryRetry{..}=>unreachable!("ordinary fallback uses the static attempt coordinator"),
             O::PcgCap{result,continuation,failed_dt}=>{
                 let next_budget=remaining_after(remaining,result.retry_rejections,true);
                 let next_h=next_half_h(failed_dt,start);
@@ -497,5 +538,94 @@ mod tests {
         assert!(may_continue(REASON_PCG_CAP, 15, 16));
         assert!(!may_continue(REASON_PCG_CAP, 16, 16));
         assert!(!may_continue(REASON_UNSUPPORTED, 0, 16));
+    }
+}
+
+
+#[cfg(test)]
+mod ordinary_tests {
+    use super::*;
+
+    fn clean() -> StepResult {
+        StepResult {
+            ccd_success: true, pcg_success: true, intersection_free: true,
+            newton_progress: true, pin_feasible: true, contact_separated: true,
+            ..Default::default()
+        }
+    }
+
+    fn pcg() -> StepResult {
+        StepResult { pcg_success: false, retry_reason: REASON_PCG_CAP,
+            retry_iterations: 12, retry_residual: 0.25, ..clean() }
+    }
+
+    fn newton() -> StepResult {
+        StepResult { newton_progress: false, retry_reason: REASON_ORDINARY_NEWTON_CAP,
+            retry_iterations: 4, ..clean() }
+    }
+
+    #[test]
+    fn ordinary_requires_an_explicit_typed_numeric_refusal_and_other_gates() {
+        assert!(ordinary_retryable(&pcg()));
+        assert!(ordinary_retryable(&newton()));
+        assert!(!ordinary_retryable(&clean()));
+        assert!(!ordinary_retryable(&StepResult { retry_reason: REASON_NONE, ..newton() }));
+        assert!(!ordinary_retryable(&StepResult { retry_reason: REASON_UNSUPPORTED, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { retry_residual: f32::NAN, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { retry_iterations: 0, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { ccd_success: false, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { intersection_free: false, ..newton() }));
+        assert!(!ordinary_retryable(&StepResult { contact_separated: false, ..newton() }));
+        assert!(!ordinary_retryable(&StepResult { pin_feasible: false, ..newton() }));
+    }
+
+    #[derive(Default)]
+    struct Script {
+        replies: std::collections::VecDeque<RetryAttempt>,
+        calls: Vec<(f32, u32, u64, u32)>,
+        cancelled: Vec<u64>,
+        finished: usize,
+    }
+    impl RetryAttemptOps for Script {
+        fn prepare_and_advance(&mut self, h: f32, i: u32, token: u64, budget: u32) -> RetryAttempt {
+            self.calls.push((h, i, token, budget));
+            self.replies.pop_front().expect("unexpected ordinary attempt")
+        }
+        fn cancel(&mut self, token: u64) { self.cancelled.push(token); }
+        fn finish(&mut self) { self.finished += 1; }
+    }
+
+    #[test]
+    fn two_typed_failures_share_one_bound_and_start_from_nominal() {
+        let mut ops = Script::default();
+        ops.replies.extend([
+            RetryAttempt { result: pcg(), continuation: 7 },
+            RetryAttempt { result: newton(), continuation: 7 },
+            RetryAttempt { result: StepResult { time: 2.0625, ..clean() }, continuation: 0 },
+        ]);
+        let run = run_ordinary_attempts(&mut ops, 0.25, 2.0);
+        assert_eq!(ops.calls, [(0.25, 0, 0, 4), (0.125, 1, 7, 3), (0.0625, 2, 7, 2)]);
+        assert!(ops.cancelled.is_empty());
+        assert_eq!(ops.finished, 1);
+        assert_eq!(run.retry_count, 2);
+        assert_eq!(run.result.time, 2.0625);
+        assert!(run.result.success());
+    }
+
+    #[test]
+    fn absent_token_exhaustion_or_clock_underflow_never_retries() {
+        for (start, token, already_spent) in [(1.0, 0, 0), (1.0, 9, 4), (1.0e100, 9, 0)] {
+            let mut ops = Script::default();
+            ops.replies.push_back(RetryAttempt {
+                result: StepResult { retry_rejections: already_spent, ..newton() },
+                continuation: token,
+            });
+            let run = run_ordinary_attempts(&mut ops, 0.25, start);
+            assert_eq!(run.retry_count, 0);
+            assert!(!run.result.success());
+            assert_eq!(ops.calls.len(), 1);
+            assert_eq!(ops.cancelled, if token == 0 { vec![] } else { vec![token] });
+            assert_eq!(ops.finished, 1);
+        }
     }
 }

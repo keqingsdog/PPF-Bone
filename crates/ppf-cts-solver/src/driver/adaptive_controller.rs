@@ -86,7 +86,9 @@ impl<P: DtParameter> Drop for RestoreAuthored<'_, P> {
 /// Production owns the real schedule sampler and full attempt preparation;
 /// this helper owns their ordering, authored-dt restoration and sticky state.
 /// Decreases clip the ceiling; increases keep the last safe ceiling. No growth.
-/// Disabled mode samples and runs once without changing/restoring any field.
+/// The ordinary lane does not update a ceiling or pending intervals. It
+/// restores only the authored dt even when a host callback needs a smaller
+/// uncommitted attempt; accepted clock and previous dt belong to the solver.
 pub(crate) fn logical_step<P, S, R>(
     enabled: bool,
     preserve_authored_on_host_retry: bool,
@@ -105,11 +107,13 @@ where P: DtParameter, S: FnOnce(&mut P), R: FnOnce(&mut P, Selection) -> RetryRu
     if !enabled {
         sample(param);
         let nominal = param.authored_dt();
-        if preserve_authored_on_host_retry {
-            let restore=RestoreAuthored{param,authored:nominal};
-            return run(&mut *restore.param,Selection{logical_step:controller.accepted,authored_nominal_h:nominal,controller_ceiling_h:nominal,initial_trial_h:nominal});
-        }
-        return run(param, Selection { logical_step: controller.accepted, authored_nominal_h: nominal, controller_ceiling_h: nominal, initial_trial_h: nominal });
+        let restore = RestoreAuthored { param, authored: nominal };
+        return run(&mut *restore.param, Selection {
+            logical_step: controller.accepted,
+            authored_nominal_h: nominal,
+            controller_ceiling_h: nominal,
+            initial_trial_h: nominal,
+        });
     }
     let mut restore = RestoreAuthored { param, authored: controller.authored };
     let previous_ceiling=controller.ceiling;
@@ -234,5 +238,59 @@ mod interval_tests {
         assert_eq!(right.requested_h, 0.5);
         assert_eq!(right.result.time, 2.0);
         assert!(pending.0.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod ordinary_nominal_tests {
+    use super::*;
+    use crate::data::StepResult;
+
+    struct Clock { dt: f32, previous: f32, time: f64 }
+    impl DtParameter for Clock {
+        fn authored_dt(&self) -> f32 { self.dt }
+        fn set_dt(&mut self, dt: f32) { self.dt = dt; }
+    }
+
+    fn outcome(time: f64, accepted: bool, requested_h: f32) -> RetryRun {
+        RetryRun {
+            save_requested: false,
+            result: StepResult {
+                time, ccd_success: true, pcg_success: true, intersection_free: true,
+                newton_progress: accepted, pin_feasible: true, contact_separated: true,
+                ..Default::default()
+            },
+            requested_h, retry_count: 1, events: Vec::new(),
+            cg_ceiling_candidate: None, final_remaining_budget: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_restores_sampled_nominal_on_accept_and_refusal_without_rewriting_clock() {
+        let mut param = Clock { dt: 0.25, previous: 0.125, time: 1.0 };
+        let mut controller = Controller::new(param.dt);
+        let accepted = logical_step(false, false, &mut controller, None, &mut param, 1.0,
+            "ordinary", 20, 0.01, |p| p.dt = 0.125, |p, selected| {
+                assert_eq!(selected.initial_trial_h, 0.125);
+                p.dt = 0.0625;
+                // Native may accept less than the retried request by TOI.
+                p.previous = 0.03125;
+                p.time = 1.03125;
+                outcome(p.time, true, p.dt)
+            });
+        assert!(accepted.result.success());
+        assert_eq!((param.dt, param.previous, param.time), (0.125, 0.03125, 1.03125));
+        let start = param.time;
+        let refused = logical_step(false, false, &mut controller, None, &mut param, start,
+            "ordinary", 20, 0.01, |_| {}, |p, selected| {
+                assert_eq!(selected.initial_trial_h, 0.125);
+                p.dt = 0.0625;
+                outcome(p.time, false, p.dt)
+            });
+        assert!(!refused.result.success());
+        assert_eq!((param.dt, param.previous, param.time), (0.125, 0.03125, 1.03125));
+        assert_eq!(controller.accepted, 0);
+        assert_eq!(controller.ceiling, 0.25);
     }
 }

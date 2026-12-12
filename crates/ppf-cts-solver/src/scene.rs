@@ -996,6 +996,12 @@ impl Scene {
             || self.has_time_sensitive_non_pin_inputs()
     }
 
+    // The runtime window table can have been initialized before a live
+    // dynamic-input reload. Do not let that old table decide retry safety.
+    pub(crate) fn has_authored_collision_windows(&self) -> bool {
+        self.dyn_args.iter().any(|(name, _)| name.starts_with("collision_window:"))
+    }
+
     pub(crate) fn affine_pin_prefix(
         &self, start: f64, end: f64, collision_windows_enabled: bool,
     ) -> Option<AffinePinPrefix<'_>> {
