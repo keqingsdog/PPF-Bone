@@ -1178,7 +1178,7 @@ struct OrdinaryBoundary {
 }
 
 impl OrdinaryBoundary {
-    fn capture(device: &mut impl ppf_cts_compute::Device, state: &state::SolverState)
+    fn capture(device: &mut impl ppf_cts_compute::Device, state: &mut state::SolverState)
         -> FatalResult<Self>
     {
         use sha2::{Digest, Sha256};
@@ -1192,13 +1192,22 @@ impl OrdinaryBoundary {
             if length != 0 { device.read(buffer, 0, &mut bytes)?; }
             Ok(digest(&bytes))
         }
+        fn position_bits(values: &[f32]) -> String {
+            let mut hash = Sha256::new();
+            for value in values { hash.update(value.to_bits().to_le_bytes()); }
+            format!("{:x}", hash.finalize())
+        }
+        // Download (or synchronize a host mapping), then read. Asking for a
+        // writable handle on a ReadbackBuffer would falsely stale its mirror.
+        state.positions.download(device)?;
+        state.positions_prev.download(device)?;
         let friction = state.mesh_friction.as_ref().filter(|memory| memory.has_accepted_slip())
             .map(|memory| memory.snapshot(device)).transpose()?;
         let friction = bincode::serialize(&friction)
             .map_err(|e| Fatal::invariant(format!("ORDINARY_RETRY_AUDIT: {e}")))?;
         Ok(Self {
-            current: read::<f32>(device, state.positions.handle(), state.positions.len())?,
-            previous: read::<f32>(device, state.positions_prev.handle(), state.positions_prev.len())?,
+            current: position_bits(state.positions.host()),
+            previous: position_bits(state.positions_prev.host()),
             rigid: read::<crate::data::PdrdRigidState>(device, state.rigid_state.handle(), state.rigid_state.len())?,
             rotation: if state.rigid_rotation_seeded {
                 read::<f32>(device, state.rigid_running_rotation.handle(), state.rigid_running_rotation.len())?
