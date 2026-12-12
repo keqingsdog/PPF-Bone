@@ -1220,6 +1220,7 @@ pub struct SolverState {
     /// scene that DOES want contact and finds this `None` would run without the
     /// penetration guarantee, so the driver stops instead.
     pub contact: Option<super::contact::Contact>,
+    pub mesh_friction: Option<super::friction_memory::FrictionMemory>,
 }
 
 /// The per-tet arrays the elastic assembly walks, one stage at a time.

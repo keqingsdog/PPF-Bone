@@ -44,6 +44,7 @@
 #include "analytic_contact.kernel.cpp"
 #include "contact_assembly.kernel.cpp"
 #include "contact_statistics.kernel.cpp"
+#include "friction_memory.kernel.cpp"
 #include "pair_filter.kernel.cpp"
 
 // One collision-mesh contact's extended force and Hessian over the N DYNAMIC
@@ -66,7 +67,19 @@ template <unsigned N>
     // divided by. A COPY of the force vector taken before this pass: all three
     // collision-mesh passes deposit into that vector through atomics, so
     // reading it directly would hand one pair a residual another had moved.
-    const float *residual, float dt, const unsigned *index,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt, unsigned mesh_kind, unsigned mesh_key_a, unsigned mesh_key_b,  const unsigned *index,
     const SVecf<N> &weight,
     const Vec3f &separation, float ghat, float offset,
     float friction, unsigned left, unsigned right,
@@ -140,6 +153,13 @@ template <unsigned N>
     const float signed_distance = (separation - projected).dot(normal);
     Vec3f force = stiffness * push_gradient(signed_distance, normal, ghat);
     Mat3x3f hessian = stiffness * push_hessian(signed_distance, normal, ghat);
+    if (mesh_memory_active != 0u) {
+        if (record_capacity > 0u && friction > 0.0f) {
+            mesh_friction_record<N>(index, weight, normal, force, friction,
+                1.0f,
+                mesh_kind, mesh_key_a, mesh_key_b, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity);
+        }
+    } else {
     Vec3f friction_gradient;
     Mat3x3f friction_hessian;
     Vec3f tangent;
@@ -174,6 +194,7 @@ template <unsigned N>
                           normal_force);
     force += friction_gradient;
     hessian += friction_hessian;
+    }
     out_force = SMatf<3, N>::Zero();
     out_hessian = SMatf<3 * N, 3 * N>::Zero();
     extend_contact_force_hessian<N>(weight, force, hessian, out_force,
@@ -270,7 +291,19 @@ template <unsigned N>
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, float friction_eps,
-    const float *residual, float dt, unsigned vertex_index,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt, unsigned vertex_index,
     unsigned face_index, unsigned *out_slot,
     SMatf<3, 1> &out_local_force,
     SMatf<3, 3> &out_local_hessian,
@@ -334,7 +367,7 @@ template <unsigned N>
     weight[0] = 1.0f;
     const bool accepted = embed_collision<1>(
         x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value, row_count,
-        friction_eps, residual, dt, index, weight, separation, ghat, offset, friction,
+        friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, FRICTION_KIND_MESH_TO_COLLIDER, vertex_index, 0u, index, weight, separation, ghat, offset, friction,
         vertex_index, face_index, out_local_force, out_local_hessian, out_overlap, diag);
     if (out_overlap.flagged != 0u) {
         // Kind 7: the reference names this pair as (vertex_index, fc[0]); the
@@ -404,7 +437,7 @@ template <unsigned N>
     const bool accepted = collision_point_face_m2c_at(
         x0, x, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, static_x, static_vertex_prop, static_face,
         static_face_prop, static_face_param, fixed_index, fixed_offset,
-        fixed_value, row_count, friction_mode, friction_eps, residual, dt,
+        fixed_value, row_count, friction_mode, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, dt,
         pair[2 * k], pair[2 * k + 1], slot, local_force, local_hessian,
         statistics_contact_count, statistics_contact_count_size,
         statistics_object_index, statistics_object_index_size,
@@ -446,7 +479,19 @@ template <unsigned N>
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     unsigned vertex_index, unsigned face_index,
     unsigned *out_slot,
     SMatf<3, 3> &out_local_force,
@@ -510,7 +555,7 @@ template <unsigned N>
     weight[2] = c[2];
     const bool accepted = embed_collision<3>(
         x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value, row_count,
-        friction_eps, residual, dt, index, weight, separation, ghat, offset, friction, fc[0],
+        friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, FRICTION_KIND_COLLIDER_TO_MESH, vertex_index, vertex_prop[fc[0]].object_index, index, weight, separation, ghat, offset, friction, fc[0],
         vertex_index, out_local_force, out_local_hessian, out_overlap, diag);
     if (out_overlap.flagged != 0u) {
         // Kind 8: the reference names this pair as (fc[0], vertex_index); the
@@ -575,7 +620,7 @@ template <unsigned N>
     const bool accepted = collision_point_face_c2m_at(
         x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, face_param, static_x,
         static_vertex_prop, static_vertex_param, fixed_index, fixed_offset,
-        fixed_value, row_count, friction_mode, friction_eps, residual, dt, pair[2 * k], pair[2 * k + 1], slot, local_force, local_hessian,
+        fixed_value, row_count, friction_mode, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, dt, pair[2 * k], pair[2 * k + 1], slot, local_force, local_hessian,
         statistics_contact_count, statistics_contact_count_size,
         statistics_object_index, statistics_object_index_size,
         statistics_static_object_index, statistics_static_object_index_size,
@@ -618,7 +663,19 @@ template <unsigned N>
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     unsigned edge_index, unsigned other_index,
     unsigned *out_slot,
     SMatf<3, 2> &out_local_force,
@@ -687,7 +744,7 @@ template <unsigned N>
     weight[1] = c[1];
     const bool accepted = embed_collision<2>(
         x0, x, vertex_prop, fixed_index, fixed_offset, fixed_value, row_count,
-        friction_eps, residual, dt, index, weight, separation, ghat, offset, friction,
+        friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, FRICTION_KIND_EDGE_COLLIDER_EDGE, edge_index, 0u, index, weight, separation, ghat, offset, friction,
         edge_index, other_index, out_local_force, out_local_hessian, out_overlap, diag);
     if (out_overlap.flagged != 0u) {
         // Kind 9: the reference names this pair as (me[0], ce[0]); the
@@ -754,7 +811,7 @@ template <unsigned N>
     const bool accepted = collision_edge_edge_at(
         x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, static_x, static_vertex_prop,
         static_edge, static_edge_prop, static_edge_param, fixed_index,
-        fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, dt, pair[2 * k], pair[2 * k + 1], slot, local_force, local_hessian,
+        fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, 0u, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, dt, pair[2 * k], pair[2 * k + 1], slot, local_force, local_hessian,
         statistics_contact_count, statistics_contact_count_size,
         statistics_object_index, statistics_object_index_size,
         statistics_static_object_index, statistics_static_object_index_size,
@@ -814,6 +871,17 @@ struct CollisionPointFaceM2cEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     compute::atomic_float_t *out_vertex_force;
     compute::atomic_float_t *out_fixed_value;
@@ -862,7 +930,7 @@ struct CollisionPointFaceM2cEmbed {
         if (collision_point_face_m2c_at(
                 x0, x, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, static_x, static_vertex_prop, static_face,
                 static_face_prop, static_face_param, fixed_index, fixed_offset,
-                fixed_value, row_count, friction_mode, friction_eps, residual, dt, query_index, primitive, slot, local_force,
+                fixed_value, row_count, friction_mode, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, query_index, primitive, slot, local_force,
                 local_hessian, statistics_contact_count, statistics_contact_count_size,
                 statistics_object_index, statistics_object_index_size,
                 statistics_static_object_index,
@@ -908,6 +976,17 @@ struct CollisionPointFaceC2mEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     compute::atomic_float_t *out_vertex_force;
     compute::atomic_float_t *out_fixed_value;
@@ -957,7 +1036,7 @@ struct CollisionPointFaceC2mEmbed {
                 x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, face_param, static_x,
                 static_vertex_prop, static_vertex_param, fixed_index,
                 fixed_offset, fixed_value, row_count, friction_mode,
-                friction_eps, residual, dt, query_index, primitive, slot,
+                friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, query_index, primitive, slot,
                 local_force,
                 local_hessian, statistics_contact_count, statistics_contact_count_size,
                 statistics_object_index, statistics_object_index_size,
@@ -1006,6 +1085,17 @@ struct CollisionEdgeEdgeEmbed {
     // THE RESIDUAL THE FRICTION ANCHOR IS READ OFF, a copy of the force vector
     // taken before this pass, and the substep it is divided by.
     const float *residual;
+    unsigned mesh_memory_active;
+    const unsigned *memory_word0;
+    const unsigned *memory_word1;
+    const float *memory_slip;
+    unsigned memory_count;
+    unsigned *record_word0;
+    unsigned *record_word1;
+    unsigned *record_vertex;
+    float *record_float;
+    compute::atomic_uint_t *record_count;
+    unsigned record_capacity;
     float dt;
     compute::atomic_float_t *out_vertex_force;
     compute::atomic_float_t *out_fixed_value;
@@ -1055,7 +1145,7 @@ struct CollisionEdgeEdgeEmbed {
                 x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, static_x, static_vertex_prop,
                 static_edge, static_edge_prop, static_edge_param, fixed_index,
                 fixed_offset, fixed_value, row_count, friction_mode,
-                friction_eps, residual, dt, query_index, primitive, slot,
+                friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, query_index, primitive, slot,
                 local_force,
                 local_hessian, statistics_contact_count, statistics_contact_count_size,
                 statistics_object_index, statistics_object_index_size,
@@ -1091,7 +1181,19 @@ struct CollisionEdgeEdgeEmbed {
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     compute::atomic_float_t *out_vertex_force,
     compute::atomic_float_t *out_fixed_value,
     compute::atomic_uint_t *dyn_claim,
@@ -1113,7 +1215,7 @@ struct CollisionEdgeEdgeEmbed {
     if (!box.active) {
         return;
     }
-    CollisionPointFaceM2cEmbed embed{x0, x, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, static_x, static_vertex_prop, static_face, static_face_prop, static_face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, statistics_static_object_index, statistics_static_object_index_size, out_overlap, element, diag, 0u, 0u};
+    CollisionPointFaceM2cEmbed embed{x0, x, vertex_prop, start_link_index, start_link_offset, has_start_link, vertex_param, static_x, static_vertex_prop, static_face, static_face_prop, static_face_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, statistics_static_object_index, statistics_static_object_index_size, out_overlap, element, diag, 0u, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
     if (embed.count > 0u) {
         compute::atomic_add(assembled, embed.count);
@@ -1142,7 +1244,19 @@ struct CollisionEdgeEdgeEmbed {
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     compute::atomic_float_t *out_vertex_force,
     compute::atomic_float_t *out_fixed_value,
     compute::atomic_uint_t *dyn_claim,
@@ -1164,7 +1278,7 @@ struct CollisionEdgeEdgeEmbed {
     if (!box.active) {
         return;
     }
-    CollisionPointFaceC2mEmbed embed{x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, face_param, static_x, static_vertex_prop, static_vertex_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, statistics_static_object_index, statistics_static_object_index_size, out_overlap, element, diag, 0u, 0u};
+    CollisionPointFaceC2mEmbed embed{x0, x, face, vertex_prop, start_link_index, start_link_offset, has_start_link, face_prop, face_param, static_x, static_vertex_prop, static_vertex_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, statistics_static_object_index, statistics_static_object_index_size, out_overlap, element, diag, 0u, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
     if (embed.count > 0u) {
         compute::atomic_add(assembled, embed.count);
@@ -1195,7 +1309,19 @@ struct CollisionEdgeEdgeEmbed {
     const unsigned *fixed_offset,
     const float *fixed_value, unsigned row_count,
     unsigned friction_mode, float friction_eps,
-    const float *residual, float dt,
+    const float *residual,
+    unsigned mesh_memory_active,
+    const unsigned *memory_word0,
+    const unsigned *memory_word1,
+    const float *memory_slip,
+    unsigned memory_count,
+    unsigned *record_word0,
+    unsigned *record_word1,
+    unsigned *record_vertex,
+    float *record_float,
+    compute::atomic_uint_t *record_count,
+    unsigned record_capacity,
+    float dt,
     compute::atomic_float_t *out_vertex_force,
     compute::atomic_float_t *out_fixed_value,
     compute::atomic_uint_t *dyn_claim,
@@ -1217,7 +1343,7 @@ struct CollisionEdgeEdgeEmbed {
     if (!box.active) {
         return;
     }
-    CollisionEdgeEdgeEmbed embed{x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, static_x, static_vertex_prop, static_edge, static_edge_prop, static_edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, statistics_static_object_index, statistics_static_object_index_size, out_overlap, element, diag, 0u, 0u};
+    CollisionEdgeEdgeEmbed embed{x0, x, edge, vertex_prop, start_link_index, start_link_offset, has_start_link, edge_prop, edge_param, static_x, static_vertex_prop, static_edge, static_edge_prop, static_edge_param, fixed_index, fixed_offset, fixed_value, row_count, friction_mode, friction_eps, residual, mesh_memory_active, memory_word0, memory_word1, memory_slip, memory_count, record_word0, record_word1, record_vertex, record_float, record_count, record_capacity, dt, out_vertex_force, out_fixed_value, dyn_claim, dyn_row, dyn_column, dyn_block, dyn_capacity, statistics_contact_count, statistics_contact_count_size, statistics_object_index, statistics_object_index_size, statistics_static_object_index, statistics_static_object_index_size, out_overlap, element, diag, 0u, 0u};
     aabb_query(node, node_count, tree_aabb, root, embed, box, diag);
     if (embed.count > 0u) {
         compute::atomic_add(assembled, embed.count);

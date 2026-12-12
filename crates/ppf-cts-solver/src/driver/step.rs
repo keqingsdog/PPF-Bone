@@ -507,14 +507,21 @@ fn contact_cap_retry_duration(cap: NewtonCap, result: &StepResult, start: f64) -
 
 #[cfg(test)]
 pub unsafe fn advance<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState)->FatalResult<StepResult> {
-    advance_standard(device,data,param,state,None,false)
+    advance_standard(device, data, param, state, None, StandardRetryRoute::Normal)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StandardRetryRoute {
+    Normal,
+    LegacyStaticContact,
+    Ordinary,
 }
 
 pub(super) unsafe fn advance_standard<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState,
-    adaptive_cg:Option<(bool,u32)>, allow_contact_subdivision:bool)->FatalResult<StepResult> {
-    // The adaptive route already snapshots the four mutable trial buffers.
-    // Keep the no-adaptive-CG path free of per-step snapshot allocations.
-    let contact_subdivision = allow_contact_subdivision && adaptive_cg.is_some()
+    adaptive_cg:Option<(bool,u32)>, route:StandardRetryRoute)->FatalResult<StepResult> {
+    // A Newton cap has a rollback proof only for this existing static,
+    // ordinary pure-rigid contact scope. Do not infer it for other scenes.
+    let static_contact_cap = route != StandardRetryRoute::Normal && adaptive_cg.is_some()
         && (*param).playback == 1.0
         && (*param).fix_xz == 0.0 && !(*param).disable_contact
         && state.rigid.n_bodies != 0 && state.contact.is_some()
@@ -525,7 +532,9 @@ pub(super) unsafe fn advance_standard<D:Device>(device:&mut D,data:&DataSet,para
         && !state.joints.active() && !state.joints.has_control() && !state.joints.curves.active() && !state.hard.active()
         && !state.object_motion.active() && state.plane_friction.is_none() && state.sizes.grains == 0;
     advance_impl(device,data,param,state,adaptive_cg.is_some_and(|(skip,_)|skip),adaptive_cg.map(|(_,budget)|budget),
-        adaptive_cg.is_some(),false,false,false,None,None,None,false,None,contact_subdivision)
+        adaptive_cg.is_some(),false,false,false,None,None,None,false,None,
+        static_contact_cap && route == StandardRetryRoute::LegacyStaticContact,
+        static_contact_cap && route == StandardRetryRoute::Ordinary)
 }
 
 pub(crate) struct FemHostRefusal {
@@ -558,7 +567,7 @@ pub(super) unsafe fn advance_host<D:Device>(device:&mut D,data:&DataSet,param:*m
     let mut pcg_failed_dt=None;
     let route_domain=allow_kinematics||allow_fem||allow_swing||state.joints.material_spin_active()||state.joints.soft.material_spin_active();
     let result=advance_impl(device,data,param,state,control_boundary_already_applied,Some(rejection_budget),allow_cg,allow_fem,allow_swing,allow_newton,
-        if route_domain{Some(&mut refusal)}else{None},prepared,Some(&mut pcg_failed_dt),allow_kinematics,affine_pins,false)?;
+        if route_domain{Some(&mut refusal)}else{None},prepared,Some(&mut pcg_failed_dt),allow_kinematics,affine_pins,false,false)?;
     Ok((result,refusal,pcg_failed_dt))
 }
 
@@ -611,7 +620,8 @@ mod object_hint_fallback_tests {
 unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState,
     control_boundary_already_applied:bool,retry_budget:Option<u32>,allow_cg:bool,allow_fem:bool,allow_swing:bool,allow_newton:bool,
     mut domain_sink:Option<&mut Option<HostDomainRefusal>>,prepared:Option<crate::joint_root_motion_state::NativeStep>,mut pcg_sink:Option<&mut Option<f32>>,allow_kinematics:bool,
-    affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>, contact_subdivision:bool)->FatalResult<StepResult> {
+    affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>, contact_subdivision:bool,
+    ordinary_contact_cap:bool)->FatalResult<StepResult> {
     if !control_boundary_already_applied {
         super::roots::control_boundary(device,data,state,param)?;
     }
@@ -903,10 +913,26 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 return outcome.map(|mut result|{result.retry_rejections=rejections;result});
             }
             state.fem_roots.abort();
-            let adaptive_cap=adaptive_retry&&outcome.as_ref().is_ok_and(|r|r.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
+            let typed_pcg_cap = adaptive_retry && outcome.as_ref()
+                .is_ok_and(|r| r.retry_reason == crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
+            if typed_pcg_cap && committed {
+                return Err(Fatal::invariant("CG_RETRY_COMMIT_MISMATCH: PCG refusal after accepted commit"));
+            }
+            let adaptive_cap = typed_pcg_cap && !committed;
+            let ordinary_newton_cap = if ordinary_contact_cap && !committed {
+                newton_candidate.zip(outcome.as_ref().ok()).and_then(|(cap, result)| {
+                    // B0 is pre-C3. Since the outer loop halves its requested
+                    // duration, require that B0 actually tried that duration.
+                    (cap.dt.to_bits() == history.2.to_bits())
+                        .then_some(cap)
+                        .filter(|cap| contact_cap_retry_duration(*cap, result, history.0).is_some())
+                })
+            } else {
+                None
+            };
             // A new non-root angular path must preserve unrelated/postcommit
             // native failures. Only the precommit domain marker requests rollback.
-            if !rotating_root && !wants_retry && !adaptive_cap {state.roots.retry_step(None);return outcome.map(|mut result|{result.retry_rejections=rejections;result});}
+            if !rotating_root && !wants_retry && !adaptive_cap && ordinary_newton_cap.is_none() {state.roots.retry_step(None);return outcome.map(|mut result|{result.retry_rejections=rejections;result});}
             // No accepted pose/history or plastic creep can have run: the curve
             // gate is before C3. Check that explicitly before restoring trial data.
             if ((*param).time,(*param).prev_dt,(*param).dt)!=history {
@@ -917,9 +943,16 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             state.grain_omega.copy_from(device,&omega)?;
             state.eval_x.copy_from(device,&state.positions)?;
             if let Some(tx)=state.roots.transaction.as_mut(){tx.abort_trial();}
-            if adaptive_cap {
+            if adaptive_cap || ordinary_newton_cap.is_some() {
                 state.roots.retry_step(None);
-                return outcome.map(|mut result|{result.retry_rejections=rejections;result});
+                return outcome.map(|mut result| {
+                    if let Some(cap) = ordinary_newton_cap {
+                        result.retry_reason = super::adaptive_retry::REASON_ORDINARY_NEWTON_CAP;
+                        result.retry_iterations = cap.step;
+                    }
+                    result.retry_rejections = rejections;
+                    result
+                });
             }
             if !wants_retry {state.roots.retry_step(None);return outcome;}
             let root_request=if state.roots.curve_retry {state.roots.retry_request()}else{None};
@@ -1157,6 +1190,20 @@ unsafe fn advance_trial_impl<D: Device>(
             data.vertex.curr.size, data.vertex.prev.size
         )));
     }
+
+    // Granular scenes retain Bone's special spin and condensed friction path.
+    // The analytic plane experiment also retains its exact named legacy
+    // fallback. Ordinary mesh and mixed analytic/mesh scenes can use the
+    // frozen mesh rows alongside their original analytic rows.
+    let mesh_friction_enabled = !prm.disable_contact && grains == 0
+        && state.plane_friction.is_none()
+        && state.contact.is_some()
+        && (state.mesh_friction.is_some() || super::friction_memory::scene_has_mesh_friction(data));
+    if mesh_friction_enabled && state.mesh_friction.is_none() {
+        state.mesh_friction = Some(super::friction_memory::allocate_for_scene(device, data, vertices)?);
+    }
+    let mut mesh_record_closed = false;
+    let mut mesh_record_finish_retries = 0;
 
     // THE REFUSALS ARE ASSERTED, NOT ASSUMED. Each of these is refused by name
     // at `initialize()`; reaching one here means the gate and the driver
@@ -2122,6 +2169,7 @@ unsafe fn advance_trial_impl<D: Device>(
             // FIRST, before the self-contact assembly, and reading the SAME
             // elastic snapshot. The self-contact block below says why the order
             // is load-bearing.
+            let mut mesh_memory = None;
             let constraint_result = if shell.is_ok() && rod.is_ok() {
                 // Single optional D2D slot, only the iteration immediately before the original cap.
                 let record_analytic_ledger=analytic_assembly_ledger.selected(step,prm.max_newton_steps)
@@ -2137,6 +2185,7 @@ unsafe fn advance_trial_impl<D: Device>(
                 let SolverState {
                     analytic: analytic_state,
                     plane_friction,
+                    mesh_friction,
                     contact: contact_state,
                     force,
                     diagonal,
@@ -2211,6 +2260,16 @@ unsafe fn advance_trial_impl<D: Device>(
                     if observed.is_err() {analytic_assembly_ledger.post_complete=false;analytic_assembly_ledger.error=Some("optional after-copy panicked".into());}
                 }
                 if outcome.is_ok() && !prm.disable_contact {
+                    if mesh_friction_enabled {
+                        // Freeze one shared residual for both mesh halves;
+                        // analytic collider rows retain their separate legacy
+                        // force and are already present in this snapshot.
+                        device.copy(residual, 0, force.handle(), 0, 3 * vertices * size_of::<f32>())?;
+                        // Bone's separate final pass can keep the same step
+                        // number as the first pass. Freeze by actual assembly,
+                        // not that loop label, including when both label "1".
+                        mesh_memory = Some(mesh_friction.as_mut().unwrap().open(device, residual, !mesh_record_closed)?);
+                    }
                     if let Some(contact) = contact_state.as_mut() {
                         outcome = contact.assemble_collision_mesh_prepared(
                             device,
@@ -2226,6 +2285,7 @@ unsafe fn advance_trial_impl<D: Device>(
                             push,
                             residual,
                             statistics,
+                            mesh_memory,
                         );
                     }
                 }
@@ -2243,7 +2303,7 @@ unsafe fn advance_trial_impl<D: Device>(
             // the end. The second copy therefore carries the analytic and
             // collision-mesh forces, which is what the self-contact pass must
             // anchor on.
-            {
+            if !mesh_friction_enabled {
                 let bytes = 3 * state.sizes.vertices * size_of::<f32>();
                 let (residual, force) = (state.residual.handle(), state.force.handle());
                 device.copy(residual, 0, force, 0, bytes)?;
@@ -2271,6 +2331,7 @@ unsafe fn advance_trial_impl<D: Device>(
                     grain_torque: torque,
                     grain_stiffness: stiffness,
                     grain_normal: normal,
+                    diagonal,
                     residual: residual_buffer,
                     ..
                 } = &mut *state;
@@ -2298,6 +2359,8 @@ unsafe fn advance_trial_impl<D: Device>(
                         grain_normal,
                         residual,
                         statistics,
+                        mesh_memory,
+                        diagonal.handle(),
                     ),
                     None => Err(Fatal::invariant(
                         "solver driver: the contact assembly was reached with no contact \
@@ -2326,6 +2389,12 @@ unsafe fn advance_trial_impl<D: Device>(
                 analytic_gap_trace.flush(&error.detail,(*param).ccd_eps,prm.line_search_max_t);
             }
             constraint_result?;
+            if mesh_memory.is_some() {
+                let memory = state.mesh_friction.as_mut().unwrap();
+                memory.close(device, curr, state.eval_x.handle(), (*param).friction_eps,
+                             state.force.handle(), state.residual.handle())?;
+                mesh_record_closed = true;
+            }
             // A PAIR THE ASSEMBLY FOUND ALREADY COLLAPSED TO ITS OFFSET ends
             // the advance here, and the report is a HOST CONTRACT: the kind
             // string, the pair, the world-space lengths, and for a
@@ -2390,7 +2459,9 @@ unsafe fn advance_trial_impl<D: Device>(
             // (sphere, floor). A useful proxy for how crowded the collision
             // scene is at this iteration.
             let total = self_contact + static_contact + constraint;
-            last_mesh_contact = self_contact != 0 || static_contact != 0;
+            let frozen_contact = mesh_record_closed
+                && state.mesh_friction.as_ref().is_some_and(|memory| memory.has_records());
+            last_mesh_contact = self_contact != 0 || static_contact != 0 || frozen_contact;
             log::mark("advance", "num_contact", total as f64);
             log::mark("advance", "num_contact_dynamic", self_contact as f64);
             log::mark("advance", "num_contact_static_mesh", static_contact as f64);
@@ -2398,8 +2469,8 @@ unsafe fn advance_trial_impl<D: Device>(
             // Keep the original backend-specific contact gate. The opt-in
             // anchored path requires every contact family to be empty.
             (
-                if device.info().backend == "host" { total != 0 } else { self_contact != 0 },
-                total == 0,
+                frozen_contact || if device.info().backend == "host" { total != 0 } else { self_contact != 0 },
+                total == 0 && !frozen_contact,
             )
         };
         // Name: Matrix Assembly Time
@@ -4268,6 +4339,16 @@ unsafe fn advance_trial_impl<D: Device>(
         // against the previous iterate's positions.
         if !result.success() {break;}
         if final_step {
+            if mesh_record_closed && state.mesh_friction.as_ref().is_some_and(|m| !m.complete()) {
+                // Bounds are unchanged. An incomplete record cannot be
+                // committed; the next final pass grows it and re-records it.
+                if prm.max_newton_steps == 0 || mesh_record_finish_retries >= 2 {
+                    return Err(Fatal::invariant("mesh friction could not finish recording within the final iteration allowance"));
+                }
+                mesh_record_finish_retries += 1;
+                step += 1;
+                continue;
+            }
             if let Some(attempt)=root_attempt.as_ref().filter(|a|!a.body_indices.is_empty()) {
                 // Probe native member evidence; never call a committing function.
                 // API/nonfinite/improper failures remain hard refusals.
@@ -4691,8 +4772,15 @@ unsafe fn advance_trial_impl<D: Device>(
             memory.prepare_commit(device, data, state.positions.handle(), state.eval_x.handle(),
                 state.tmp_fixed_values.handle(), (*param).friction_eps)
         }).transpose()?;
+        let mesh_friction_commit = if mesh_record_closed {
+            Some(state.mesh_friction.as_mut().unwrap().prepare_commit(device,
+                state.positions.handle(), state.eval_x.handle(), (*param).friction_eps)?)
+        } else { None };
         state.positions_prev.copy_from(device, &state.positions)?;
         state.positions.copy_from(device, &state.eval_x)?;
+        if let Some(count) = mesh_friction_commit {
+            state.mesh_friction.as_mut().unwrap().finish_commit(count);
+        }
         if let (Some(memory), Some(accepted)) = (&mut state.plane_friction, plane_friction_commit) {
             memory.accepted = accepted;
         } else if let Some(memory) = state.plane_friction.as_mut().filter(|m| m.legacy_trial) {

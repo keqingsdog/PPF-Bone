@@ -1,10 +1,16 @@
-//! Small policy surface shared by the opt-in adaptive step path and host tests.
-//! It classifies only typed finite PCG iteration-cap reports; it does not
-//! inspect logs, commit time, or mutate solver state.
+//! Bounded retry policy for the ordinary and explicitly adaptive host lanes.
+//! Only the native step may prove a typed precommit refusal; scope, rollback
+//! and input resampling are prerequisites, not inferred from a log message.
 
 use crate::data::StepResult;
 
 pub const MAX_REJECTIONS: u32 = 16;
+/// Ordinary rollback is deliberately bounded more tightly than the legacy
+/// controller, with one shared budget for either refusal.
+pub(crate) const ORDINARY_MAX_REJECTIONS: u32 = 4;
+/// Internal StepResult reason, minted only after the native ordinary
+/// rigid-contact Newton-cap rollback. Not used by the legacy C entries.
+pub(crate) const REASON_ORDINARY_NEWTON_CAP: u32 = 3;
 /// Identifies the typed, bounded pre-C5 FEM material retry host contract.
 pub(crate) const FEM_RETRY_HOST_CAPABILITY: &str = "typed_b32_v1";
 pub const REASON_NONE: u32 = crate::data::RETRY_REASON_NONE;
@@ -32,8 +38,6 @@ pub struct RetryRun {
     pub requested_h: f32,
     pub retry_count: u32,
     pub events: Vec<RetryEvent>,
-    /// Present only for the host coordinator: changed by CG caps, never FEM.
-    pub cg_ceiling_candidate: Option<f32>,
     pub final_remaining_budget: Option<u32>,
 }
 
@@ -86,6 +90,42 @@ pub fn run_adaptive_attempts<O: RetryAttemptOps>(
     start_time: f64,
     rejection_budget: u32,
 ) -> RetryRun {
+    run_attempts(ops, nominal_h, start_time, rejection_budget, |result| {
+        !result.success() && result.retry_reason == REASON_PCG_CAP
+    })
+}
+
+/// The caller starts at the authored duration every logical step. A consumed
+/// budget or destroyed continuation cannot turn any other failure into retry.
+pub(crate) fn run_ordinary_attempts<O: RetryAttemptOps>(
+    ops: &mut O,
+    nominal_h: f32,
+    start_time: f64,
+) -> RetryRun {
+    run_attempts(ops, nominal_h, start_time, ORDINARY_MAX_REJECTIONS, ordinary_retryable)
+}
+
+pub(crate) fn ordinary_retryable(result: &StepResult) -> bool {
+    if result.success() || !result.ccd_success || !result.intersection_free
+        || !result.pin_feasible || !result.contact_separated
+    {
+        return false;
+    }
+    match result.retry_reason {
+        REASON_PCG_CAP => !result.pcg_success && result.newton_progress
+            && result.retry_iterations > 0 && result.retry_residual.is_finite(),
+        REASON_ORDINARY_NEWTON_CAP => result.pcg_success && !result.newton_progress,
+        _ => false,
+    }
+}
+
+fn run_attempts<O: RetryAttemptOps>(
+    ops: &mut O,
+    nominal_h: f32,
+    start_time: f64,
+    rejection_budget: u32,
+    classify: impl Fn(&StepResult) -> bool,
+) -> RetryRun {
     let mut requested_h = nominal_h;
     let mut remaining = rejection_budget;
     let mut continuation = 0u64;
@@ -98,9 +138,7 @@ pub fn run_adaptive_attempts<O: RetryAttemptOps>(
             continuation,
             remaining,
         );
-        let retryable = !attempt.result.success()
-            && attempt.result.retry_reason == REASON_PCG_CAP
-            && attempt.continuation != 0;
+        let retryable = attempt.continuation != 0 && classify(&attempt.result);
         if retryable {
             let next_budget = remaining_after(remaining, attempt.result.retry_rejections, true);
             let next_h = next_half_h(requested_h, start_time);
@@ -127,17 +165,17 @@ pub fn run_adaptive_attempts<O: RetryAttemptOps>(
         break attempt.result;
     };
     ops.finish();
-    RetryRun { save_requested:false, result, requested_h, retry_count, events, cg_ceiling_candidate:None, final_remaining_budget:None }
+    RetryRun { save_requested:false, result, requested_h, retry_count, events, final_remaining_budget:None }
 }
 
 /// Material-aware host coordinator. The callback must resample every authored
 /// input and restore its pre-override seed for each requested h.
-pub fn run_host_attempts<A,C,F>(mut attempt:A,mut cancel:C,mut finish:F,initial_h:f32,start:f64,budget:u32,initial_ceiling:f32)
+pub fn run_host_attempts<A,C,F>(mut attempt:A,mut cancel:C,mut finish:F,initial_h:f32,start:f64,budget:u32)
     ->Result<RetryRun,super::scene::Fatal>
 where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::Fatal>,
       C:FnMut(u64)->Result<(),super::scene::Fatal>,F:FnMut()->Result<(),super::scene::Fatal> {
     use super::HostAdvanceOutcome as O;
-    let mut h=initial_h;let mut remaining=budget;let mut token=0u64;let mut count=0u32;let mut events=Vec::new();let mut ceiling=initial_ceiling;
+    let mut h=initial_h;let mut remaining=budget;let mut token=0u64;let mut count=0u32;let mut events=Vec::new();
     let mut fem_first:Option<String>=None;let mut fem_last:Option<String>=None;
     let mut swing_first:Option<String>=None;let mut swing_last:Option<String>=None;
     let mut chart_first:Option<String>=None;let mut chart_last:Option<String>=None;
@@ -170,26 +208,27 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
                 if continuation==0 {return Err(super::scene::Fatal::invariant("HOST_SAVE: missing continuation"));}
                 cancel(continuation)?;
                 let mut result=StepResult::default();result.newton_progress=false;
-                return Ok(RetryRun{save_requested:true,result,requested_h:h,retry_count:count,events,cg_ceiling_candidate:Some(ceiling),final_remaining_budget:Some(remaining)});
+                return Ok(RetryRun{save_requested:true,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
             }
             O::Accepted(result)=>{
                 remaining=remaining_after(remaining,result.retry_rejections,false).ok_or_else(||super::scene::Fatal::invariant("HOST_RETRY: native rejection budget overflow"))?;
-                return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,cg_ceiling_candidate:Some(ceiling),final_remaining_budget:Some(remaining)});
+                return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
             }
             O::Refused(result)=>{
                 remaining=remaining_after(remaining,result.retry_rejections,false).ok_or_else(||super::scene::Fatal::invariant("HOST_RETRY: refused native rejection budget overflow"))?;
-                return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,cg_ceiling_candidate:Some(ceiling),final_remaining_budget:Some(remaining)});
+                return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
             }
+            O::OrdinaryRetry{..}=>unreachable!("ordinary fallback uses the static attempt coordinator"),
             O::PcgCap{result,continuation,failed_dt}=>{
                 let next_budget=remaining_after(remaining,result.retry_rejections,true);
                 let next_h=next_half_h(failed_dt,start);
                 if continuation==0 || next_budget.is_none() || next_h.is_none(){
                     if continuation!=0 {if let Err(error)=cancel(continuation){return Err(super::scene::Fatal::invariant(format!("PCG cap iterations={} residual={:?} requested_h={:?}; cancellation failed: {}",result.retry_iterations,result.retry_residual,h,error.detail)));}}
-                    return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,cg_ceiling_candidate:Some(ceiling),final_remaining_budget:Some(remaining)});
+                    return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
                 }
                 let new_h=next_h.unwrap();let new_budget=next_budget.unwrap();
                 events.push(RetryEvent{attempt_index:count,requested_h:h,iterations:result.retry_iterations,residual:result.retry_residual,native_rejections:result.retry_rejections,next_h:new_h,remaining_budget:new_budget});
-                ceiling=ceiling.min(new_h);h=new_h;remaining=new_budget;token=continuation;count+=1;
+                h=new_h;remaining=new_budget;token=continuation;count+=1;
             }
             O::NewtonCapRejected{refusal,continuation}=>{
                 let next_budget=remaining_after(remaining,refusal.native_rejections,true);
@@ -355,9 +394,9 @@ mod tests {
             1=>O::SwingSampleRejected{refusal:SwingHostRefusal{token:test_swing_token(h),original:Fatal::invariant("swing source"),native_rejections:0},continuation:2},
             2=>{let mut result=host_success();result.newton_progress=false;result.retry_reason=REASON_PCG_CAP;O::PcgCap{result,continuation:3,failed_dt:h}},
             _=>O::Accepted(host_success())
-        })},|_|Ok(()),||{finished+=1;Ok(())},0.008,1.,16,0.008).unwrap();
+        })},|_|Ok(()),||{finished+=1;Ok(())},0.008,1.,16).unwrap();
         assert_eq!(samples,vec![0.008,0.004,0.002,0.001]);assert_eq!(run.final_remaining_budget,Some(13));assert_eq!(finished,1);
-        assert_eq!(run.cg_ceiling_candidate,Some(0.001));
+        assert_eq!(run.requested_h,0.001);
     }
     #[test] fn host_chart_and_swing_keep_causes_through_budget_and_cleanup_failure() {
         use super::super::{HostAdvanceOutcome as O,scene::Fatal,step::{ChartHostRefusal,SwingHostRefusal},joints::{test_chart_token,test_swing_token}};
@@ -365,25 +404,25 @@ mod tests {
             O::ChartPathRejected{refusal:ChartHostRefusal{token:test_chart_token(h),original:Fatal::invariant("chart original"),native_rejections:0},continuation:1}
         }else {
             O::SwingSampleRejected{refusal:SwingHostRefusal{token:test_swing_token(h),original:Fatal::invariant("swing original"),native_rejections:0},continuation:2}
-        }),|_|Err(Fatal::invariant("cancel failure")),||Err(Fatal::invariant("finish failure")),0.008,1.,1,0.008){Err(e)=>e,Ok(_)=>panic!("budget exhaustion must fail")};
+        }),|_|Err(Fatal::invariant("cancel failure")),||Err(Fatal::invariant("finish failure")),0.008,1.,1){Err(e)=>e,Ok(_)=>panic!("budget exhaustion must fail")};
         assert!(error.detail.contains("chart original"));assert!(error.detail.contains("swing original"));
         assert!(error.detail.contains("CONTINUOUS_SWING_DOMAIN_UNRESOLVED"));assert!(error.detail.contains("cancel failure"));assert!(error.detail.contains("finish failure"));
     }
-    #[test] fn host_fem_and_cg_share_budget_without_fem_sticky() {
+    #[test] fn host_fem_and_cg_share_budget_with_local_halving() {
         use super::super::HostAdvanceOutcome as O;
         let mut samples=Vec::new();let mut finished=0;
         let run=run_host_attempts(|h,i,_,_|{samples.push(h);Ok(match i {
             0=>host_fem(h,1),
             1=>{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;O::PcgCap{result:r,continuation:2,failed_dt:h}},
-            2=>host_fem(h,3),_=>O::Accepted(host_success())})},|_|Ok(()),||{finished+=1;Ok(())},0.005,1.,16,0.005).unwrap();
-        assert_eq!(samples,vec![0.005,0.0025,0.00125,0.000625]);assert_eq!(run.cg_ceiling_candidate,Some(0.00125));
+            2=>host_fem(h,3),_=>O::Accepted(host_success())})},|_|Ok(()),||{finished+=1;Ok(())},0.005,1.,16).unwrap();
+        assert_eq!(samples,vec![0.005,0.0025,0.00125,0.000625]);assert_eq!(run.requested_h,0.000625);
         assert_eq!(run.final_remaining_budget,Some(13));assert_eq!(finished,1);
-        let run=run_host_attempts(|h,i,_,_|Ok(if i==0{host_fem(h,7)}else{O::Accepted(host_success())}),|_|Ok(()),||Ok(()),0.005,1.,16,0.005).unwrap();
-        assert_eq!(run.cg_ceiling_candidate,Some(0.005));assert_eq!(run.final_remaining_budget,Some(15));
-        let run=run_host_attempts(|h,i,_,_|Ok(match i {0=>{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;O::PcgCap{result:r,continuation:8,failed_dt:h}},1=>host_fem(h,9),_=>O::Accepted(host_success())}),|_|Ok(()),||Ok(()),0.005,1.,16,0.005).unwrap();
-        assert_eq!(run.cg_ceiling_candidate,Some(0.0025));assert_eq!(run.requested_h,0.00125);assert_eq!(run.final_remaining_budget,Some(14));
-        let run=run_host_attempts(|h,i,_,_|Ok(if i==0{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;O::PcgCap{result:r,continuation:10,failed_dt:h}}else{O::Accepted(host_success())}),|_|Ok(()),||Ok(()),0.005,1.,16,0.005).unwrap();
-        assert_eq!(run.cg_ceiling_candidate,Some(0.0025));assert_eq!(run.final_remaining_budget,Some(15));
+        let run=run_host_attempts(|h,i,_,_|Ok(if i==0{host_fem(h,7)}else{O::Accepted(host_success())}),|_|Ok(()),||Ok(()),0.005,1.,16).unwrap();
+        assert_eq!(run.requested_h,0.0025);assert_eq!(run.final_remaining_budget,Some(15));
+        let run=run_host_attempts(|h,i,_,_|Ok(match i {0=>{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;O::PcgCap{result:r,continuation:8,failed_dt:h}},1=>host_fem(h,9),_=>O::Accepted(host_success())}),|_|Ok(()),||Ok(()),0.005,1.,16).unwrap();
+        assert_eq!(run.requested_h,0.00125);assert_eq!(run.final_remaining_budget,Some(14));
+        let run=run_host_attempts(|h,i,_,_|Ok(if i==0{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;O::PcgCap{result:r,continuation:10,failed_dt:h}}else{O::Accepted(host_success())}),|_|Ok(()),||Ok(()),0.005,1.,16).unwrap();
+        assert_eq!(run.requested_h,0.0025);assert_eq!(run.final_remaining_budget,Some(15));
     }
     #[test] fn root_clipped_pcg_and_newton_share_budget_using_actual_dt() {
         use super::super::{HostAdvanceOutcome as O,scene::Fatal,step::NewtonCapHostRefusal};
@@ -392,29 +431,29 @@ mod tests {
             0=>{let mut r=host_success();r.pcg_success=false;r.retry_reason=REASON_PCG_CAP;O::PcgCap{result:r,continuation:1,failed_dt:0.003}},
             1=>O::NewtonCapRejected{refusal:NewtonCapHostRefusal{failed_dt:0.001, generation:1,start_bits:1f64.to_bits(),native_rejections:0,step:2048,last_toi:0.00001,original:Fatal::invariant("newton cap")},continuation:2},
             _=>O::Accepted(host_success())
-        })},|_|Ok(()),||Ok(()),0.01,1.,16,0.01).unwrap();
+        })},|_|Ok(()),||Ok(()),0.01,1.,16).unwrap();
         assert!(requested[1]<=0.0015 && requested[2]<=0.0005);
         assert_eq!(run.final_remaining_budget,Some(14));
-        assert!(run.cg_ceiling_candidate.unwrap()<=0.0015);
+        assert_eq!(run.requested_h,requested[2]);
     }
     #[test] fn save_request_cancels_pending_once_before_next_trial() {
         use super::super::{HostAdvanceOutcome as O,scene::Fatal,step::NewtonCapHostRefusal};
         let mut calls=0;let mut cancelled=0;let mut finished=0;
         let run=run_host_attempts(|h,_,token,_|{calls+=1;Ok(if token==0 {
             O::NewtonCapRejected{refusal:NewtonCapHostRefusal{failed_dt:h,generation:1,start_bits:1f64.to_bits(),native_rejections:0,step:2048,last_toi:0.00001,original:Fatal::invariant("newton cap")},continuation:7}
-        } else {O::SaveRequested{continuation:token}})},|token|{assert_eq!(token,7);cancelled+=1;Ok(())},||{finished+=1;Ok(())},0.01,1.,16,0.01).unwrap();
+        } else {O::SaveRequested{continuation:token}})},|token|{assert_eq!(token,7);cancelled+=1;Ok(())},||{finished+=1;Ok(())},0.01,1.,16).unwrap();
         assert!(run.save_requested);assert_eq!((calls,cancelled,finished),(2,1,1));
     }
     #[test] fn host_fem_budget_keeps_original_cause_and_finishes_once() {
         let mut finished=0;let mut cancelled=0;
-        let error=match run_host_attempts(|h,_,_,_|Ok(host_fem(h,0)),|_|{cancelled+=1;Ok(())},||{finished+=1;Ok(())},0.005,1.,0,0.005){Err(e)=>e,Ok(_)=>panic!("budget must refuse")};
+        let error=match run_host_attempts(|h,_,_,_|Ok(host_fem(h,0)),|_|{cancelled+=1;Ok(())},||{finished+=1;Ok(())},0.005,1.,0){Err(e)=>e,Ok(_)=>panic!("budget must refuse")};
         assert!(error.detail.contains("native fault 259")&&error.detail.contains("FEM_MATERIAL_DOMAIN_UNRESOLVED"));assert_eq!((finished,cancelled),(1,0));
     }
     #[test] fn host_fem_context_survives_callback_cancel_and_cleanup_failures(){
         use super::super::{HostAdvanceOutcome as O,scene::Fatal};
-        let err=match run_host_attempts(|h,i,_,_|if i==0{Ok(host_fem(h,3))}else{Err(Fatal::invariant("fresh callback failed"))},|_|Err(Fatal::invariant("cancel failed")),||Err(Fatal::invariant("finish failed")),0.005,1.,16,0.005){Err(e)=>e,Ok(_)=>panic!("must refuse")};
+        let err=match run_host_attempts(|h,i,_,_|if i==0{Ok(host_fem(h,3))}else{Err(Fatal::invariant("fresh callback failed"))},|_|Err(Fatal::invariant("cancel failed")),||Err(Fatal::invariant("finish failed")),0.005,1.,16){Err(e)=>e,Ok(_)=>panic!("must refuse")};
         assert!(err.detail.starts_with("fresh callback failed")&&err.detail.contains("cancel failed")&&err.detail.contains("finish failed")&&err.detail.contains("native fault 259"));
-        let err=match run_host_attempts(|h,i,_,_|Ok(if i==0{host_fem(h,4)}else{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;r.retry_iterations=17;r.retry_residual=0.25;O::PcgCap{result:r,continuation:5,failed_dt:h}}),|_|Err(Fatal::invariant("cancel failed")),||Ok(()),0.005,1.,1,0.005){Err(e)=>e,Ok(_)=>panic!("must refuse")};
+        let err=match run_host_attempts(|h,i,_,_|Ok(if i==0{host_fem(h,4)}else{let mut r=host_success();r.newton_progress=false;r.retry_reason=REASON_PCG_CAP;r.retry_iterations=17;r.retry_residual=0.25;O::PcgCap{result:r,continuation:5,failed_dt:h}}),|_|Err(Fatal::invariant("cancel failed")),||Ok(()),0.005,1.,1){Err(e)=>e,Ok(_)=>panic!("must refuse")};
         assert!(err.detail.contains("PCG cap iterations=17")&&err.detail.contains("cancel failed")&&err.detail.contains("native fault 259"));
     }
 
@@ -497,5 +536,94 @@ mod tests {
         assert!(may_continue(REASON_PCG_CAP, 15, 16));
         assert!(!may_continue(REASON_PCG_CAP, 16, 16));
         assert!(!may_continue(REASON_UNSUPPORTED, 0, 16));
+    }
+}
+
+
+#[cfg(test)]
+mod ordinary_tests {
+    use super::*;
+
+    fn clean() -> StepResult {
+        StepResult {
+            ccd_success: true, pcg_success: true, intersection_free: true,
+            newton_progress: true, pin_feasible: true, contact_separated: true,
+            ..Default::default()
+        }
+    }
+
+    fn pcg() -> StepResult {
+        StepResult { pcg_success: false, retry_reason: REASON_PCG_CAP,
+            retry_iterations: 12, retry_residual: 0.25, ..clean() }
+    }
+
+    fn newton() -> StepResult {
+        StepResult { newton_progress: false, retry_reason: REASON_ORDINARY_NEWTON_CAP,
+            retry_iterations: 4, ..clean() }
+    }
+
+    #[test]
+    fn ordinary_requires_an_explicit_typed_numeric_refusal_and_other_gates() {
+        assert!(ordinary_retryable(&pcg()));
+        assert!(ordinary_retryable(&newton()));
+        assert!(!ordinary_retryable(&clean()));
+        assert!(!ordinary_retryable(&StepResult { retry_reason: REASON_NONE, ..newton() }));
+        assert!(!ordinary_retryable(&StepResult { retry_reason: REASON_UNSUPPORTED, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { retry_residual: f32::NAN, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { retry_iterations: 0, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { ccd_success: false, ..pcg() }));
+        assert!(!ordinary_retryable(&StepResult { intersection_free: false, ..newton() }));
+        assert!(!ordinary_retryable(&StepResult { contact_separated: false, ..newton() }));
+        assert!(!ordinary_retryable(&StepResult { pin_feasible: false, ..newton() }));
+    }
+
+    #[derive(Default)]
+    struct Script {
+        replies: std::collections::VecDeque<RetryAttempt>,
+        calls: Vec<(f32, u32, u64, u32)>,
+        cancelled: Vec<u64>,
+        finished: usize,
+    }
+    impl RetryAttemptOps for Script {
+        fn prepare_and_advance(&mut self, h: f32, i: u32, token: u64, budget: u32) -> RetryAttempt {
+            self.calls.push((h, i, token, budget));
+            self.replies.pop_front().expect("unexpected ordinary attempt")
+        }
+        fn cancel(&mut self, token: u64) { self.cancelled.push(token); }
+        fn finish(&mut self) { self.finished += 1; }
+    }
+
+    #[test]
+    fn two_typed_failures_share_one_bound_and_start_from_nominal() {
+        let mut ops = Script::default();
+        ops.replies.extend([
+            RetryAttempt { result: pcg(), continuation: 7 },
+            RetryAttempt { result: newton(), continuation: 7 },
+            RetryAttempt { result: StepResult { time: 2.0625, ..clean() }, continuation: 0 },
+        ]);
+        let run = run_ordinary_attempts(&mut ops, 0.25, 2.0);
+        assert_eq!(ops.calls, [(0.25, 0, 0, 4), (0.125, 1, 7, 3), (0.0625, 2, 7, 2)]);
+        assert!(ops.cancelled.is_empty());
+        assert_eq!(ops.finished, 1);
+        assert_eq!(run.retry_count, 2);
+        assert_eq!(run.result.time, 2.0625);
+        assert!(run.result.success());
+    }
+
+    #[test]
+    fn absent_token_exhaustion_or_clock_underflow_never_retries() {
+        for (start, token, already_spent) in [(1.0, 0, 0), (1.0, 9, 4), (1.0e100, 9, 0)] {
+            let mut ops = Script::default();
+            ops.replies.push_back(RetryAttempt {
+                result: StepResult { retry_rejections: already_spent, ..newton() },
+                continuation: token,
+            });
+            let run = run_ordinary_attempts(&mut ops, 0.25, start);
+            assert_eq!(run.retry_count, 0);
+            assert!(!run.result.success());
+            assert_eq!(ops.calls.len(), 1);
+            assert_eq!(ops.cancelled, if token == 0 { vec![] } else { vec![token] });
+            assert_eq!(ops.finished, 1);
+        }
     }
 }

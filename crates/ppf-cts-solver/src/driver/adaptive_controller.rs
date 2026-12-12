@@ -2,19 +2,17 @@
 //! Only authored dt is restored; native-written time/prev_dt are never copied.
 use super::adaptive_retry::RetryRun;
 
-pub const POLICY: &str = "sticky-ceiling-v2";
 const INTERVAL_POLICY: &str = "local-interval-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdaptiveCgPolicy {
-    Disabled,
-    Sticky,
+    Ordinary,
     Interval,
 }
 
 impl AdaptiveCgPolicy {
-    pub(crate) fn enabled(self) -> bool {
-        self != Self::Disabled
+    pub(crate) fn is_interval(self) -> bool {
+        self == Self::Interval
     }
 }
 
@@ -71,7 +69,6 @@ pub use crate::checkpoint_values::Controller;
 pub struct Selection {
     pub logical_step: u64,
     pub authored_nominal_h: f32,
-    pub controller_ceiling_h: f32,
     pub initial_trial_h: f32,
 }
 
@@ -84,12 +81,11 @@ impl<P: DtParameter> Drop for RestoreAuthored<'_, P> {
 }
 
 /// Production owns the real schedule sampler and full attempt preparation;
-/// this helper owns their ordering, authored-dt restoration and sticky state.
-/// Decreases clip the ceiling; increases keep the last safe ceiling. No growth.
-/// Disabled mode samples and runs once without changing/restoring any field.
+/// this helper owns their ordering and restores only the authored dt after an
+/// attempt. Ordinary steps always start at the nominal; opt-in interval steps
+/// may only shrink to a pending endpoint. Accepted clock and previous dt belong
+/// to the solver.
 pub(crate) fn logical_step<P, S, R>(
-    enabled: bool,
-    preserve_authored_on_host_retry: bool,
     controller: &mut Controller,
     intervals: Option<&mut PendingIntervals>,
     param: &mut P,
@@ -102,53 +98,45 @@ pub(crate) fn logical_step<P, S, R>(
 ) -> RetryRun
 where P: DtParameter, S: FnOnce(&mut P), R: FnOnce(&mut P, Selection) -> RetryRun,
 {
-    if !enabled {
+    let Some(intervals) = intervals else {
         sample(param);
         let nominal = param.authored_dt();
-        if preserve_authored_on_host_retry {
-            let restore=RestoreAuthored{param,authored:nominal};
-            return run(&mut *restore.param,Selection{logical_step:controller.accepted,authored_nominal_h:nominal,controller_ceiling_h:nominal,initial_trial_h:nominal});
-        }
-        return run(param, Selection { logical_step: controller.accepted, authored_nominal_h: nominal, controller_ceiling_h: nominal, initial_trial_h: nominal });
-    }
-    let mut restore = RestoreAuthored { param, authored: controller.authored };
-    let previous_ceiling=controller.ceiling;
-    restore.param.set_dt(controller.authored);
+        let restore = RestoreAuthored { param, authored: nominal };
+        return run(&mut *restore.param, Selection {
+            logical_step: controller.accepted,
+            authored_nominal_h: nominal,
+            initial_trial_h: nominal,
+        });
+    };
+    let authored_before = controller.authored;
+    let mut restore = RestoreAuthored { param, authored: authored_before };
+    restore.param.set_dt(authored_before);
     sample(restore.param);
     let authored = restore.param.authored_dt();
     assert!(authored.is_finite() && authored > 0.0 && start.is_finite(), "CG_ADAPTIVE_V2_INVALID_AUTHORED_OR_START");
     restore.authored = authored;
-    controller.authored = authored;
-    controller.ceiling = controller.ceiling.min(authored);
-    let policy = if intervals.is_some() { INTERVAL_POLICY } else { POLICY };
-    let initial_trial_h = intervals.as_ref().map_or(authored.min(controller.ceiling), |pending| pending.trial_h(start, authored));
-    let selection = Selection { logical_step: controller.accepted, authored_nominal_h: authored, controller_ceiling_h: controller.ceiling, initial_trial_h };
+    let policy = INTERVAL_POLICY;
+    let initial_trial_h = intervals.trial_h(start, authored);
+    let selection = Selection { logical_step: controller.accepted, authored_nominal_h: authored, initial_trial_h };
     // Direct stdout is deliberate: these opt-in evidence records must survive
     // RUST_LOG=warn. println's write error panics rather than fabricating output.
-    println!("CG_ADAPTIVE_V2_BEGIN: policy={} config={} logical_step={} start={:.17e} authored_nominal_h={:.9e} controller_ceiling_h={:.9e} initial_trial_h={:.9e} cg_limit={} cg_tolerance={:.9e} rejection_budget=16", policy, configuration, selection.logical_step, start, authored, selection.controller_ceiling_h, selection.initial_trial_h, cg_limit, cg_tolerance);
+    println!("CG_ADAPTIVE_V2_BEGIN: policy={} config={} logical_step={} start={:.17e} authored_nominal_h={:.9e} controller_ceiling_h={:.9e} initial_trial_h={:.9e} cg_limit={} cg_tolerance={:.9e} rejection_budget=16", policy, configuration, selection.logical_step, start, authored, authored, selection.initial_trial_h, cg_limit, cg_tolerance);
     let outcome = run(restore.param, selection);
     for event in &outcome.events {
         println!("CG_ADAPTIVE_V2_RETRY: policy={} config={} logical_step={} start={:.17e} attempt={} requested_h={:.9e} iterations={} residual={:.9e} native_rejections={} next_h={:.9e} remaining_after={}", policy, configuration, selection.logical_step, start, event.attempt_index, event.requested_h, event.iterations, event.residual, event.native_rejections, event.next_h, event.remaining_budget);
     }
-    if outcome.save_requested {
-        controller.ceiling=previous_ceiling;
-    } else if outcome.result.success() {
+    if !outcome.save_requested && outcome.result.success() {
         let advance = outcome.result.time - start;
         assert!(advance.is_finite() && advance > 0.0, "CG_ADAPTIVE_V2_COMMIT_INVALID");
         let remaining = outcome.final_remaining_budget.unwrap_or_else(||outcome.events.last().map_or(16, |event| event.remaining_budget).checked_sub(outcome.result.retry_rejections).expect("CG_ADAPTIVE_V2_ACCEPTED_BUDGET_INVALID"));
-        let next_h = if let Some(pending) = intervals {
-            pending.commit(start, &outcome);
-            controller.ceiling = authored;
-            pending.trial_h(outcome.result.time, authored)
-        } else {
-            controller.ceiling = outcome.cg_ceiling_candidate.unwrap_or(outcome.requested_h).min(authored);
-            controller.ceiling
-        };
+        intervals.commit(start, &outcome);
+        let next_h = intervals.trial_h(outcome.result.time, authored);
+        controller.authored = authored;
+        controller.ceiling = authored; // wire field: never a reduced live cap
         controller.accepted = controller.accepted.checked_add(1).expect("adaptive accepted counter overflow");
         println!("CG_ADAPTIVE_V2_ACCEPTED: policy={} config={} logical_step={} start={:.17e} accepted_count={} attempt={} requested_h={:.9e} actual_advance={:.17e} endpoint={:.17e} next_ceiling_h={:.9e} native_rejections={} remaining_after={}", policy, configuration, selection.logical_step, start, controller.accepted, outcome.retry_count, outcome.requested_h, advance, outcome.result.time, next_h, outcome.result.retry_rejections, remaining);
-    } else {
-        if preserve_authored_on_host_retry {controller.ceiling=previous_ceiling;}
-        println!("CG_ADAPTIVE_V2_REFUSED: policy={} config={} logical_step={} start={:.17e} attempt={} requested_h={:.9e} retry_reason={} iterations={} residual={:.9e} native_rejections={} ceiling_unchanged_h={:.9e}", policy, configuration, selection.logical_step, start, outcome.retry_count, outcome.requested_h, outcome.result.retry_reason, outcome.result.retry_iterations, outcome.result.retry_residual, outcome.result.retry_rejections, controller.ceiling);
+    } else if !outcome.save_requested {
+        println!("CG_ADAPTIVE_V2_REFUSED: policy={} config={} logical_step={} start={:.17e} attempt={} requested_h={:.9e} retry_reason={} iterations={} residual={:.9e} native_rejections={} ceiling_unchanged_h={:.9e}", policy, configuration, selection.logical_step, start, outcome.retry_count, outcome.requested_h, outcome.result.retry_reason, outcome.result.retry_iterations, outcome.result.retry_residual, outcome.result.retry_rejections, authored_before);
     }
     // Drop restores authored dt on success, refusal and unwinding, while
     // preserving the actual accepted clock, previous dt and all other fields.
@@ -171,7 +159,7 @@ mod interval_tests {
     fn advance(controller: &mut Controller, pending: &mut PendingIntervals, start: f64, caps: u32, shorten: f32) -> RetryRun {
         let mut param = Param(1.0);
         let outcome = logical_step(
-            true, false, controller, Some(pending), &mut param, start, "test", 16, 0.001,
+            controller, Some(pending), &mut param, start, "test", 16, 0.001,
             |_| {},
             |p, selection| {
                 let mut ops = ClosureRetryAttemptOps::new(
@@ -234,5 +222,59 @@ mod interval_tests {
         assert_eq!(right.requested_h, 0.5);
         assert_eq!(right.result.time, 2.0);
         assert!(pending.0.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod ordinary_nominal_tests {
+    use super::*;
+    use crate::data::StepResult;
+
+    struct Clock { dt: f32, previous: f32, time: f64 }
+    impl DtParameter for Clock {
+        fn authored_dt(&self) -> f32 { self.dt }
+        fn set_dt(&mut self, dt: f32) { self.dt = dt; }
+    }
+
+    fn outcome(time: f64, accepted: bool, requested_h: f32) -> RetryRun {
+        RetryRun {
+            save_requested: false,
+            result: StepResult {
+                time, ccd_success: true, pcg_success: true, intersection_free: true,
+                newton_progress: accepted, pin_feasible: true, contact_separated: true,
+                ..Default::default()
+            },
+            requested_h, retry_count: 1, events: Vec::new(),
+            final_remaining_budget: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_restores_sampled_nominal_on_accept_and_refusal_without_rewriting_clock() {
+        let mut param = Clock { dt: 0.25, previous: 0.125, time: 1.0 };
+        let mut controller = Controller::new(param.dt);
+        let accepted = logical_step(&mut controller, None, &mut param, 1.0,
+            "ordinary", 20, 0.01, |p| p.dt = 0.125, |p, selected| {
+                assert_eq!(selected.initial_trial_h, 0.125);
+                p.dt = 0.0625;
+                // Native may accept less than the retried request by TOI.
+                p.previous = 0.03125;
+                p.time = 1.03125;
+                outcome(p.time, true, p.dt)
+            });
+        assert!(accepted.result.success());
+        assert_eq!((param.dt, param.previous, param.time), (0.125, 0.03125, 1.03125));
+        let start = param.time;
+        let refused = logical_step(&mut controller, None, &mut param, start,
+            "ordinary", 20, 0.01, |_| {}, |p, selected| {
+                assert_eq!(selected.initial_trial_h, 0.125);
+                p.dt = 0.0625;
+                outcome(p.time, false, p.dt)
+            });
+        assert!(!refused.result.success());
+        assert_eq!((param.dt, param.previous, param.time), (0.125, 0.03125, 1.03125));
+        assert_eq!(controller.accepted, 0);
+        assert_eq!(controller.ceiling, 0.25);
     }
 }

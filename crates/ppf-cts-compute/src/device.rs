@@ -2428,6 +2428,15 @@ pub trait EncoderExt: Encoder {
 }
 impl<E: Encoder + ?Sized> EncoderExt for E {}
 
+/// Scheduling for an ordered replay. Neither option selects a kernel or
+/// changes the canonical order of its writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedReplaySchedule {
+    Speculative,
+    SpeculativeTakeover,
+    CompleteFirst,
+}
+
 /// The backend surface.
 ///
 /// Generic rather than object-safe on purpose: `build.rs` links exactly one
@@ -2706,6 +2715,26 @@ pub trait Device {
     /// write shared storage or another element's scratch, even on failure.
     unsafe fn launch_disjoint_probe<A: KernelArgs>(
         &mut self, _region: &'static str, _args: &A, _count: u32,
+    ) -> Result<Option<Diag>, Fault> {
+        Ok(None)
+    }
+
+    /// Run the ordered kernel while spare host workers try to prove individual
+    /// lanes empty. An unavailable or late proof never skips a lane.
+    ///
+    /// # Safety
+    /// As for launch_disjoint_probe. Additionally the probe must read only
+    /// inputs immutable during the ordered pass. Its only writable argument
+    /// is the live, separate u32 witness array, one cell per lane. A zero
+    /// witness in a clean range must prove the ordered lane has no effects,
+    /// including diagnostics. If replay is provided, the scratch kernel writes
+    /// the per-lane count and payload for that replay kernel to use instead.
+    /// The replay must read only published lanes; exceeding the supplied
+    /// count limit must fall back to the normal lane. Return None on
+    /// unsupported backends.
+    unsafe fn launch_ordered_with_probe<A: KernelArgs>(
+        &mut self, _region: &'static str, _args: &A, _probe: &A,
+        _witness: Handle, _count: u32, _replay: Option<(&A, u32, OrderedReplaySchedule)>,
     ) -> Result<Option<Diag>, Fault> {
         Ok(None)
     }

@@ -124,7 +124,7 @@ fn actual_fem_retry_restore_fault_keeps_original_and_cancels() {
             unsafe{super::advance_host(token,remaining,true,true,plan)}
         },
         |token| {cancels.set(cancels.get()+1);super::cancel_host_retry(token)},
-        super::host_seed_discard,initial,start,16,initial);
+        super::host_seed_discard,initial,start,16);
     let err=match result {Err(err)=>err,Ok(_)=>panic!("injected restore failure must be fatal")};
     assert!(err.detail.contains("injected point 1") && err.detail.contains("preceding FEM") && err.detail.contains("259"));
     assert!(err.detail.contains("host retry cleanup failed") && err.detail.contains("injected point 3"));

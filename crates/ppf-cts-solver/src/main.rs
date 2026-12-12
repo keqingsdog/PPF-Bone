@@ -514,6 +514,17 @@ fn main() {
         let state_requirement=decoded_state.requirement;
         // Consume exactly the State bytes whose gzip provenance was inspected.
         let mut backend = backend::Backend::load_state_payload(&program_args.output,&decoded_state.payload);
+        if let Some(block) = decoded_state.mesh_friction.as_deref() {
+            use bincode::Options as _;
+            let accepted = bincode::DefaultOptions::new().with_fixint_encoding()
+                .with_limit(block.len() as u64).reject_trailing_bytes()
+                .deserialize::<driver::friction_memory::FrictionMemoryState>(block)
+                .unwrap_or_else(|e| panic!("CHECKPOINT_MESH_FRICTION_INVALID: {e}"));
+            accepted.check(dataset.vertex.curr.size as usize)
+                .unwrap_or_else(|e| panic!("CHECKPOINT_MESH_FRICTION_INVALID: {}", e.detail));
+            backend.resume_mesh_friction = Some(accepted);
+        }
+
         backend.resume_spring = checkpoint_object_spring::restore(decoded_state.spring.as_deref(),
             &spring_bodies, program_args.load, backend.state.time)
             .unwrap_or_else(|e|{ eprintln!("{e}"); std::process::exit(2) });
@@ -523,8 +534,17 @@ fn main() {
             .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let history = versioned_history.as_ref().map(|h| h.legacy().clone());
         let saved_retry = versioned_history.as_ref().map(|h| {
-            use driver::adaptive_controller::AdaptiveCgPolicy::*;
-            if h.pending_intervals().is_some() { Interval } else if h.legacy().adaptive_enabled { Sticky } else { Disabled }
+            use driver::adaptive_controller::AdaptiveCgPolicy::{Interval, Ordinary};
+            if h.pending_intervals().is_some() {
+                Interval
+            } else if h.legacy().adaptive_enabled {
+                // Decode the old wire format, but no longer resume its live policy.
+                // Refuse before output-tail trimming or device initialization.
+                eprintln!("CHECKPOINT_ADAPTIVE_STICKY_REMOVED: this checkpoint requires the retired persistent step cap; use the older solver to resume it");
+                std::process::exit(2);
+            } else {
+                Ordinary
+            }
         });
         backend.adaptive_cg_policy = Some(retry_request.effective(saved_retry, true, ||
             cg_intervals_supported(&scene, &dataset, param.playback, prepared_curves.is_some()),
@@ -995,13 +1015,12 @@ impl AdaptiveCgRequest {
         resuming: bool,
         supports_intervals: impl FnOnce() -> bool,
     ) -> Result<driver::adaptive_controller::AdaptiveCgPolicy, String> {
-        use driver::adaptive_controller::AdaptiveCgPolicy::{Disabled, Interval, Sticky};
+        use driver::adaptive_controller::AdaptiveCgPolicy::{Interval, Ordinary};
         const UNSUPPORTED: &str = "CG_ADAPTIVE_INTERVAL_UNSUPPORTED: use CPU mesh with fixed timing and no joint, grain, or animation mode";
         const MISMATCH: &str = "CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: explicit retry settings disagree with the saved policy";
         if let Some(policy) = saved {
-            let requested_retry = if self.interval == Some(true) { Some(true) } else { self.retry };
-            if requested_retry.is_some_and(|enabled| enabled != policy.enabled())
-                || self.interval.is_some_and(|interval| interval != (policy == Interval))
+            if self.interval.is_some_and(|interval| interval != policy.is_interval())
+                || (policy.is_interval() && self.interval != Some(true) && self.retry == Some(false))
             {
                 return Err(MISMATCH.into());
             }
@@ -1016,14 +1035,38 @@ impl AdaptiveCgRequest {
             }
             return if supports_intervals() { Ok(Interval) } else { Err(UNSUPPORTED.into()) };
         }
-        if self.retry != Some(true) {
-            return Ok(Disabled);
-        }
-        if !resuming && self.interval.is_none() && supports_intervals() {
+        // Keep the historical shorthand only on a fresh eligible CPU mesh.
+        // With INTERVAL=0, on unsupported scenes, or on an unmarked resume,
+        // RETRY=1 never selects a persistent ceiling.
+        if !resuming && self.retry == Some(true) && self.interval.is_none() && supports_intervals() {
             Ok(Interval)
         } else {
-            Ok(Sticky)
+            Ok(Ordinary)
         }
+    }
+}
+
+#[cfg(test)]
+mod adaptive_cg_request_tests {
+    use super::AdaptiveCgRequest;
+    use crate::driver::adaptive_controller::AdaptiveCgPolicy::{Interval, Ordinary};
+
+    #[test]
+    fn select_ordinary_or_local_interval_without_a_sticky_fallback() {
+        let implicit = AdaptiveCgRequest { retry: Some(true), interval: None };
+        assert_eq!(implicit.effective(None, false, || true).unwrap(), Interval);
+        assert_eq!(implicit.effective(None, false, || false).unwrap(), Ordinary);
+        assert_eq!(implicit.effective(None, true, || panic!("resume must not select Interval implicitly")).unwrap(), Ordinary);
+        assert_eq!(implicit.effective(Some(Ordinary), true, || panic!("saved ordinary is not Interval")).unwrap(), Ordinary);
+
+        let no_interval = AdaptiveCgRequest { retry: Some(true), interval: Some(false) };
+        assert_eq!(no_interval.effective(None, false, || panic!("Interval explicitly off")).unwrap(), Ordinary);
+        assert!(no_interval.effective(Some(Interval), true, || true).is_err());
+
+        let local_interval = AdaptiveCgRequest { retry: None, interval: Some(true) };
+        assert!(local_interval.effective(None, false, || false).is_err());
+        assert!(local_interval.effective(Some(Ordinary), true, || true).is_err());
+        assert_eq!(local_interval.effective(Some(Interval), true, || true).unwrap(), Interval);
     }
 }
 

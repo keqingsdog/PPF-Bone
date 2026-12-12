@@ -144,7 +144,9 @@ pub type Launch = unsafe fn(
 /// the current maximum exactly, since a record that outgrows either is refused
 /// in `check_shape` off the DECLARATION and never truncated.
 pub const MAX_BOUND_BUFFERS: usize = 32;
-pub const MAX_BOUND_ARGS: usize = 640;
+// The largest mesh traversal with the friction record is 748 bytes. Keep
+// the checked stack allocation; no argument ABI layout changes here.
+pub const MAX_BOUND_ARGS: usize = 768;
 
 /// Arenas this target opens, the same number the arena ABI states so that a
 /// driver sized against one backend's binding budget is sized against every
@@ -1121,6 +1123,241 @@ impl Device for HostDevice {
         } else {
             Err(Fault::Device { region, diag })
         }
+    }
+
+    unsafe fn launch_ordered_with_probe<A: KernelArgs>(
+        &mut self, region: &'static str, args: &A, probe: &A,
+        witness: Handle, count: u32, replay: Option<(&A, u32, crate::OrderedReplaySchedule)>,
+    ) -> Result<Option<Diag>, Fault> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const BATCH: usize = 256;
+        static HELPER_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let helper_cap = *HELPER_CAP.get_or_init(|| {
+            std::env::var("PPF_CPU_ORDERED_HELPER_CAP").ok()
+                .and_then(|s| s.parse().ok()).filter(|n| (1..=15).contains(n)).unwrap_or(3)
+        });
+        let workers = rayon::current_num_threads().saturating_sub(1).min(helper_cap);
+        let total = count as usize;
+        if workers == 0 || total < 4 * BATCH { return Ok(None); }
+        let decl = self.decl(A::KERNEL)?;
+        if !decl.generated || !decl.diag || matches!(decl.scatter, Scatter::Disjoint)
+            || A::guard_count(args).is_some_and(|n| n != count)
+            || A::guard_count(probe).is_some_and(|n| n != count)
+        { return Ok(None); }
+        let extent = Extent::Elements { count };
+        let raw = (args as *const A).cast::<u8>();
+        let proof = (probe as *const A).cast::<u8>();
+        crate::device::validate_handles(args)?;
+        crate::device::validate_handles(probe)?;
+        unsafe {
+            check_shape(decl, extent, raw, std::mem::size_of::<A>())?;
+            check_shape(decl, extent, proof, std::mem::size_of::<A>())?;
+        }
+        let Some(witness) = self.window(witness, 0, total * 4, "ordered probe")? else {
+            return Ok(None);
+        };
+        let (bases, live) = self.arena_bases();
+        let bound = bind_generated(decl, raw, &bases[..live]);
+        let proof_bound = bind_generated(decl, proof, &bases[..live]);
+        let replay_bound = if let Some((replay, limit, _)) = replay {
+            if A::guard_count(replay).is_some_and(|n| n != count) { return Ok(None); }
+            let pointer = (replay as *const A).cast::<u8>();
+            crate::device::validate_handles(replay)?;
+            unsafe { check_shape(decl, extent, pointer, std::mem::size_of::<A>())?; }
+            Some((bind_generated(decl, pointer, &bases[..live]), limit))
+        } else { None };
+        let policy = replay.map(|(_, _, schedule)| schedule);
+        let replay = replay_bound.as_ref().map(|(record, limit)| {
+            ((record as *const BoundArgs) as usize, *limit)
+        });
+        let raw = (&bound as *const BoundArgs) as usize;
+        let proof = (&proof_bound as *const BoundArgs) as usize;
+        let witness = witness as usize;
+        let launch = self.launch[decl.id.0 as usize];
+        use crate::OrderedReplaySchedule;
+        let complete_point_cache = matches!(policy, Some(OrderedReplaySchedule::CompleteFirst));
+        let batches = total.div_ceil(BATCH);
+        let takeover = matches!(policy, Some(OrderedReplaySchedule::SpeculativeTakeover));
+        static TAKEOVER_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace_takeover = takeover && *TAKEOVER_TRACE.get_or_init(|| {
+            std::env::var_os("PPF_CPU_ORDERED_PROBE_TAKEOVER_TRACE").is_some_and(|v| v == "1")
+        });
+        static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let chunk = if takeover {
+            *CHUNK.get_or_init(|| {
+                std::env::var("PPF_CPU_ORDERED_TAKEOVER_CHUNK").ok()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| matches!(n, 8 | 16 | 32 | 64 | 128)).unwrap_or(32)
+            })
+        } else { BATCH };
+        const TAKEN: usize = 1 << 9; // 0..=256 low bits encode the clean contiguous prefix.
+        let progress: Vec<_> = if takeover {
+            (0..batches).map(|_| AtomicUsize::new(0)).collect()
+        } else { Vec::new() };
+        let worker_lanes = AtomicUsize::new(0);
+        let cancelled_lanes = AtomicUsize::new(0);
+        let mut published_lanes = 0usize;
+        let mut partial_batches = 0usize;
+        let mut empty_batches = 0usize;
+        let ready: Vec<_> = (0..batches).map(|_| AtomicBool::new(false)).collect();
+        let next = AtomicUsize::new(1); // Batch zero always starts natively.
+        let frontier = AtomicUsize::new(0);
+        let stopped = AtomicBool::new(false);
+        let mut diag = DiagRecord::default();
+        let mut skipped = 0usize;
+        self.counters.dispatches += 1;
+        self.counters.syncs += 1;
+        if complete_point_cache {
+            let (cached, limit) = replay.expect("full cache needs a replay record");
+            // One scratch writer per range and no ordered output writes;
+            // completion of the parallel iterator publishes every range.
+            ready.par_iter().enumerate().for_each(|(i, flag)| {
+                let start = i * BATCH;
+                let end = (start + BATCH).min(total);
+                let mut proof_diag = DiagRecord::default();
+                unsafe { launch(proof as *const u8, start as u32, end as u32, 0, &mut proof_diag) };
+                flag.store(merge(std::slice::from_ref(&proof_diag), true).is_clean(), Ordering::Relaxed);
+            });
+            for (i, flag) in ready.iter().enumerate() {
+                let start = i * BATCH;
+                let end = (start + BATCH).min(total);
+                if !flag.load(Ordering::Relaxed) {
+                    unsafe { launch(raw as *const u8, start as u32, end as u32, 0, &mut diag) };
+                    continue;
+                }
+                let flags = unsafe { std::slice::from_raw_parts((witness as *const u32).add(start), end-start) };
+                let mut from = 0;
+                while from < flags.len() {
+                    let reusable = flags[from] <= limit;
+                    let mut to = from + 1;
+                    while to < flags.len() && (flags[to] <= limit) == reusable { to += 1; }
+                    if reusable { skipped += to - from; }
+                    let record = if reusable { cached } else { raw };
+                    unsafe { launch(record as *const u8, (start+from) as u32, (start+to) as u32, 0, &mut diag) };
+                    from = to;
+                }
+            }
+            if std::env::var_os("PPF_CPU_ORDERED_PROBE_TRACE").is_some_and(|v| v == "1") {
+                eprintln!("PPF_CPU_POINT_FULL_CACHE region={region} lanes={total} replayed={skipped} fallback={}", total-skipped);
+            }
+            let diag = merge(std::slice::from_ref(&diag), true);
+            return if diag.is_clean() { Ok(Some(diag)) } else { Err(Fault::Device { region, diag }) };
+        }
+        rayon::in_place_scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|_| {
+                    while !stopped.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= batches { break; }
+                        if i < frontier.load(Ordering::Relaxed) { continue; }
+                        let start = i * BATCH;
+                        let end = (start + BATCH).min(total);
+                        if takeover {
+                            let state = &progress[i];
+                            let mut from = start;
+                            let mut cancelled = false;
+                            while from < end {
+                                if state.load(Ordering::Acquire) & TAKEN != 0 {
+                                    cancelled = true;
+                                    break;
+                                }
+                                let to = (from + chunk).min(end);
+                                let mut chunk_diag = DiagRecord::default();
+                                unsafe { launch(proof as *const u8, from as u32, to as u32, 0, &mut chunk_diag) };
+                                from = to;
+                                if !merge(std::slice::from_ref(&chunk_diag), true).is_clean() { break; }
+                                // Main claims ownership with fetch_or. If it wins, it
+                                // never reads this unpublished chunk, so the in-flight
+                                // write is disjoint from all scratch read by main.
+                                if state.fetch_update(Ordering::Release, Ordering::Relaxed, |old| {
+                                    (old & TAKEN == 0).then_some(to - start)
+                                }).is_err() {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            if trace_takeover {
+                                worker_lanes.fetch_add(from - start, Ordering::Relaxed);
+                                if cancelled { cancelled_lanes.fetch_add(end - from, Ordering::Relaxed); }
+                            }
+                            continue;
+                        }
+                        let mut proof_diag = DiagRecord::default();
+                        // Witness ranges are disjoint. No writes hit ordered outputs.
+                        unsafe { launch(proof as *const u8, start as u32, end as u32, 0, &mut proof_diag) };
+                        if merge(std::slice::from_ref(&proof_diag), true).is_clean() {
+                            ready[i].store(true, Ordering::Release);
+                        }
+                    }
+                });
+            }
+            for (i, flag) in ready.iter().enumerate() {
+                frontier.store(i + 1, Ordering::Relaxed);
+                let start = i * BATCH;
+                let end = (start + BATCH).min(total);
+                let prefix = if takeover {
+                    let prefix = progress[i].fetch_or(TAKEN, Ordering::AcqRel);
+                    if trace_takeover {
+                        published_lanes += prefix;
+                        if prefix == 0 { empty_batches += 1; }
+                        else if prefix != end - start { partial_batches += 1; }
+                    }
+                    prefix
+                } else if flag.load(Ordering::Acquire) { end - start } else { 0 };
+                if prefix == 0 {
+                    // Never wait for a proof. An unfinished batch uses the native pass.
+                    unsafe { launch(raw as *const u8, start as u32, end as u32, 0, &mut diag) };
+                    continue;
+                }
+                // The release/acquire at publication makes these scratch
+                // reads race-free; no worker writes this batch again.
+                let flags = unsafe { std::slice::from_raw_parts((witness as *const u32).add(start), prefix) };
+                if let Some((cached, limit)) = replay {
+                    // Each overflow falls back independently, in original lane order.
+                    let mut from = 0;
+                    while from < flags.len() {
+                        let reusable = flags[from] <= limit;
+                        let mut to = from + 1;
+                        while to < flags.len() && (flags[to] <= limit) == reusable { to += 1; }
+                        if reusable { skipped += to - from; }
+                        let record = if reusable { cached } else { raw };
+                        unsafe { launch(record as *const u8, (start+from) as u32, (start+to) as u32, 0, &mut diag) };
+                        from = to;
+                    }
+                    if start + prefix < end {
+                        unsafe { launch(raw as *const u8, (start + prefix) as u32, end as u32, 0, &mut diag) };
+                    }
+                    continue;
+                }
+                let mut from = 0;
+                while from < flags.len() {
+                    if flags[from] == 0 {
+                        skipped += 1;
+                        from += 1;
+                        continue;
+                    }
+                    let mut to = from + 1;
+                    while to < flags.len() && flags[to] != 0 { to += 1; }
+                    unsafe { launch(raw as *const u8, (start+from) as u32, (start+to) as u32, 0, &mut diag) };
+                    from = to;
+                }
+            }
+            // Scope exit drains only work already in flight before the next
+            // dispatch can mutate input buffers. Main never waits per batch.
+            stopped.store(true, Ordering::Relaxed);
+        });
+        if trace_takeover {
+            let built = worker_lanes.load(Ordering::Relaxed);
+            let redundant_lanes = built - skipped; // includes native replay overflow.
+            let cancelled = cancelled_lanes.load(Ordering::Relaxed);
+            eprintln!("PPF_CPU_ORDERED_PROBE_TAKEOVER region={region} lanes={total} replayed={skipped} built={built} unpublished={} overflow={} redundant={redundant_lanes} cancelled={cancelled} partial_batches={partial_batches} empty_batches={empty_batches}",
+                built - published_lanes, published_lanes - skipped);
+        }
+        if std::env::var_os("PPF_CPU_ORDERED_PROBE_TRACE").is_some_and(|v| v == "1") {
+            eprintln!("PPF_CPU_ORDERED_PROBE region={region} lanes={total} skipped={skipped}");
+        }
+        let diag = merge(std::slice::from_ref(&diag), true);
+        if diag.is_clean() { Ok(Some(diag)) } else { Err(Fault::Device { region, diag }) }
     }
 
     fn supports_empty_claim_probe(&self) -> bool {

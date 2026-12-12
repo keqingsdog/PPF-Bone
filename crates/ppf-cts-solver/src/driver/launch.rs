@@ -788,6 +788,15 @@ static LAUNCH: [Launch; id::COUNT] = [
     launch_aabb_refit_merge_three,
     launch_object_motion_project,
     launch_object_motion_add_particular,
+    launch_friction_memory_gather_word,
+    launch_friction_memory_settle,
+    launch_friction_memory_head,
+    launch_friction_memory_merge,
+    launch_friction_load_prepare,
+    launch_friction_cone_gather,
+    launch_friction_load_settle,
+    launch_friction_frame_apply,
+    launch_friction_frozen_embed,
 ];
 
 // ===========================================================================

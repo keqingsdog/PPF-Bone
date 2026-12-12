@@ -172,7 +172,7 @@ fn root_material_newton_cap_restores_real_buffers_and_resamples() {
             let guard=super::SOLVER.lock().unwrap();assert_eq!(guard.as_ref().unwrap().host_retry_pending.as_ref().unwrap().failed_h_bits,local.to_bits());
         }
         Ok(outcome)
-    },super::cancel_host_retry,super::host_seed_discard,b3_initial,b3_start,16,b3_initial).unwrap();
+    },super::cancel_host_retry,super::host_seed_discard,b3_initial,b3_start,16).unwrap();
     assert_eq!(b3_calls,2);assert_eq!(b3_run.retry_count,1);assert!(b3_run.result.success());
     // The injected post-C5 fault must not open a retry or undo the commit.
     let committed_time=param.time;

@@ -723,6 +723,7 @@ pub struct Backend {
     pub(crate) resume_sand:Option<Vec<f32>>,
     #[serde(skip)]
     pub(crate) plane_friction_checkpoint: Option<crate::checkpoint_plane_friction::Session>,
+    pub(crate) resume_mesh_friction: Option<crate::driver::friction_memory::FrictionMemoryState>,
     #[serde(skip)]
     pub(crate) mesh_residual_policy: crate::args::MeshResidualPolicy,
     #[serde(skip)]
@@ -986,7 +987,7 @@ impl Backend {
             "#v = {}, #f = {}, #tet = {}",
             mesh.mesh.mesh.vertex_count, num_face, num_tet
         );
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
@@ -1046,12 +1047,12 @@ impl Backend {
         let path_mesh=format!("{dirpath}/{}",ppf_cts_formats::files::MESHSET);
         let mesh=super::read(&super::read_gz(&path_mesh));
         let state=super::read(payload);
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
-        use crate::driver::adaptive_controller::AdaptiveCgPolicy::{Disabled, Sticky};
-        self.adaptive_cg_policy.unwrap_or_else(|| if adaptive_cg_retry_enabled() { Sticky } else { Disabled })
+        self.adaptive_cg_policy
+            .unwrap_or(crate::driver::adaptive_controller::AdaptiveCgPolicy::Ordinary)
     }
 
     fn rigid_frame<'a>(
@@ -1742,9 +1743,13 @@ impl Backend {
             crate::checkpoint_object_spring::encode(&self.spring_program, self.state.curr_frame, self.state.time, angles)
                 .unwrap_or_else(|e|panic!("{e}"))
         };
+        let mesh_friction = crate::driver::export_mesh_friction_history()
+            .unwrap_or_else(|e| panic!("checkpoint mesh friction: {}", e.detail))
+            .map(|state| bincode::serialize(&state).expect("checkpoint mesh friction serialize"));
         let bind_extensions = |encoded: &[u8], plastic: Option<&[u8]>| {
             let inner = crate::checkpoint_state_marker::bind_plastic(encoded, plastic)?;
-            crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())
+            let inner = crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())?;
+            crate::checkpoint_state_marker::bind_mesh_friction(inner, mesh_friction.as_deref())
         };
         let history=self.checkpoint_context.as_ref().map(|(scene_uuid,scene_inputs_sha256,param_bytes)|{
             let runtime=crate::driver::export_checkpoint(self.state.time).unwrap_or_else(|e|panic!("{}",e.detail));
@@ -1752,7 +1757,7 @@ impl Backend {
                 frame:self.state.curr_frame,accepted_time:self.state.time,previous_dt:self.state.prev_dt,
                 sealed_frames:sim_args.frames,fps:sim_args.fps,param_bytes:param_bytes.clone(),scene_uuid:scene_uuid.clone(),scene_inputs_sha256:scene_inputs_sha256.clone(),
                 filtered_links:self.checkpoint_filtered,joint_accepted:self.checkpoint_accepted,
-                adaptive:self.checkpoint_adaptive.clone().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(crate::builder::make_param(sim_args).dt)),adaptive_enabled:self.cg_retry_policy().enabled(),adaptive_start_time:self.checkpoint_adaptive_start,runtime}
+                adaptive:self.checkpoint_adaptive.clone().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(crate::builder::make_param(sim_args).dt)),adaptive_enabled:self.cg_retry_policy().is_interval(),adaptive_start_time:self.checkpoint_adaptive_start,runtime}
         });
         let sand_mask=crate::checkpoint_sand::mask(dataset).unwrap_or_else(|e|panic!("{e}"));
         if sand_mask.is_some() && history.is_none(){panic!("CHECKPOINT_SAND_INVALID: accepted history context missing");}
@@ -2240,6 +2245,10 @@ impl Backend {
         }
         let mut collision_windows_enabled=false;
         if unsafe { initialize(&dataset, &param) } {
+            if let Some(accepted) = self.resume_mesh_friction.take() {
+                crate::driver::import_mesh_friction_history(&dataset, &accepted)
+                    .unwrap_or_else(|e| panic!("mesh friction checkpoint restore: {}", e.detail));
+            }
             if let Some(session) = &mut self.plane_friction_checkpoint {
                 crate::driver::configure_plane_friction(true).unwrap_or_else(|e| panic!("{}", e.detail));
                 if let Some(accepted) = session.restored.take() {
@@ -2596,6 +2605,11 @@ impl Backend {
         let static_contact_inputs = !time_sensitive_inputs && !collision_windows_enabled
             && rest_shape_keyframes.is_empty() && !scene.has_material_animation()
             && !crate::plastic_state::PlasticKinds::of(&dataset).any();
+        // Preserve the explicitly disabled baseline; with no setting the
+        // ordinary default may try the new, narrowly audited CPU fallback.
+        let ordinary_retry_enabled = env!("PPF_BACKEND") == "cpu"
+            && !std::env::var_os("PPF_ADAPTIVE_CG_RETRY").is_some_and(|v| v == "0");
+        let local_host_cg_retry = adaptive_cg_retry_enabled();
         let animation_inputs_need_preparation = time_sensitive_inputs || collision_windows_enabled
             || !rest_shape_keyframes.is_empty() || material_keyframes.as_ref().is_some_and(|keys| !keys.is_empty());
         let mut animation_steps = AnimationStepPolicy::new();
@@ -2761,7 +2775,7 @@ impl Backend {
             // make_constraint, interp_rest_shape, and advance all use the same,
             // freshly-interpolated param.dt; otherwise a dt keyframe would land
             // one step late, targeting pins/rest at the previous step's dt.
-            let adaptive_retry = adaptive_cg_policy.enabled();
+            let adaptive_retry = adaptive_cg_policy.is_interval();
             let host_fem_retry = soft_owned.as_ref().is_some_and(|o|!o.records.is_empty());
             let host_material_retry = self.material_spin_overlay.is_some();
             // Only an installed, selected continuous scene can opt into the
@@ -2776,7 +2790,7 @@ impl Backend {
             let cg_limit = param.cg_max_iter;
             let cg_tolerance = param.cg_tol;
             let retry_run = crate::driver::adaptive_controller::logical_step(
-                adaptive_retry, host_fem_retry||host_material_retry||animation_requested, &mut adaptive_controller,
+                &mut adaptive_controller,
                 adaptive_intervals.as_mut(), &mut param,
                 logical_start_time, &adaptive_configuration, cg_limit, cg_tolerance,
                 |param| scene.update_param(sim_args, logical_start_time, param),
@@ -2790,6 +2804,17 @@ impl Backend {
                 && !host_fem_retry && !host_swing_retry && !host_material_retry
                 && crate::driver::host_kinematics_retry_scope(param.playback).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
             let host_domain_retry=host_fem_retry||host_swing_retry||host_material_retry||host_kinematics_retry;
+            // Query the live scene as it may acquire new scheduled input
+            // at a hold/reload. A frozen "static at launch" flag is not
+            // sufficient permission to retry with freshly sampled inputs.
+            let ordinary_retry = ordinary_retry_enabled && !adaptive_retry && !host_domain_retry
+                && !animation_requested && !collision_windows_enabled && !scene.has_time_sensitive_inputs()
+                && !scene.has_authored_collision_windows() && self.connected_collision.is_none()
+                && rest_shape_keyframes.is_empty() && !scene.has_material_animation()
+                && !crate::plastic_state::PlasticKinds::of(&dataset).any()
+                && crate::driver::ordinary_retry_scope(param.playback, param.fix_xz,
+                    dataset.translation_lock.size != 0)
+                    .unwrap_or_else(|fatal| crate::driver::report_host_fatal(fatal));
             // With external time-dependent inputs, only use the already
             // prepared host paths that resample the actual trial endpoint.
             // Root/FEM programs owned by the native solver still plan their
@@ -2813,7 +2838,10 @@ impl Backend {
             } else {
                 selection.initial_trial_h
             };
-            let retry_for_cg = adaptive_retry || (animation_active
+            // Preserve existing explicit PCG retries in proven native host
+            // transactions, but do not carry their h into the next step.
+            let retry_for_cg = adaptive_retry || (host_domain_retry && local_host_cg_retry)
+                || (animation_active
                 && (initial_trial_h > nominal_h || (work_animation && initial_trial_h < nominal_h)));
             let seed_snapshot = std::rc::Rc::new(std::cell::RefCell::new(AdaptiveSeedSnapshotGuard::new()));
             let attempt_seed = seed_snapshot.clone();
@@ -2864,11 +2892,16 @@ impl Backend {
                 unsafe { crate::driver::advance_host_swing(continuation,remaining_rejections,retry_for_cg,prepared) }
             } else {
                 let mut result=StepResult::default();
-                let returned=if retry_for_cg && static_contact_inputs {
+                let returned=if ordinary_retry {
+                    unsafe { crate::driver::advance_ordinary_inputs(&mut result, continuation, remaining_rejections) }
+                } else if retry_for_cg && static_contact_inputs {
                     unsafe {crate::driver::advance_static_inputs(&mut result,
                         retry_for_cg.then_some((continuation,remaining_rejections)))}
                 }else if retry_for_cg {unsafe{advance_retry(&mut result,continuation,remaining_rejections)}}else{unsafe{advance(&mut result)};0};
                 if result.success(){Ok(crate::driver::HostAdvanceOutcome::Accepted(result))}
+                else if ordinary_retry {
+                    Ok(crate::driver::HostAdvanceOutcome::OrdinaryRetry{result,continuation:returned})
+                }
                 else if result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {Ok(crate::driver::HostAdvanceOutcome::PcgCap{result,continuation:returned,failed_dt:candidate_h})}
                 else {Ok(crate::driver::HostAdvanceOutcome::Refused(result))}
             };
@@ -2882,14 +2915,15 @@ impl Backend {
             let run = if host_domain_retry {
                 crate::driver::adaptive_retry::run_host_attempts(&mut prepare,|token| { let r=crate::driver::cancel_host_retry(token); #[cfg(all(test, feature="cpu"))] if r.is_ok(){backend_save_fixture::observe_cancel();} r },
                     move || {let r=host_finish_seed.borrow_mut().finish(); #[cfg(all(test, feature="cpu"))] if r.is_ok(){backend_save_fixture::observe_finish();} r},initial_trial_h,logical_start_time,
-                    crate::driver::adaptive_retry::MAX_REJECTIONS,selection.controller_ceiling_h)
+                    crate::driver::adaptive_retry::MAX_REJECTIONS)
                     .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal))
             } else {
                 let mut retry_ops = crate::driver::adaptive_retry::ClosureRetryAttemptOps::new(
                     |h,index,token,budget| match prepare(h,index,token,budget).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal)) {
                         crate::driver::HostAdvanceOutcome::KinematicsShortened{..}=>unreachable!("C ABI cannot return a kinematics retry"),
                         crate::driver::HostAdvanceOutcome::Accepted(result)|crate::driver::HostAdvanceOutcome::Refused(result)=>crate::driver::adaptive_retry::RetryAttempt{result,continuation:0},
-                        crate::driver::HostAdvanceOutcome::PcgCap{result,continuation,..}=>crate::driver::adaptive_retry::RetryAttempt{result,continuation},
+                        crate::driver::HostAdvanceOutcome::PcgCap{result,continuation,..}
+                        |crate::driver::HostAdvanceOutcome::OrdinaryRetry{result,continuation}=>crate::driver::adaptive_retry::RetryAttempt{result,continuation},
                         crate::driver::HostAdvanceOutcome::FemMaterialRejected{..}=>unreachable!("C ABI cannot return a FEM retry"),
                         crate::driver::HostAdvanceOutcome::SwingSampleRejected{..}=>unreachable!("C ABI cannot return a swing retry"),
                         crate::driver::HostAdvanceOutcome::ChartPathRejected{..}=>unreachable!("C ABI cannot return a host chart retry"),
@@ -2899,18 +2933,20 @@ impl Backend {
                     },
                     |token| unsafe { adaptive_retry_cancel(token) },
                     move || unsafe { finish_seed.borrow_mut().finish() });
-                if retry_for_cg {crate::driver::adaptive_retry::run_adaptive_attempts(&mut retry_ops,initial_trial_h,logical_start_time,crate::driver::adaptive_retry::MAX_REJECTIONS)} else {
+                if ordinary_retry {
+                    crate::driver::adaptive_retry::run_ordinary_attempts(&mut retry_ops, nominal_h, logical_start_time)
+                } else if retry_for_cg {crate::driver::adaptive_retry::run_adaptive_attempts(&mut retry_ops,initial_trial_h,logical_start_time,crate::driver::adaptive_retry::MAX_REJECTIONS)} else {
                 use crate::driver::adaptive_retry::RetryAttemptOps as _;
                 let attempt = retry_ops.prepare_and_advance(nominal_h, 0, 0, 0);
                 retry_ops.finish();
-                crate::driver::adaptive_retry::RetryRun { save_requested:false, result: attempt.result, requested_h: nominal_h, retry_count: 0, events: Vec::new(),cg_ceiling_candidate:None,final_remaining_budget:None }
+                crate::driver::adaptive_retry::RetryRun { save_requested:false, result: attempt.result, requested_h: nominal_h, retry_count: 0, events: Vec::new(),final_remaining_budget:None }
                 }
             };
             let measured_work = work_scope.map(animation_work::WorkScope::finish);
-            // When adaptive CG is disabled, logical_step's legacy no-host
-            // branch does not install a dt restore guard. A swing-only host
-            // refusal may have changed dt even though the authored dt did not.
-            if (host_swing_retry || host_kinematics_retry) && !adaptive_retry {param.dt=nominal_h;}
+            if ordinary_retry && run.retry_count != 0 {
+                info!("ORDINARY_STEP_RETRY: start={logical_start_time:.17e} authored_h={nominal_h:.9e} last_h={:.9e} retries={} accepted={}",
+                    run.requested_h, run.retry_count, run.result.success());
+            }
             if animation_active && run.result.success() {
                 let accepted_h = run.result.time - logical_start_time;
                 let rejections = run.retry_count.saturating_add(run.result.retry_rejections);
