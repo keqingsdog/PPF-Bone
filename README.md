@@ -42,6 +42,7 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 - 同一网格支持随心配混合动力学材质分区、局部参与权重和跨材质槽处理，改进分区颜色预览并新增未分配材质面的一键选择。[Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)
 - 改进 Solid / PDRD 的多开口自动封底与曲面共享接口，保留合法通孔和原网格；恢复硬 Pin 修复并改进刚体运动学缩步重试。[Windows 求解器 2026.12.18](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.18)
+- 硬 D6 关节的内层逆算默认按递推残差判停；原容差、逐列与最终关节精度检查及碰撞检查不变。
 
 [下载 2026.12.18 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.18.zip)。
 
@@ -65,6 +66,7 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 - Mixed dynamics material regions and local participation weights on a single mesh, improved region color previews, and one-click selection of unassigned faces. [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)
 - Improved multi-opening automatic closure and curved shared interfaces for Solid and PDRD, preserving valid through-holes and the original mesh; restored hard-pin and improved rigid-body kinematic retries. [Windows solver 2026.12.18](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.18)
+- Hard D6 inner inverse solves now stop on the recursive residual by default. The tolerances, column and final joint checks, and collision checks are unchanged.
 
 [Download the 2026.12.18 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.18.zip).
 

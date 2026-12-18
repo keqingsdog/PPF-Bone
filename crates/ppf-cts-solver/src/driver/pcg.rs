@@ -6876,11 +6876,12 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     let mut completed_iterations = 0u32;
     // Both native Newton versions use the recursive stop and report the true
     // residual. Inverse actions for hard Schur columns require true convergence.
-    let upstream = input == RigidSolveInput::NewtonForce
-        && matches!(work.residual_policy, MeshResidualPolicy::Native | MeshResidualPolicy::NativeGrouped);
+    let hard_trial = input == RigidSolveInput::ReducedRhs;
+    let upstream = hard_trial || (input == RigidSolveInput::NewtonForce
+        && matches!(work.residual_policy, MeshResidualPolicy::Native | MeshResidualPolicy::NativeGrouped));
     let accept_candidate = |iteration, recursive, measured| {
         accept_projected_pcg_candidate(
-            "PPF_PCG_REDUCED_ACCEPT",
+            if hard_trial { "PPF_PCG_HARD_INVERSE_RECURSIVE_TRIAL" } else { "PPF_PCG_REDUCED_ACCEPT" },
             iteration,
             recursive,
             measured,
