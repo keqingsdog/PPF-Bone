@@ -377,7 +377,7 @@ def register():
     # Refuse coexistence before entering rollback, which would otherwise
     # destroy registrations belonging to an already-enabled PPF Bone.
     if hasattr(bpy.types.Scene, "zozo_contact_solver") or hasattr(bpy.types.Scene, "ppfmix_cells"):
-        raise RuntimeError("请先停用已启用的 PPF Bone 或独立混合网格插件，再启用随心配开发版。")
+        raise RuntimeError("不能同时启用两套 PPF 插件。请先停用旧「随心配 Dev」、独立混合网格插件或另一套 PPF Bone，再启用此正式版。")
     # A refused controlled reload leaves the existing owner retired. A plain
     # enable must not revive it or partially register classes before failing.
     from .core.facade import runner

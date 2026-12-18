@@ -35,10 +35,10 @@ def fields():
         "poisson": number("泊松比", .3, .0001, max=.4999, precision=4),
         "young_in_pa": flag("Pa", "勾选后按实际 Young 模量输入，传输时再除以密度；默认输入已归一化值"),
         "solid_shrink": number("静止尺寸倍率", 1., .0001, precision=4),
-        "rigid_open_base": flag("开口临时封底", "PDRD 单一开口临时闭合，仅用于体积和惯性；不添加碰撞面。改动后重新传输"),
+        "rigid_open_base": flag("开口临时封底", "PDRD 开口临时闭合，仅用于体积和惯性；不添加碰撞面。改动后重新传输"),
         "solid_open_base": flag("开口临时封底", "仅求解副本生成体积；不改变原表面碰撞。改动后请重新传输"),
         "solid_cap_preview": bpy.props.BoolProperty(
-            name="预览封底", description="常驻显示上次成功构建实际使用的底面和侧壁，不改变模型",
+            name="预览封底", description="显示上次成功构建的实际外盖和共用接口；无需启动解算，不改模型",
             default=False, options=set(), update=_redraw_cap_preview),
         "solid_base_mode": bpy.props.EnumProperty(name="封底方向", options=set(), default="AUTO", items=(
             ("AUTO", "自动", "按原版保原网格流程逐岛选择封盖或加厚。闭合母体校验内侧；开放母体方向按几何与绕序判断。", 1),
@@ -114,7 +114,9 @@ def draw(body, slot, owner, base):
     if surface:
         body.prop(slot, "poisson")
     if kind == "RIGID":
-        body.prop(slot, "rigid_open_base")
+        row=body.row(align=True)
+        row.prop(slot, "rigid_open_base")
+        row.prop(slot, "solid_cap_preview", text="预览封底", toggle=True)
     if kind == "ROD":
         body.prop(slot, "rod_bend")
         body.prop(slot, "length_factor")
@@ -123,14 +125,17 @@ def draw(body, slot, owner, base):
         row = body.row(align=True)
         row.prop(slot, "solid_open_base")
         preview = row.row(align=True)
-        preview.enabled = bool(slot.solid_open_base)
         preview.prop(slot, "solid_cap_preview", text="预览封底", toggle=True)
         if slot.solid_open_base:
             body.prop(slot, "solid_base_mode")
             body.prop(slot, "solid_base_depth", text="加厚距离（平盖不用）" if slot.solid_base_mode == "AUTO" else "加厚距离")
             body.label(text="自动逐岛判断；方向与距离修改后请重新传输", icon="INFO")
-            if slot.solid_cap_preview:
-                body.label(text="显示最近一次成功构建的封底", icon="INFO")
+    if kind in {"SOLID","RIGID"} and slot.solid_cap_preview:
+        from .cap_preview import preview_status
+        body.label(text=preview_status(slot), icon="INFO")
+        space=getattr(bpy.context,"space_data",None)
+        if getattr(space,"type",None)=="VIEW_3D" and not space.overlay.show_overlays:
+            body.label(text="当前视图已关闭叠加层，请打开后查看", icon="HIDE_ON")
     if kind == "SHELL":
         gated("enable_pressure", "pressure")
         if slot.enable_pressure:

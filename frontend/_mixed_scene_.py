@@ -399,24 +399,63 @@ def _without_volume_bases(topology, faces):
 
 
 def _cap_preview_rows(uid, name, vertices, topology, specs):
-    """Read-only geometry from the same cells that survived TetGen and checks."""
-    f, slot_ids = topology["volume_only_faces"], topology["volume_only_slot_ids"]
+    """Publish accepted solver geometry only; never construct another lid here."""
     out = []
-    for slot in np.unique(slot_ids):
-        rows = f[slot_ids == slot]
-        spec = specs.get(str(slot), {})
+    def emit(kind, rows, slots=(), rigid=False, **meta):
         payload = dict(type="solid_cap_preview_v1", object_uuid=str(uid), object_name=name,
-                       slot=int(slot), mode=spec.get("mode", "AUTO"), depth=spec.get("depth"),
-                       count=len(rows))
-        # This preview shares the existing build-diagnostics channel. Do
-        # not send huge meshes through every status poll.
-        if len(rows) <= 12000:
+                       cap_kind=kind, solid_slots=list(slots), rigid=bool(rigid),
+                       count=len(rows), **meta)
+        if 0 < len(rows) <= 12000:
             keep, index = np.unique(rows, return_inverse=True)
             payload["vertices"] = np.round(vertices[keep], 9).tolist()
             payload["faces"] = index.reshape(-1, 3).tolist()
-        else:
+        elif len(rows):
             payload["unavailable"] = "preview_size_limit"
         out.append(payload)
+    f, slot_ids = topology["volume_only_faces"], topology["volume_only_slot_ids"]
+    for slot in np.unique(slot_ids):
+        spec = specs.get(str(slot), {})
+        emit("SOLID", f[slot_ids == slot], [int(slot)], slot=int(slot),
+             mode=spec.get("mode","AUTO"), depth=spec.get("depth"))
+    if len(topology["rigid_lid"]):
+        emit("RIGID",topology["rigid_lid"],rigid=True)
+    seams = topology["interface_faces"]
+    if len(seams):
+        # A common face can be adjacent to different Solid slots. Use the
+        # accepted tet's material, not the active UI slot or a nearest point.
+        lookup = {tuple(sorted(map(int,face))): i for i,face in enumerate(seams)}
+        owners = [set() for _ in seams]
+        member = np.zeros(len(vertices),bool)
+        member[seams.ravel()] = True
+        tets, labels = topology["tets"], topology["tet_ids"]
+        def rows_near(tris):
+            return np.flatnonzero(member[tris].all(axis=1))
+        for start in range(0,len(tets),4096):
+            cells = tets[start:start+4096]
+            near = np.flatnonzero((member[cells].sum(axis=1)>=3) &
+                                 ~topology["static_cell_mask"][start:start+len(cells)])
+            for ids in ((0,1,2),(0,1,3),(0,2,3),(1,2,3)):
+                tris = cells[near][:,ids]
+                for j in rows_near(tris):
+                    owner = lookup.get(tuple(sorted(map(int,tris[j]))))
+                    if owner is not None:
+                        owners[owner].add(int(labels[start+near[j]]))
+        rigid = set()
+        rf=topology["rigid_faces"]
+        for start in range(0,len(rf),4096):
+            part=rf[start:start+4096]
+            for j in rows_near(part):
+                i=lookup.get(tuple(sorted(map(int,part[j]))))
+                if i is not None: rigid.add(i)
+        groups={}
+        for i,names in enumerate(owners):
+            groups.setdefault((tuple(sorted(names)),i in rigid),[]).append(i)
+        for (names,isrigid),indices in groups.items():
+            emit("SHARED",seams[indices],names,isrigid)
+    # Presence distinguishes a successfully built closed/no-cap object from
+    # a stale server, failed build or a mesh not yet transferred.
+    if not out:
+        emit("EMPTY",[])
     return out
 
 

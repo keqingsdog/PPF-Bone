@@ -21,14 +21,41 @@ def enabled_for(record, obj, context):
     cfg = getattr(obj, "ppfmix_settings", None)
     if cfg is None:
         return False
-    for slot in cfg.material_slots:
-        if (slot.uid == record.get("slot") and slot.kind == "SOLID"
-                and slot.solid_open_base and slot.solid_cap_preview):
-            if slot.solid_base_mode != record.get("mode"):
-                return False
-            depth = record.get("depth")
-            return depth is None or abs(float(slot.solid_base_depth) - float(depth)) <= 1e-9
-    return False
+    return any(slot.solid_cap_preview and matches_slot(record,slot) for slot in cfg.material_slots)
+
+
+def matches_slot(record,slot):
+    kind=record.get("cap_kind","SOLID")
+    if kind=="EMPTY":return False
+    if slot.kind=="RIGID":
+        return bool(record.get("rigid")) and (kind=="SHARED" or slot.rigid_open_base)
+    if slot.kind!="SOLID":return False
+    if kind=="SHARED":
+        return int(slot.uid) in record.get("solid_slots",())
+    if kind!="SOLID" or not slot.solid_open_base or int(slot.uid)!=record.get("slot"):
+        return False
+    depth=record.get("depth")
+    return (slot.solid_base_mode==record.get("mode") and
+            (depth is None or abs(float(slot.solid_base_depth)-float(depth))<=1e-9))
+
+
+def preview_status(slot):
+    from ..core.facade import communicator
+    obj=slot.id_data
+    uid=obj.get("_solver_uuid") if obj else None
+    records=[r for r in communicator.info.exemptions
+             if isinstance(r,dict) and r.get("type")==_TAG and uid and r.get("object_uuid")==uid]
+    if not records:
+        return "尚无匹配的构建记录；请传输并构建，无需运行模拟"
+    matches=[r for r in records if matches_slot(r,slot)]
+    if not matches:
+        if any(r.get("cap_kind")=="EMPTY" for r in records):
+            return "上次构建没有生成封盖或共用接口"
+        return "上次构建无匹配当前槽的盖面；调整后请重新传输构建"
+    usable=[r for r in matches if not r.get("unavailable")]
+    if not usable:return "盖面已构建，但超出预览传输上限"
+    return ("上次构建："+"、".join({"SOLID":"实体外盖","RIGID":"刚体外盖","SHARED":"共用接口"}.get(k,k)+str(sum(r["count"] for r in usable if r.get("cap_kind","SOLID")==k))+" 面" for k in dict.fromkeys(r.get("cap_kind","SOLID") for r in usable))
+            +("（部分超限）" if len(usable)!=len(matches) else ""))
 
 
 def _arrays(rec):
@@ -93,9 +120,11 @@ def draw_caps(context):
             gpu.state.depth_test_set("NONE")  # internal caps must be visible
             gpu.state.depth_mask_set(False)
             sh.bind()
-            sh.uniform_float("color", _FILL)
+            colors={"SHARED":((1.0,.56,.08,.34),(1.,.65,.12,.95)), "RIGID":((.72,.34,1.,.28),(.83,.48,1.,.85))}
+            fill_color,wire_color=colors.get(rec.get("cap_kind"),(_FILL,_WIRE))
+            sh.uniform_float("color", fill_color)
             fill.draw(sh)
-            sh.uniform_float("color", _WIRE)
+            sh.uniform_float("color", wire_color)
             wire.draw(sh)
         finally:
             blend, depth, mask = previous
