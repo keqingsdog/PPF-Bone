@@ -195,12 +195,15 @@ def compute_mesh_hash(context):
                 if stitch_data is not None:
                     group_hash["edge_count"] += len(stitch_data[0])
 
-            # Static-deform PC2 fingerprint (STATIC group only). Hash
+            # Static-deform PC2 fingerprint (including mixed Static). Hash
             # the in-memory cache bytes when present so re-capturing
             # the modifier stack changes the upload hash; without
             # this, the encoder would happily ship the OLD cache after
             # an Armature tweak because the rest mesh is unchanged.
-            if group.object_type == "STATIC" and obj.type == "MESH":
+            if group.object_type in {"STATIC", "MIXED"} and obj.type == "MESH":
+                from ...mixed_mesh.deformation import has_static_faces
+                if group.object_type == "MIXED" and not has_static_faces(obj):
+                    continue
                 from ..capture_provenance import load_for_export
                 cache = load_for_export(context.scene, obj, "STATIC")
                 if cache is not None:
@@ -929,6 +932,12 @@ def _encode_obj_inner(context, scene, state, data):
 
     for group in iter_export_groups(scene):
         objects_info = []
+        motion_jobs = []
+        if group.object_type == "MIXED":
+            from ...mixed_mesh.scene_transport import (
+                can_share_motion, encode_object, sample_motion_steps,
+            )
+            share_motion = len(group.assigned_objects) > 1 and can_share_motion(context)
         for assigned in group.assigned_objects:
             if not assigned.included:
                 continue
@@ -941,6 +950,15 @@ def _encode_obj_inner(context, scene, state, data):
             else:
                 from ..transform import zup_to_yup
                 mat = zup_to_yup() @ proxy_start
+
+            if group.object_type == "MIXED":
+                objects_info.append(encode_object(
+                    context, obj, group, assigned.uuid, mat, start_frame, state.frame_count,
+                    motion_jobs=motion_jobs))
+                if motion_jobs and not share_motion:
+                    yield from sample_motion_steps(context, start_frame, motion_jobs)
+                    motion_jobs.clear()
+                continue
 
             # For CURVE objects in ROD groups, sample in local space.
             # The "transform" field (full world_matrix) is sent separately
@@ -1320,6 +1338,8 @@ def _encode_obj_inner(context, scene, state, data):
 
             objects_info.append(info)
 
+        if motion_jobs:
+            yield from sample_motion_steps(context, start_frame, motion_jobs)
         data.append(
             {
                 "object": objects_info,

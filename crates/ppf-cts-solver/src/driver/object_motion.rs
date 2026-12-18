@@ -16,10 +16,15 @@ use super::roots::root_geometry::{fit_body, rest_vectors, BoundBody};
 use super::scene::{slice, Fatal, FatalResult};
 use super::state::SolverState;
 use crate::data::{DataSet, PdrdRigidState};
+use crate::checkpoint_object_drive::Row as DriveRow;
 use crate::joint_root_motion_state::RootState;
 use crate::joint_root_motion_wire::RootPose;
 use crate::object_motion_wire::{ObjectMotionBody, ObjectMotionKey};
 use crate::soft_pose_output::MaterialBinding;
+
+#[path = "static_anchor.rs"]
+mod static_anchor;
+pub(crate) use static_anchor::preflight_mixed_anchors;
 
 type V3 = Vector3<f64>;
 
@@ -128,6 +133,9 @@ struct Member {
 
 struct Track {
     body: u32,
+    // Bound to the actual body, not to a position in the (topologically
+    // ordered) animation list. Other tracks keep their own interpolation.
+    static_anchor: Option<static_anchor::Binding>,
     span: (u32, u32),
     chart: Chart,
     reference: Option<usize>,
@@ -164,6 +172,17 @@ impl FrameCurve {
             rotation_acceleration: angular_speed.powi(2),
             center_acceleration: 0.0,
         }
+    }
+
+    // Native TRS normalizes the linear quaternion blend when dot>.9995.
+    // On that small arc the peak speed is <1.001 times the average on
+    // ANY subinterval and |omega'|/omega² <= tan(acos(.9995)/2)<.016.
+    // Thus 1.1*turn² bounds ||R''||, including its angular acceleration.
+    fn static_carrier(start: NativePose, end: NativePose) -> Self {
+        let mut frame = Self::free(start, end);
+        frame.angular_speed *= 1.01;
+        frame.rotation_acceleration *= 1.1;
+        frame
     }
 
     fn prescribed_root(roots: &RootState, body: u32, start: f64, end: f64) -> FatalResult<Self> {
@@ -239,6 +258,7 @@ fn polar_curve_bounds(a: Matrix3<f64>, b: Matrix3<f64>) -> Option<(f64, f64)> {
 }
 
 pub(super) struct Certified {
+    pub static_margins: Vec<(u32, Vec<(usize, f64)>)>,
     euler: Vec<V3>,
     pub margins: Vec<(u32, u32, u32, Vec<(usize, f64)>)>,
     paths: Vec<CurvePath>,
@@ -287,47 +307,6 @@ pub(super) struct Motion {
     proposal_scratch: Vec<f32>,
     start_s: f64,
     end_s: f64,
-    pub(super) trial_curve_refused: bool,
-    pub(super) trial_ends_at_boundary: bool,
-    retry_hint: RetryHint,
-}
-
-/// Optional run-local prediction. This is deliberately absent from saves.
-#[derive(Default)]
-struct RetryHint(Option<(u64, f32)>);
-
-impl RetryHint {
-    fn take(&mut self, start_s: f64, nominal: f32) -> Option<f32> {
-        let (start_bits, h) = self.0.take()?;
-        (start_bits == start_s.to_bits() && h < nominal && h >= nominal * (1.0 / 32.0)).then_some(h)
-    }
-
-    fn observe(
-        &mut self,
-        end_s: f64,
-        nominal: f32,
-        requested: Option<f32>,
-        c2_refused: bool,
-        other_refused: bool,
-        boundary: bool,
-    ) -> Option<f32> {
-        let Some(requested) = requested.filter(|h| h.is_finite() && *h > 0.0) else {
-            return None;
-        };
-        if boundary || other_refused {
-            return None;
-        }
-        let h = if c2_refused {
-            requested
-        } else {
-            requested * 2.0
-        };
-        if h >= nominal * (1.0 / 32.0) && h < nominal {
-            self.0 = Some((end_s.to_bits(), h));
-            return Some(h);
-        }
-        None
-    }
 }
 
 fn rotation_from_matrix(column_major: [f64; 9]) -> FatalResult<UnitQuaternion<f64>> {
@@ -373,37 +352,16 @@ fn measured_fit(geometry: &BoundBody, positions: &[f32]) -> FatalResult<NativePo
 }
 
 impl Motion {
-    pub(super) fn take_retry_hint(&mut self, start: f64, nominal: f32) -> Option<f32> {
-        self.retry_hint.take(start, nominal).filter(|&h| {
-            crate::joint_root_motion_state::native_step_before_boundary(start, h, None, false)
-                .is_ok()
-        })
+    /// Include the next key even when it falls just beyond this nominal
+    /// step. The scene planner distributes f32 clock residue before the key.
+    pub(super) fn next_key_after(&self, start: f64) -> Option<f64> {
+        self.tracks.iter().flat_map(|track| {
+            let key = track.keys.get(track.keys.partition_point(|k| k.time_s <= start));
+            [key.map(|k| k.time_s), track.authored_reference.as_ref()
+                .and_then(|t| t.next_key_after(start))]
+        }).flatten().min_by(f64::total_cmp)
     }
 
-    pub(super) fn observe_retry_hint(
-        &mut self,
-        end: f64,
-        nominal: f32,
-        requested: Option<f32>,
-        c2_refused: bool,
-        other_refused: bool,
-    ) -> Option<f32> {
-        let boundary = self.trial_ends_at_boundary || self.ends_at_key(end);
-        self.retry_hint
-            .observe(end, nominal, requested, c2_refused, other_refused, boundary)
-    }
-
-    pub(super) fn ends_at_key(&self, end_s: f64) -> bool {
-        self.tracks.iter().any(|track| {
-            track
-                .keys
-                .binary_search_by(|key| key.time_s.total_cmp(&end_s))
-                .is_ok()
-                || track.authored_reference.as_ref().is_some_and(|reference| {
-                    reference.next_key_after(end_s.next_down()) == Some(end_s)
-                })
-        })
-    }
     pub fn active(&self) -> bool {
         !self.tracks.is_empty()
     }
@@ -455,8 +413,32 @@ impl Motion {
         self.end_s = end_s;
     }
 
-    pub fn trial_dt(&self, start_s: f64) -> Option<f32> {
-        (self.active() && self.start_s == start_s).then(|| (self.end_s - self.start_s) as f32)
+    pub(super) fn interval(&self) -> (f64, f64) {
+        (self.start_s, self.end_s)
+    }
+
+    /// Read-only, opt-in numerical audit. Never used for replay.
+    pub(super) fn accepted_euler(&self) -> Vec<[f64; 3]> {
+        self.tracks.iter().map(|t| t.committed_euler.into()).collect()
+    }
+
+    pub(super) fn checkpoint_rows(&self) -> Vec<DriveRow> {
+        self.tracks.iter().map(|t| (t.body, t.committed_euler.into())).collect()
+    }
+
+    pub(super) fn restore_committed(&mut self, rows: &[DriveRow], time: f64) -> FatalResult<()> {
+        if rows.is_empty() || rows.len() != self.tracks.len() || !time.is_finite() || time < 0.0
+            || self.tracks.iter().zip(rows).any(|(track, (body, angles))| {
+                track.body != *body || angles.iter().any(|x| !x.is_finite())
+            })
+        {
+            return Err(failure("drive history order, clock or angles differ"));
+        }
+        for (track, (_, angles)) in self.tracks.iter_mut().zip(rows) {
+            track.committed_euler = (*angles).into();
+        }
+        self.set_interval(time, time);
+        Ok(())
     }
 
     /// Read the actual outgoing geometry and bound every point's departure
@@ -478,12 +460,20 @@ impl Motion {
         }
         positions.download(device)?;
         candidate.download(device)?;
-        let start = positions.host();
-        let end = candidate.host();
-        let vertex_props = slice(&data.prop.vertex);
-        let list = slice(&data.pdrd_vert_list);
-        let rest = (!reuse_curve_geometry()).then(|| rest_vectors(slice(&data.pdrd_rest_centered)));
+        self.certify_geometry(data, positions.host(), candidate.host(), roots)
+    }
+
+    /// Host-only geometry check, shared by the normal candidate gate and
+    /// preflight of an immutable saved endpoint before any output is pruned.
+    fn certify_geometry(
+        &self, data: &DataSet, start: &[f32], end: &[f32], roots: Option<&RootState>,
+    ) -> FatalResult<Option<Certified>> {
+        let end_s = self.end_s;
+        let vertex_props = data.prop.vertex.as_slice();
+        let list = data.pdrd_vert_list.as_slice();
+        let rest = (!reuse_curve_geometry()).then(|| rest_vectors(data.pdrd_rest_centered.as_slice()));
         let mut certified = Certified {
+            static_margins: Vec::new(),
             euler: Vec::new(),
             margins: Vec::new(),
             paths: Vec::with_capacity(self.tracks.len()),
@@ -560,10 +550,10 @@ impl Motion {
             let mut measured_start = measure(start)?;
             let mut measured_end = measure(end)?;
             let authored = track.authored_reference.as_ref().map(|reference| {
-                FrameCurve::free(
-                    sampled_frame(reference.sample(self.start_s)),
-                    sampled_frame(reference.sample(end_s)),
-                )
+                let a=sampled_frame(reference.sample(self.start_s));
+                let b=sampled_frame(reference.sample(end_s));
+                if track.static_anchor.is_some() { FrameCurve::static_carrier(a,b) }
+                else { FrameCurve::free(a,b) }
             });
             let authored =
                 authored.or_else(|| track.material_reference.map(|i| material_curves[i]));
@@ -639,6 +629,9 @@ impl Motion {
                     .max(b.abs().max())
                     .max(radius)
                     .max(f64::MIN_POSITIVE);
+                // A pivot at the origin has zero world coordinate and
+                // arm, but its body fit still has body-scale f32 roundoff.
+                let extent = track.static_anchor.as_ref().map_or(extent, |a| extent.max(a.length));
                 let tolerance = 32.0 * f64::from(f32::EPSILON) * extent;
                 if constraint_error > tolerance {
                     return Ok(None);
@@ -689,6 +682,16 @@ impl Motion {
             certified
                 .margins
                 .push((track.body, track.span.0, track.span.1, margin));
+            if let Some(seal) = &track.static_anchor {
+                let reference = track.authored_reference.as_ref()
+                    .ok_or_else(|| failure("unbound Static anchor reference"))?;
+                let Some(pins) = seal.certify(reference, self.start_s, end_s, start, end) else {
+                    // Reject the whole scene's candidate. Never commit a
+                    // partial list of bodies or retry on a private clock.
+                    return Ok(None);
+                };
+                certified.static_margins.push((track.body, pins));
+            }
         }
         Ok(Some(certified))
     }
@@ -1099,10 +1102,38 @@ pub(super) unsafe fn install_native<D: Device>(
         .unwrap_or_default();
     state.positions.download(device)?;
     let positions = sealed_initial.unwrap_or_else(|| state.positions.host());
-    let props = slice(&data.prop.pdrd_body);
-    let vprops = slice(&data.prop.vertex);
-    let list = slice(&data.pdrd_vert_list);
-    let rest = rest_vectors(slice(&data.pdrd_rest_centered));
+    for b in bodies {
+        if full_roots
+            .iter()
+            .any(|r| r.runtime_body_index == b.runtime_body_index)
+        {
+            return Err(failure("body also belongs to a full kinematic root"));
+        }
+        let i = b.runtime_body_index as usize;
+        let unlocked = super::rigid_map::RIGID_UNSET;
+        if i >= state.rigid.n_bodies {
+            return Err(failure("body index outside reduced layout"));
+        }
+        if state.rigid.tlock[i] != unlocked || state.rigid.rlock[i] != unlocked
+        {
+            return Err(failure(
+                "animation body has a native hinge or aggregate lock",
+            ));
+        }
+    }
+    bind_tracks(&mut state.object_motion, data, positions, bodies, material_bindings, state.rigid.n_bodies)
+}
+
+/// Establish all charts against the original scene, never a deformed
+/// checkpoint pose. Host validation and runtime installation share this path.
+fn bind_tracks(
+    motion: &mut Motion, data: &DataSet, positions: &[f32], bodies: &[ObjectMotionBody],
+    material_bindings: &[MaterialBinding], body_count: usize,
+) -> FatalResult<()> {
+    let props = data.prop.pdrd_body.as_slice();
+    let vprops = data.prop.vertex.as_slice();
+    let list = data.pdrd_vert_list.as_slice();
+    let rest = rest_vectors(data.pdrd_rest_centered.as_slice());
     let mut tracks = Vec::with_capacity(bodies.len());
     let dependencies: Vec<_> = bodies
         .iter()
@@ -1121,12 +1152,6 @@ pub(super) unsafe fn install_native<D: Device>(
     let mut material_reference_slot = HashMap::new();
     for index in track_order {
         let b = &bodies[index];
-        if full_roots
-            .iter()
-            .any(|r| r.runtime_body_index == b.runtime_body_index)
-        {
-            return Err(failure("body also belongs to a full kinematic root"));
-        }
         let order =
             EulerOrder::parse(&b.euler_order).ok_or_else(|| failure("unknown Euler order"))?;
         let mut keys = b.keys.clone();
@@ -1135,16 +1160,8 @@ pub(super) unsafe fn install_native<D: Device>(
         let p = props
             .get(body as usize)
             .ok_or_else(|| failure("body index outside native scene"))?;
-        let i = body as usize;
-        let unlocked = super::rigid_map::RIGID_UNSET;
-        if i >= state.rigid.n_bodies {
-            return Err(failure("body index outside reduced layout"));
-        }
-        if p.joint_mode != 0 || state.rigid.tlock[i] != unlocked || state.rigid.rlock[i] != unlocked
-        {
-            return Err(failure(
-                "animation body has a native hinge or aggregate lock",
-            ));
+        if p.joint_mode != 0 {
+            return Err(failure("animation body has a native hinge or aggregate lock"));
         }
         let fit = fit_body(
             positions,
@@ -1181,7 +1198,16 @@ pub(super) unsafe fn install_native<D: Device>(
             center: fit.center.into(),
             rotation: rotation_from_matrix(fit.rotation)?,
         };
-        let authored_reference = ReferenceTrack::new(&b.reference_frames).map_err(failure)?;
+        let mut authored_reference = ReferenceTrack::new(&b.reference_frames).map_err(failure)?;
+        let static_anchor = if b.mixed_static_anchors.is_some() {
+            let frame = authored_reference.as_mut().ok_or_else(|| failure("no Static carrier"))?;
+            frame.use_pin_interpolation();
+            Some(static_anchor::Binding::bind(
+                b, sampled_frame(frame.first()), positions, vprops, fit.radius,
+            )?)
+        } else {
+            None
+        };
         let material_reference = if let Some(uuid) = b.reference_fem_body_uuid.as_deref() {
             let slot = if let Some(&slot) = material_reference_slot.get(uuid) {
                 slot
@@ -1203,7 +1229,7 @@ pub(super) unsafe fn install_native<D: Device>(
             } else {
                 let p = props
                     .get(reference as usize)
-                    .filter(|_| (reference as usize) < state.rigid.n_bodies)
+                    .filter(|_| (reference as usize) < body_count)
                     .ok_or_else(|| {
                         failure("animation reference is outside the native reduced layout")
                     })?;
@@ -1313,6 +1339,7 @@ pub(super) unsafe fn install_native<D: Device>(
         });
         tracks.push(Track {
             body,
+            static_anchor,
             span: (p.vertex_start, p.vertex_count),
             chart,
             reference,
@@ -1335,10 +1362,35 @@ pub(super) unsafe fn install_native<D: Device>(
         .max()
         .ok_or_else(|| failure("animation body has no vertices"))?
         + 1;
-    state.object_motion.proposal_vertices = first..end;
-    state.object_motion.tracks = tracks;
-    state.object_motion.references = references;
-    state.object_motion.material_references = material_references;
+    motion.proposal_vertices = first..end;
+    motion.tracks = tracks;
+    motion.references = references;
+    motion.material_references = material_references;
+    Ok(())
+}
+
+pub(crate) fn preflight_object_drive_resume(
+    data: &DataSet, initial: &[f32], bodies: &[ObjectMotionBody],
+    material_bindings: &[MaterialBinding], rows: &[DriveRow], state: &crate::backend::State,
+) -> Result<(), String> {
+    let mut preview = Motion::default();
+    bind_tracks(&mut preview, data, initial, bodies, material_bindings, data.prop.pdrd_body.size as usize)
+        .map_err(|e| e.detail)?;
+    preview.restore_committed(rows, state.time).map_err(|e| e.detail)?;
+    let current = state.curr_vertex.as_slice();
+    if current.len() != initial.len() {
+        return Err("checkpoint vertex domain differs".into());
+    }
+    // A zero-span certification reprojects the committed endpoint, including
+    // animated references and Static pins. Never replace the original lifted
+    // angles by this reconstruction; the result only validates the history.
+    let certified = preview.certify_geometry(data, current, current, None)
+        .map_err(|e| e.detail)?.ok_or("checkpoint pose is not on the drive trajectory")?;
+    if certified.euler.iter().zip(rows).any(|(measured, (_, saved))| {
+        (*measured - V3::from(*saved)).norm() > 2.0e-5
+    }) {
+        return Err("checkpoint Euler lift disagrees with its actual pose".into());
+    }
     Ok(())
 }
 
@@ -1497,38 +1549,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_hint_uses_only_adjacent_keyless_accepts_and_recovers() {
-        let mut hint = RetryHint::default();
-        assert_eq!(
-            hint.observe(0.25, 0.01, Some(0.0025), true, false, false),
-            Some(0.0025)
-        );
-        assert!(hint.take(0.25_f64.next_up(), 0.01).is_none());
-        assert!(hint.take(0.25, 0.01).is_none());
-        assert!(hint
-            .observe(0.25, 0.01, Some(0.0025), true, false, true)
-            .is_none());
-        assert!(hint
-            .observe(0.25, 0.01, Some(0.0025), true, true, false)
-            .is_none());
-        assert!(hint
-            .observe(0.25, 0.01, Some(1.0e-10), true, false, false)
-            .is_none());
-        hint.observe(0.25, 0.01, Some(0.0025), true, false, false);
-        let requested = hint.take(0.25, 0.01);
-        assert_eq!(requested, Some(0.0025));
-        assert_eq!(
-            hint.observe(0.2525, 0.01, requested, false, false, false),
-            Some(0.005)
-        );
-        let requested = hint.take(0.2525, 0.01);
-        assert_eq!(requested, Some(0.005));
-        assert!(hint
-            .observe(0.2575, 0.01, requested, false, false, false)
-            .is_none());
-    }
-
-    #[test]
     fn subdivision_bounds_both_half_chords_and_refuses_an_interior_key() {
         let pose = |u: f64| ObjectPose {
             location: V3::new(u * 0.5, 0.0, 0.0),
@@ -1554,6 +1574,7 @@ mod tests {
             end_s: 1.0,
             tracks: vec![Track {
                 body: 0,
+                static_anchor: None,
                 span: (0, 1),
                 chart,
                 reference: None,
@@ -1571,6 +1592,7 @@ mod tests {
             ..Default::default()
         };
         let certified = Certified {
+            static_margins: Vec::new(),
             euler: Vec::new(),
             margins: vec![(0, 0, 1, vec![(0, 0.15)])],
             paths: vec![CurvePath {

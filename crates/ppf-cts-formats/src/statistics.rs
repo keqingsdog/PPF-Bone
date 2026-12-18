@@ -1,3 +1,4 @@
+// Fork modification: optional second skin range for one mixed UUID.
 // File: crates/ppf-cts-formats/src/statistics.rs
 // Code: GitHub Copilot
 // Review: Ryoichi Ando (ryoichi.ando@zozo.com)
@@ -147,6 +148,11 @@ pub struct StatisticsInputObject {
     pub rod_range: [u32; 2],
     /// `[start, count]` in the solver's global face array.
     pub face_range: [u32; 2],
+    /// Optional non-shell skin after the global shell prefix. A single
+    /// original mixed UUID can own both ranges, with other objects between.
+    /// Old V1 maps omit this field and keep exactly their previous bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_skin_range: Option<[u32; 2]>,
     /// `[start, count]` in the solver's global tet array.
     pub tet_range: [u32; 2],
     pub closed_surface: bool,
@@ -513,6 +519,7 @@ mod tests {
                 vertex_indices: vec![0, 1, 2],
                 rod_range: [0, 0],
                 face_range: [0, 1],
+                mixed_skin_range: None,
                 tet_range: [0, 0],
                 closed_surface: false,
                 grain_radius: None,
@@ -520,5 +527,13 @@ mod tests {
         };
         let bytes = encode_statistics_input(&input).unwrap();
         assert_eq!(decode_statistics_input(&bytes).unwrap(), input);
+        let key = b"mixed_skin_range";
+        assert!(!bytes.windows(key.len()).any(|part| part == key));
+        let mut mixed = input.clone();
+        mixed.objects[0].dynamics_type = "MIXED".into();
+        mixed.objects[0].mixed_skin_range = Some([3, 2]);
+        let extended = encode_statistics_input(&mixed).unwrap();
+        assert!(extended.windows(key.len()).any(|part| part == key));
+        assert_eq!(decode_statistics_input(&extended).unwrap(), mixed);
     }
 }

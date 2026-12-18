@@ -15,7 +15,9 @@
 // requires the second on every reference and pointer type; CUDA and the host
 // have one address space and are handed the same declarations with it removed.
 //
-// No include of its own. The matrix and vector types arrive from the includer
+#include "../contact/pair_filter.kernel.cpp"
+
+// The matrix and vector types arrive from the includer
 // rather than from here, which is data.hpp under nvcc and on the host and the
 // shader prologue's aliases under MSL.
 
@@ -85,12 +87,12 @@
 // own factors and a vertex's PDRD membership. So every step after the first
 // recomputed the previous step's answer and paid two uploads to deliver it.
 //
-// THE GATE IS THE HOST LOOP'S, MOVED RATHER THAN CHANGED. A face on a PDRD
-// body, a collider face and a fixed face all yielded zero there, and zero here,
-// which drives the product this feeds to zero and excludes the face exactly as
-// before.
+// Only entirely rigid faces are excluded. A shell with one or two
+// welded nodes still contributes to the stretch diagnostic, in any
+// cyclic ordering. The mixed-aware entry has its own generated name so
+// the ABI table rejects a stale pre-weld shared backend library.
 [[seam::entry]]
-[[seam::device_fn]] inline void shell_stretch_terms(
+[[seam::device_fn]] inline void shell_mixed_stretch_terms(
     const Vec2f &sigma, const Vec3u &face,
     const FaceProp &prop,
     const FaceParam *face_param,
@@ -101,7 +103,8 @@
     // reached by an index of the body's own rather than by the thread index, so
     // no gather brought them in and on Metal they are device-space lvalues.
     const VertexProp first = vertex_prop[face[0]];
-    if (first.pdrd_body_index != 0u || prop.collider || prop.fixed) {
+    if (primitive_face_body(first.pdrd_body_index, face, vertex_prop) != 0u ||
+        prop.collider || prop.fixed) {
         shrink_min = 0.0f;
         return;
     }

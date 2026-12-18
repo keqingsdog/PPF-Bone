@@ -509,7 +509,7 @@ template <unsigned N>
         return false;
     }
     const VertexProp fanchor = vertex_prop[fc[0]];
-    if (!collider_pair_admitted(pair_side_of_face(fanchor, fprop, fc),
+    if (!collider_pair_admitted(pair_side_of_face(fanchor, fprop, fc, vertex_prop),
                                 pair_side_of_filtered_collision_vertex(static_vertex_prop[vertex_index].collision_filter,vertex_index),
                                 start_link_index, start_link_offset,
                                 has_start_link)) {
@@ -694,7 +694,7 @@ template <unsigned N>
     }
     const VertexProp eanchor = vertex_prop[me[0]];
     const Vec2u ce = static_edge[other_index];
-    if (!collider_pair_admitted(pair_side_of_edge(eanchor, eprop, me),
+    if (!collider_pair_admitted(pair_side_of_edge(eanchor, eprop, me, vertex_prop),
                                 pair_side_of_filtered_collision_edge(static_vertex_prop[ce[0]].collision_filter,ce),
                                 start_link_index, start_link_offset,
                                 has_start_link)) {

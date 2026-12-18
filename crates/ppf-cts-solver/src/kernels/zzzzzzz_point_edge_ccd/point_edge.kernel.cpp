@@ -46,7 +46,7 @@ struct CcdStandalonePointEdgeVisitor {
         const VertexProp anchor=vertex_prop[e[0]];
         const EdgeProp ep=edge_prop[index];
         if(!contact_pair_admitted(pair_side_of_vertex(vp,vertex_index),
-                                  pair_side_of_edge(anchor,ep,e),
+                                  pair_side_of_edge(anchor,ep,e, vertex_prop),
                                   start_link_index,start_link_offset,has_start_link))return false;
         const VertexParam pv=vertex_param[vp.param_index];
         const EdgeParam pe=edge_param[ep.param_index];

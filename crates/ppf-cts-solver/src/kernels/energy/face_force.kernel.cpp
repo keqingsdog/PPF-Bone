@@ -315,7 +315,7 @@ template <typename D>
 // `face_param` IS NOT GATHERED, because it is indexed per MATERIAL and not per
 // face: `param_index` is deduplicated across objects that share a material, so
 // the body reaches it through the record's own index and owes the thread-space
-// copy an entry would otherwise have made. `shell_stretch_terms` takes the same
+// copy an entry would otherwise have made. `shell_mixed_stretch_terms` takes the same
 // pair the same way.
 [[seam::device_fn]] inline void face_elastic_embed_from_records(
     const Vec3f &x0, const Vec3f &x1,
@@ -337,7 +337,7 @@ template <typename D>
     // IT. The dispatch covers EVERY face, not the active list, and the record
     // hands each face its real stiffness, so without this test a pinned face, a
     // collider's face or one whose streamed rest shape is near-singular would
-    // assemble an elastic term it must not carry. `shell_stretch_terms` applies
+    // assemble an elastic term it must not carry. `shell_mixed_stretch_terms` applies
     // the same three in its body for the same reason.
     if (prop.fixed || prop.rest_excluded || prop.collider) {
         return;

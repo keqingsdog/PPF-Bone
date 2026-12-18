@@ -222,6 +222,7 @@ class PinData:
     # vertices with different (graceful, diffused) strengths. Exported as
     # pin-pullw-{i}.bin alongside pin-ind-{i}.bin.
     pull_weights: Optional[np.ndarray] = None
+    additive_goal: bool = False
     pin_group_id: str = ""
     # Static moving objects use the pin-shell as an implementation detail
     # (every vertex is pinned to drive a rigid-body motion). The user
@@ -961,6 +962,10 @@ class PinHolder:
     def pull_weights(self):
         """Get the optional per-vertex pull weight array (or None)."""
         return self._data.pull_weights
+
+    @property
+    def additive_goal(self) -> bool:
+        return bool(getattr(self._data, "additive_goal", False))
 
     @property
     def rest_shape_track(self) -> bool:

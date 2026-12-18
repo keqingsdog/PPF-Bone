@@ -168,9 +168,19 @@ pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
             }
         }
     }
+    let mut anchored = Vec::new();
+    if let Some(animation) = animation.filter(|a| !a.static_margins.is_empty()) {
+        anchored.resize(data.prop.pdrd_body.size as usize, false);
+        for (body, followers) in &animation.static_margins {
+            anchored[*body as usize] = true;
+            // Prescribed non-rigid IDs receive the corresponding curved
+            // envelope, never rigid ownership or a collision exemption.
+            for &(v, pad) in followers { margin[v] = margin[v].max(pad); }
+        }
+    }
     let x0=state.positions.handle();
     let x1=state.eval_x.handle();
-    if sweep_curve_chords(device,data,state,mesh,windows,param,&margin,&owner,&bodies,&[(x0,x1)])? {
+    if sweep_curve_chords(device,data,state,mesh,windows,param,&margin,&owner,&anchored,&bodies,&[(x0,x1)])? {
         return Ok(true);
     }
     static REFINE_OBJECT_CURVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -195,15 +205,40 @@ pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
     staging.size(device,split.midpoint.len(),AllocLabel("roots.curve.midpoint"))?;
     staging.write(device,0,&split.midpoint)?;
     let xm=staging.handle();
-    let clear=sweep_curve_chords(device,data,state,mesh,windows,param,&split.margins,&owner,&bodies,&[(x0,xm),(xm,x1)])?;
+    let clear=sweep_curve_chords(device,data,state,mesh,windows,param,&split.margins,&owner,&anchored,&bodies,&[(x0,xm),(xm,x1)])?;
     super::log::mark("advance","object_curve_subdivision",began.elapsed());
     if clear { super::log::message!("PDRD_OBJECT_ANIMATION_CURVE_REFINED start={:.17e}",(*param).time); }
     Ok(clear)
 }
 
+// A material point of a mixed triangle/edge has fixed nonnegative
+// barycentric weights summing to one. The chord deviation is their weighted
+// sum of nodal deviations, hence bounded by the largest incident envelope.
+// Keep root-only scenes and other body owners on the original closed rule.
+// Ownership is checked against the *actual* PDRD map, never a first corner.
+fn mixed_curve_envelope(ids:&[u32],margin:&[f64],owner:&[Option<u32>],
+    anchored:&[bool],vp:&[crate::data::VertexProp])->Option<f64> {
+    let first=owner[ids[0] as usize];
+    if ids.iter().any(|&v|owner[v as usize]!=first) {
+        // This primitive may contain welded and ordinary vertices, but
+        // never borrow a different carrier's proof. Multiple anchored
+        // bodies in the scene do not legalize a cross-body primitive.
+        let body = ids.iter().find_map(|&v| owner[v as usize])?;
+        if !anchored.get(body as usize).copied().unwrap_or(false) { return None; }
+        if !ids.iter().all(|&v| {
+            let i=v as usize;
+            match owner[i] {
+                Some(b)=>b==body && vp[i].pdrd_body_index==body+1,
+                None=>vp[i].pdrd_body_index==0,
+            }
+        }) {return None;}
+    }
+    Some(ids.iter().map(|&v|margin[v as usize]).fold(0.0,f64::max))
+}
+
 unsafe fn sweep_curve_chords<D:Device>(device:&mut D,data:&crate::data::DataSet,state:&mut super::state::SolverState,
     mesh:super::contact::MeshRefs,windows:super::contact::Windows,param:*const crate::data::ParamSet,
-    margin:&[f64],owner:&[Option<u32>],bodies:&[RootTargetGpu],chords:&[(Handle,Handle)])->super::scene::FatalResult<bool> {
+    margin:&[f64],owner:&[Option<u32>],anchored:&[bool],bodies:&[RootTargetGpu],chords:&[(Handle,Handle)])->super::scene::FatalResult<bool> {
     use crate::joint_root_motion_curve::{inflated_offset,upward_f32};
     let mut vp=state.prop_vertex.host().to_vec();let mut fp=state.prop_face.host().to_vec();let mut ep=state.prop_edge.host().to_vec();
     let original_v=state.param_vertex.host();let original_f=state.param_face.host();let original_e=state.param_edge.host();
@@ -218,20 +253,16 @@ unsafe fn sweep_curve_chords<D:Device>(device:&mut D,data:&crate::data::DataSet,
     }
     let faces=state.mesh_face.host();let edges=state.mesh_edge.host();
     for (i,p) in fp.iter_mut().enumerate() {
-        let ids=&faces[3*i..3*i+3];let first=owner[ids[0] as usize];
-        if ids.iter().any(|&v|owner[v as usize]!=first) && ids.iter().any(|&v|owner[v as usize].is_some()) {
-            return Err(super::scene::Fatal::invariant("ROOT_MOTION_BODY_BINDING: root triangle membership must be closed"));
-        }
-        let envelope=ids.iter().map(|&v|margin[v as usize]).fold(0.0,f64::max);
+        let ids=&faces[3*i..3*i+3];
+        let envelope=mixed_curve_envelope(ids,margin,owner,anchored,&vp)
+            .ok_or_else(||super::scene::Fatal::invariant("ROOT_MOTION_BODY_BINDING: root triangle membership must be closed"))?;
         let mut material=*original_f.get(p.param_index as usize).ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: face material index"))?;
         material.offset=inflated_offset(material.offset,envelope,max_offset).map_err(fault)?;p.param_index=i as u32;fparams.push(material);
     }
     for (i,p) in ep.iter_mut().enumerate() {
         let ids=&edges[2*i..2*i+2];
-        if owner[ids[0] as usize]!=owner[ids[1] as usize] && ids.iter().any(|&v|owner[v as usize].is_some()) {
-            return Err(super::scene::Fatal::invariant("ROOT_MOTION_BODY_BINDING: root edge membership must be closed"));
-        }
-        let envelope=ids.iter().map(|&v|margin[v as usize]).fold(0.0,f64::max);
+        let envelope=mixed_curve_envelope(ids,margin,owner,anchored,&vp)
+            .ok_or_else(||super::scene::Fatal::invariant("ROOT_MOTION_BODY_BINDING: root edge membership must be closed"))?;
         let mut material=*original_e.get(p.param_index as usize).ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: edge material index"))?;
         material.offset=inflated_offset(material.offset,envelope,max_offset).map_err(fault)?;p.param_index=i as u32;eparams.push(material);
     }
@@ -347,4 +378,38 @@ impl Roots {
         let args=super::kernels::RootControlledRetractArgs{targets:self.targets.handle(),state,dtheta,running,bodies:self.spans.len() as u32,fraction,count:self.records.len() as u32,seam_arena_count:0};
         device.launch("roots.controlled_retract",&args,self.records.len() as u32)?;Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_static_curve_envelope_needs_proven_owners_and_is_permutation_invariant() {
+    use crate::data::VertexProp;
+    let mut vertices=[VertexProp::default();3];
+    vertices[0].pdrd_body_index=1;
+    vertices[2].pdrd_body_index=1;
+    let owner=[Some(0),None,Some(0)];
+    let pads=[0.0003,0.0008,0.0001];
+    for f in [[0,1,2],[1,2,0],[2,0,1],[2,1,0]] {
+        assert_eq!(mixed_curve_envelope(&f,&pads,&owner,&[true],&vertices),Some(0.0008));
+        assert_eq!(mixed_curve_envelope(&f,&pads,&owner,&[],&vertices),None);
+        assert_eq!(mixed_curve_envelope(&f,&pads,&owner,&[false,true],&vertices),None);
+    }
+    assert_eq!(mixed_curve_envelope(&[1,0],&pads,&owner,&[true],&vertices),Some(0.0008));
+    assert_eq!(mixed_curve_envelope(&[2,0],&pads,&owner,&[],&vertices),Some(0.0003));
+    vertices[1].pdrd_body_index=2;
+    assert_eq!(mixed_curve_envelope(&[0,1,2],&pads,&owner,&[true],&vertices),None);
+    assert_eq!(mixed_curve_envelope(&[0,1],&pads,&[Some(0),Some(1)],&[true,true],&vertices),None);
+    // A second independently anchored rigid plate is valid, in any corner
+    // order. The first carrier must not authorize the second by accident.
+    vertices[0].pdrd_body_index=2;
+    vertices[1].pdrd_body_index=0;
+    vertices[2].pdrd_body_index=2;
+    let owner=[Some(1),None,Some(1)];
+    for f in [[0,1,2],[1,2,0],[2,0,1],[2,1,0]] {
+        assert_eq!(mixed_curve_envelope(&f,&pads,&owner,&[false,true],&vertices),Some(0.0008));
+        assert_eq!(mixed_curve_envelope(&f,&pads,&owner,&[true,true],&vertices),Some(0.0008));
+        assert_eq!(mixed_curve_envelope(&f,&pads,&owner,&[true,false],&vertices),None);
+    }
+    vertices[2].pdrd_body_index=1;
+    assert_eq!(mixed_curve_envelope(&[0,1,2],&pads,&[Some(1),None,Some(0)],&[true,true],&vertices),None);
 }

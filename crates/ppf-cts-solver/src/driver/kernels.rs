@@ -702,7 +702,7 @@ pub mod id {
     pub const FACE_CONVERT_HESSIAN: KernelId = KernelId(256);
     pub const FACE_DAMPING: KernelId = KernelId(257);
     pub const FACE_DEFORMATION_GRADIENT: KernelId = KernelId(258);
-    pub const SHELL_STRETCH_TERMS: KernelId = KernelId(259);
+    pub const SHELL_MIXED_STRETCH_TERMS: KernelId = KernelId(259);
     /// Declared by the neutral tree and NOT dispatched by this driver.
     ///
     /// It carries a row because a library built from this tree carries one:
@@ -1165,7 +1165,7 @@ include!(concat!(
 include!(concat!(env!("OUT_DIR"), "/kernelgen/utility/face_convert.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/utility/tet_convert.entry.rs"));
 // The shell face's deformation gradient and, from the declaration beside
-// `shell_stretch_terms` in the same file, the stretch indicator's two
+// `shell_mixed_stretch_terms` in the same file, the stretch indicator's two
 // per-face selections: the larger of that gradient's singular values and the
 // smaller of the face's authored shrink factors, whose product is the stretch
 // the material asks for.
@@ -4356,12 +4356,12 @@ pub static TABLE: [KernelDecl; id::COUNT] = [
         FACE_DEFORMATION_GRADIENT_HOST_REF_OFFSETS,
     ),
     decl_generated(
-        id::SHELL_STRETCH_TERMS,
-        SHELL_STRETCH_TERMS_NAME,
+        id::SHELL_MIXED_STRETCH_TERMS,
+        SHELL_MIXED_STRETCH_TERMS_NAME,
         Scatter::Disjoint,
         1.0,
-        size_of::<ShellStretchTermsArgs>(),
-        SHELL_STRETCH_TERMS_HOST_REF_OFFSETS,
+        size_of::<ShellMixedStretchTermsArgs>(),
+        SHELL_MIXED_STRETCH_TERMS_HOST_REF_OFFSETS,
     ),
     decl_generated(
         id::FACE_ATOMIC_EMBED_HESSIAN_SLOTS,

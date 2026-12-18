@@ -293,14 +293,20 @@ impl Drop for AdaptiveSeedSnapshotGuard {
 
 /// Fallible host-only seed management lets a retry preserve the original
 /// material refusal when a later device operation fails.
-struct HostSeedSnapshotGuard {active:bool}
+struct HostSeedSnapshotGuard {active:bool, restore_on_finish:bool}
 impl HostSeedSnapshotGuard {
-    fn new()->Self {Self{active:false}}
+    fn new()->Self {Self{active:false, restore_on_finish:false}}
     fn capture_or_restore(&mut self)->Result<(),crate::driver::HostFatal>{
         if self.active {crate::driver::host_seed_restore()} else {crate::driver::host_seed_capture()?;self.active=true;Ok(())}
     }
     fn finish(&mut self)->Result<(),crate::driver::HostFatal>{
-        if self.active {self.active=false;crate::driver::host_seed_discard()}else{Ok(())}
+        if !self.active { return Ok(()); }
+        self.active=false;
+        // A terminal failure can follow an override upload, before any
+        // accepted positions changed. Never restore past an accepted C5.
+        let restore = if self.restore_on_finish {crate::driver::host_seed_restore()} else {Ok(())};
+        let discard = crate::driver::host_seed_discard();
+        restore.and(discard)
     }
 }
 impl Drop for HostSeedSnapshotGuard {fn drop(&mut self){if self.active {let _=self.finish();}}}
@@ -373,7 +379,7 @@ fn prepare_attempt_inputs(
             let target_time = if let Some(plan)=prepared {plan.end_s()} else if fem_events {crate::driver::fem_control_endpoint(start_time,requested_h,playback).expect("FEM event endpoint").expect("installed FEM event program")}else{start_time + requested_h as f64};
             #[cfg(test)] private_observe("clock", false, &(start_time, target_time, integration_h));
             let mut constraint = scene.make_constraint_with_membership(target_time, start_time, start_membership);
-            if fem_events {crate::driver::prepare_fem_control_constraint(&mut constraint,start_time,requested_h,playback).expect("FEM exact control constraint");}
+            if fem_events {crate::driver::prepare_fem_control_constraint(&mut constraint,start_time,requested_h,playback,prepared)?;}
             #[cfg(test)] private_observe("constraint_fix", false, &constraint.fix.as_slice());
             if host_fem_retry {unsafe{crate::driver::host_update_constraint(&constraint)}?;}else{unsafe { update_constraint(&constraint) }};
             #[cfg(test)] private_observe("constraint_fix", true, &constraint.fix.as_slice());
@@ -741,6 +747,15 @@ pub struct Backend {
     #[serde(skip)]
     pub(crate) sealed_initial:Option<Vec<f32>>,
     #[serde(skip)]
+    display_anchors: Vec<crate::driver::DisplayAnchor>,
+    #[serde(skip)]
+    drive_input: Option<crate::checkpoint_object_drive::Identity>,
+    #[serde(skip)]
+    pub(crate) resume_drive: Option<(
+        crate::checkpoint_object_drive::Identity,
+        crate::checkpoint_object_drive::Accepted,
+    )>,
+    #[serde(skip)]
     spring_program: Vec<crate::object_motion_wire::ObjectSpringBody>,
     #[serde(skip)]
     pub(crate) resume_spring: Option<crate::checkpoint_object_spring::Angles>,
@@ -987,7 +1002,7 @@ impl Backend {
             "#v = {}, #f = {}, #tet = {}",
             mesh.mesh.mesh.vertex_count, num_face, num_tet
         );
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,display_anchors:Vec::new(),drive_input:None,resume_drive:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
@@ -1034,6 +1049,9 @@ impl Backend {
         let path_state=format!("{dirpath}/{}",ppf_cts_formats::files::state_filename(frame));
         let bytes=std::fs::read(&path_state).expect("checkpoint State read");
         let decoded=crate::checkpoint_state_marker::decode(&bytes).unwrap_or_else(|e|panic!("{e}"));
+        if decoded.drive.is_some() {
+            panic!("PDRD_OBJECT_DRIVE_RESUME: use validated keyed resume path");
+        }
         if decoded.spring.is_some(){panic!("CHECKPOINT_SPRING_INVALID: use validated spring resume path");}
         if decoded.sand.is_some(){panic!("CHECKPOINT_SAND_INVALID: use validated resume path for grain checkpoint");}
         if decoded.plane.is_some(){panic!("CHECKPOINT_PLANE_FRICTION_INVALID: use the validated plane checkpoint resume path");}
@@ -1047,7 +1065,7 @@ impl Backend {
         let path_mesh=format!("{dirpath}/{}",ppf_cts_formats::files::MESHSET);
         let mesh=super::read(&super::read_gz(&path_mesh));
         let state=super::read(payload);
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,display_anchors:Vec::new(),drive_input:None,resume_drive:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
@@ -1060,17 +1078,22 @@ impl Backend {
         dataset: &'a DataSet,
         alpha: f32,
         inv_world: f32,
+        times: [f64; 3],
     ) -> Option<rigid_frame::RigidFrame<'a>> {
         if dataset.prop.pdrd_body.size == 0 {
             return None;
         }
-        rigid_frame::RigidFrame::new(
+        let mut frame = rigid_frame::RigidFrame::new(
             dataset.prop.vertex.as_slice(),
             &self.state.prev_vertex,
             &self.state.curr_vertex,
             alpha,
             inv_world,
-        )
+        )?;
+        for anchor in &self.display_anchors {
+            frame.follow_anchor(anchor, times);
+        }
+        Some(frame)
     }
 
     /// Write `vert_<n>.bin`, `time_per_frame.out`, and
@@ -1243,7 +1266,7 @@ impl Backend {
             crate::driver::fem_control_output(t_frame,t_prev,t_curr).expect("FEM accepted segment output")
         }else{None};
         if let Some(controls)=&fem_control_output {for &(index,(f,p,c)) in &controls.pins {pin_at_frame.insert(index,(Vec3f::from(f.map(|x|x as f32)),Vec3f::from(p.map(|x|x as f32)),Vec3f::from(c.map(|x|x as f32))));}}
-        let rigid_frame = self.rigid_frame(dataset, alpha, inv_world);
+        let rigid_frame = self.rigid_frame(dataset, alpha, inv_world, [t_prev, t_frame, t_curr]);
 
         // Write visible vertices in chunks while retaining the exact full pose
         // for solver-side object statistics. Interior SOLID vertices are not
@@ -1565,7 +1588,7 @@ impl Backend {
             crate::driver::fem_control_output(t_frame,t_prev,t_curr).expect("FEM accepted segment output")
         }else{None};
         if let Some(controls)=&fem_control_output {for &(index,(f,p,c)) in &controls.pins {pin_at_frame.insert(index,(Vec3f::from(f.map(|x|x as f32)),Vec3f::from(p.map(|x|x as f32)),Vec3f::from(c.map(|x|x as f32))));}}
-        let rigid_frame = self.rigid_frame(dataset, alpha, inv_world);
+        let rigid_frame = self.rigid_frame(dataset, alpha, inv_world, [t_prev, t_frame, t_curr]);
 
         // Write visible vertices in chunks while retaining the exact full pose
         // for solver-side object statistics. Interior SOLID vertices are not
@@ -1736,6 +1759,12 @@ impl Backend {
         // Refresh actual device curr/prev/dynamic history, never a stale frame mirror.
         self.fetch_state(dataset,param);
         if self.state.time.to_bits()!=param.time.to_bits(){panic!("CHECKPOINT_CLOCK_INVALID: host/device accepted boundary differs");}
+        let drive = self.drive_input.map(|input| {
+            let snapshot = crate::driver::export_object_drive()
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            crate::checkpoint_object_drive::encode(input, &self.state, snapshot)
+                .unwrap_or_else(|e| panic!("{e}"))
+        });
         let spring = if self.spring_program.is_empty() {
             None
         } else {
@@ -1749,7 +1778,8 @@ impl Backend {
         let bind_extensions = |encoded: &[u8], plastic: Option<&[u8]>| {
             let inner = crate::checkpoint_state_marker::bind_plastic(encoded, plastic)?;
             let inner = crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())?;
-            crate::checkpoint_state_marker::bind_mesh_friction(inner, mesh_friction.as_deref())
+            let inner = crate::checkpoint_state_marker::bind_mesh_friction(inner, mesh_friction.as_deref())?;
+            crate::checkpoint_state_marker::bind_drive(inner, drive.as_deref())
         };
         let history=self.checkpoint_context.as_ref().map(|(scene_uuid,scene_inputs_sha256,param_bytes)|{
             let runtime=crate::driver::export_checkpoint(self.state.time).unwrap_or_else(|e|panic!("{}",e.detail));
@@ -2244,6 +2274,7 @@ impl Backend {
             seal.verify_unchanged(std::path::Path::new(&program_args.path)).unwrap_or_else(|e|panic!("restoring handoff: {e}"));
         }
         let mut collision_windows_enabled=false;
+        let object_controls_installed;
         if unsafe { initialize(&dataset, &param) } {
             if let Some(accepted) = self.resume_mesh_friction.take() {
                 crate::driver::import_mesh_friction_history(&dataset, &accepted)
@@ -2276,15 +2307,29 @@ impl Backend {
                 program_args.require_pdrd_object_force_v1, program_args.require_pdrd_object_spring_v1,
                 dataset.prop.pdrd_body.size as usize,
             ).unwrap_or_else(|e| panic!("PDRD_OBJECT_DRIVE_INVALID: {e}"));
-            if !motion.is_empty() || !forces.is_empty() || !springs.is_empty() {
-                if program_args.load != 0 && (!motion.is_empty() || self.sealed_initial.is_none()) {
-                    panic!("PDRD_OBJECT_DRIVE_RESUME: saved rest frame or continuous Euler state unavailable; start this driven scene from its first frame");
+            object_controls_installed = !motion.is_empty() || !springs.is_empty();
+            if object_controls_installed || !forces.is_empty() {
+                if resuming && (self.sealed_initial.is_none() || (motion.is_empty() != self.resume_drive.is_none())) {
+                    panic!("PDRD_OBJECT_DRIVE_RESUME: saved rest frame or continuous Euler state unavailable");
+                }
+                if cfg!(feature = "cpu") && !motion.is_empty() {
+                    let input = crate::checkpoint_object_drive::identity(Path::new(&program_args.path))
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    if self.resume_drive.as_ref().is_some_and(|(expected, _)| *expected != input) {
+                        panic!("PDRD_OBJECT_DRIVE_RESUME: inputs changed after preflight");
+                    }
+                    self.drive_input = Some(input);
                 }
                 let material_bindings = soft_owned.as_ref().map(crate::soft_pose_output::bindings_from_owned)
                     .transpose().expect("object drive material reference bindings").unwrap_or_default();
+                #[cfg(all(test, feature="cpu"))]
+                crate::driver::controlled_retry_test::install_carrier_root();
                 crate::driver::install_object_drives(&motion, &forces, &springs, sim_args.world_scaling,
-                    self.sealed_initial.as_deref(), &material_bindings)
+                    self.sealed_initial.as_deref(), &material_bindings,
+                    self.resume_drive.as_ref().map(|(_, snapshot)| (snapshot, self.state.time)))
                     .unwrap_or_else(|e| panic!("PDRD_OBJECT_DRIVE: {}", e.detail));
+                self.display_anchors = crate::driver::DisplayAnchor::bind(&motion)
+                    .expect("validated Static display tracks");
                 if program_args.load != 0 && !springs.is_empty() {
                     crate::driver::import_object_spring_angles(
                         self.resume_spring.as_ref().map(|s| s.rows.as_slice()),
@@ -2800,10 +2845,25 @@ impl Backend {
                 .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
             let host_newton_root_retry=host_material_retry && rest_shape_keyframes.is_empty() && crate::driver::host_newton_root_scope(param.playback)
                 .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
-            let host_kinematics_retry=(time_sensitive_inputs || collision_windows_enabled)
-                && !host_fem_retry && !host_swing_retry && !host_material_retry
-                && crate::driver::host_kinematics_retry_scope(param.playback).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
-            let host_domain_retry=host_fem_retry||host_swing_retry||host_material_retry||host_kinematics_retry;
+            let controlled_cpu_fallback = if object_controls_installed {
+                crate::driver::controlled_retry_scope(param.playback, param.fix_xz,
+                    dataset.translation_lock.size != 0)
+                    .unwrap_or_else(|fatal| crate::driver::report_host_fatal(fatal))
+                    .expect("installed rigid controls must have a live program")
+            } else {false};
+            // Native curves can accept a B3 prefix after re-targeting. A
+            // host-sampled pin, rest/material schedule, override or window
+            // instead needs a fresh sample and sweep at the reduced endpoint.
+            let host_kinematics_retry = if object_controls_installed {
+                animation_inputs_need_preparation || scene.has_time_sensitive_inputs()
+                    || scene.has_authored_collision_windows()
+            } else {
+                (time_sensitive_inputs || collision_windows_enabled)
+                    && !host_fem_retry && !host_swing_retry && !host_material_retry
+                    && crate::driver::host_kinematics_retry_scope(param.playback)
+                        .unwrap_or_else(|fatal| crate::driver::report_host_fatal(fatal))
+            };
+            let host_domain_retry=object_controls_installed||host_fem_retry||host_swing_retry||host_material_retry||host_kinematics_retry;
             // Query the live scene as it may acquire new scheduled input
             // at a hold/reload. A frozen "static at launch" flag is not
             // sufficient permission to retry with freshly sampled inputs.
@@ -2840,6 +2900,8 @@ impl Backend {
             };
             // Preserve existing explicit PCG retries in proven native host
             // transactions, but do not carry their h into the next step.
+            let default_controlled_cg = ordinary_retry_enabled && controlled_cpu_fallback
+                && self.connected_collision.is_none() && !crate::plastic_state::PlasticKinds::of(&dataset).any();
             let retry_for_cg = adaptive_retry || (host_domain_retry && local_host_cg_retry)
                 || (animation_active
                 && (initial_trial_h > nominal_h || (work_animation && initial_trial_h < nominal_h)));
@@ -2858,7 +2920,7 @@ impl Backend {
             param.dt = candidate_h;
             #[cfg(all(test, feature="cpu"))]
             let private_old_cap = backend_save_fixture::cap_if_armed(continuation, param);
-            let prepared=if host_kinematics_retry {
+            let prepared=if object_controls_installed || host_kinematics_retry {
                 let boundary=scene.next_discrete_input_event(self.state.time);
                 Some(unsafe{crate::driver::prepare_kinematics_plan(continuation,candidate_h,boundary)}?)
             }else if domain_reprepare.get(){Some(unsafe{crate::driver::prepare_host_plan(continuation,candidate_h)}?)}else if host_newton_root_retry {Some(unsafe{crate::driver::prepare_initial_newton_root_plan(candidate_h)}?)}else{None};
@@ -2866,6 +2928,7 @@ impl Backend {
             let _attempt_control_phase = crate::driver::phase::start("solver.host_control_before_advance");
             if host_domain_retry {
                 host_attempt_seed.borrow_mut().capture_or_restore()?;
+                host_attempt_seed.borrow_mut().restore_on_finish = object_controls_installed;
             } else if retry_for_cg {
                 unsafe { attempt_seed.borrow_mut().capture_or_restore() };
             }
@@ -2879,7 +2942,17 @@ impl Backend {
             drop(_attempt_control_phase);
             let _phase = crate::driver::phase::start("solver.advance");
             if let Some(p)=frame_publisher.as_ref() { p.check().expect("frame publisher immediately before advance"); }
-            let outcome = if host_kinematics_retry {
+            let outcome = if object_controls_installed {
+                // The verified CPU cap fallback retains its own narrow
+                // qualification. It cannot turn every host into an opt-in CG
+                // retry or stack another allowance on top of the host budget.
+                let allow_cg = retry_for_cg || (default_controlled_cg
+                    && _retry_index < crate::driver::adaptive_retry::ORDINARY_MAX_REJECTIONS);
+                unsafe { crate::driver::advance_host_impl(
+                    continuation, remaining_rejections, allow_cg, host_fem_retry || host_material_retry,
+                    host_swing_retry, prepared, host_kinematics_retry, None,
+                ) }
+            } else if host_kinematics_retry {
                 let affine_pins = prepared.and_then(|plan| {
                     scene.affine_pin_prefix(logical_start_time, plan.end_s(), collision_windows_enabled)
                 });
@@ -2898,13 +2971,11 @@ impl Backend {
                     unsafe {crate::driver::advance_static_inputs(&mut result,
                         retry_for_cg.then_some((continuation,remaining_rejections)))}
                 }else if retry_for_cg {unsafe{advance_retry(&mut result,continuation,remaining_rejections)}}else{unsafe{advance(&mut result)};0};
-                if result.success(){Ok(crate::driver::HostAdvanceOutcome::Accepted(result))}
-                else if ordinary_retry {
-                    Ok(crate::driver::HostAdvanceOutcome::OrdinaryRetry{result,continuation:returned})
-                }
-                else if result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {Ok(crate::driver::HostAdvanceOutcome::PcgCap{result,continuation:returned,failed_dt:candidate_h})}
-                else {Ok(crate::driver::HostAdvanceOutcome::Refused(result))}
+                Ok(crate::driver::adaptive_retry::classify_entry(result, returned, candidate_h, ordinary_retry))
             };
+            if object_controls_installed && param.time.to_bits() != logical_start_time.to_bits() {
+                host_attempt_seed.borrow_mut().restore_on_finish = false;
+            }
             #[cfg(all(test, feature="cpu"))]
             backend_save_fixture::after_advance(private_old_cap, param, &outcome, &save_and_quit_path);
             if matches!(&outcome,Ok(crate::driver::HostAdvanceOutcome::FemMaterialRejected{..}|crate::driver::HostAdvanceOutcome::SwingSampleRejected{..}|crate::driver::HostAdvanceOutcome::ChartPathRejected{..}|crate::driver::HostAdvanceOutcome::MaterialSpinRejected{..}|crate::driver::HostAdvanceOutcome::NewtonCapRejected{..})) || (host_newton_root_retry && matches!(&outcome,Ok(crate::driver::HostAdvanceOutcome::PcgCap{..}))){domain_reprepare.set(true);}
@@ -2912,36 +2983,37 @@ impl Backend {
             outcome
             };
             let work_scope = (animation_active && work_animation).then(animation_work::WorkScope::begin);
-            let run = if host_domain_retry {
-                crate::driver::adaptive_retry::run_host_attempts(&mut prepare,|token| { let r=crate::driver::cancel_host_retry(token); #[cfg(all(test, feature="cpu"))] if r.is_ok(){backend_save_fixture::observe_cancel();} r },
-                    move || {let r=host_finish_seed.borrow_mut().finish(); #[cfg(all(test, feature="cpu"))] if r.is_ok(){backend_save_fixture::observe_finish();} r},initial_trial_h,logical_start_time,
-                    crate::driver::adaptive_retry::MAX_REJECTIONS)
-                    .unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal))
-            } else {
-                let mut retry_ops = crate::driver::adaptive_retry::ClosureRetryAttemptOps::new(
-                    |h,index,token,budget| match prepare(h,index,token,budget).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal)) {
-                        crate::driver::HostAdvanceOutcome::KinematicsShortened{..}=>unreachable!("C ABI cannot return a kinematics retry"),
-                        crate::driver::HostAdvanceOutcome::Accepted(result)|crate::driver::HostAdvanceOutcome::Refused(result)=>crate::driver::adaptive_retry::RetryAttempt{result,continuation:0},
-                        crate::driver::HostAdvanceOutcome::PcgCap{result,continuation,..}
-                        |crate::driver::HostAdvanceOutcome::OrdinaryRetry{result,continuation}=>crate::driver::adaptive_retry::RetryAttempt{result,continuation},
-                        crate::driver::HostAdvanceOutcome::FemMaterialRejected{..}=>unreachable!("C ABI cannot return a FEM retry"),
-                        crate::driver::HostAdvanceOutcome::SwingSampleRejected{..}=>unreachable!("C ABI cannot return a swing retry"),
-                        crate::driver::HostAdvanceOutcome::ChartPathRejected{..}=>unreachable!("C ABI cannot return a host chart retry"),
-                         crate::driver::HostAdvanceOutcome::MaterialSpinRejected{..}=>unreachable!("C ABI cannot return a material spin retry"),
-                         crate::driver::HostAdvanceOutcome::NewtonCapRejected{..}=>unreachable!("C ABI cannot return a Newton retry"),
-                         crate::driver::HostAdvanceOutcome::SaveRequested{..}=>unreachable!("C ABI cannot return a host save request"),
-                    },
-                    |token| unsafe { adaptive_retry_cancel(token) },
-                    move || unsafe { finish_seed.borrow_mut().finish() });
-                if ordinary_retry {
-                    crate::driver::adaptive_retry::run_ordinary_attempts(&mut retry_ops, nominal_h, logical_start_time)
-                } else if retry_for_cg {crate::driver::adaptive_retry::run_adaptive_attempts(&mut retry_ops,initial_trial_h,logical_start_time,crate::driver::adaptive_retry::MAX_REJECTIONS)} else {
-                use crate::driver::adaptive_retry::RetryAttemptOps as _;
-                let attempt = retry_ops.prepare_and_advance(nominal_h, 0, 0, 0);
-                retry_ops.finish();
-                crate::driver::adaptive_retry::RetryRun { save_requested:false, result: attempt.result, requested_h: nominal_h, retry_count: 0, events: Vec::new(),final_remaining_budget:None }
-                }
-            };
+            let first_h = if host_domain_retry || retry_for_cg {initial_trial_h} else {nominal_h};
+            #[cfg(all(test, feature="cpu"))]
+            let first_h = crate::driver::controlled_retry_test::first_h(first_h);
+            let budget = if ordinary_retry {crate::driver::adaptive_retry::ORDINARY_MAX_REJECTIONS}
+                else {crate::driver::adaptive_retry::MAX_REJECTIONS};
+            let run = crate::driver::adaptive_retry::run_host_attempts(
+                &mut prepare,
+                |token| {
+                    if host_domain_retry {
+                        let r = crate::driver::cancel_host_retry(token);
+                        #[cfg(all(test, feature="cpu"))]
+                        if r.is_ok() {backend_save_fixture::observe_cancel();}
+                        r
+                    } else {
+                        unsafe { adaptive_retry_cancel(token) };
+                        Ok(())
+                    }
+                },
+                move || {
+                    if host_domain_retry {
+                        let r = host_finish_seed.borrow_mut().finish();
+                        #[cfg(all(test, feature="cpu"))]
+                        if r.is_ok() {backend_save_fixture::observe_finish();}
+                        r
+                    } else {
+                        unsafe { finish_seed.borrow_mut().finish() };
+                        Ok(())
+                    }
+                },
+                first_h, logical_start_time, budget,
+            ).unwrap_or_else(|fatal|crate::driver::report_host_fatal(fatal));
             let measured_work = work_scope.map(animation_work::WorkScope::finish);
             if ordinary_retry && run.retry_count != 0 {
                 info!("ORDINARY_STEP_RETRY: start={logical_start_time:.17e} authored_h={nominal_h:.9e} last_h={:.9e} retries={} accepted={}",

@@ -23,6 +23,7 @@ struct Fit {
     base_shift: Vector3<f64>,
     full_rotation: Matrix3<f64>,
     frame_rotation: Matrix3<f64>,
+    frame_pivot: Option<Vector3<f64>>,
 }
 
 fn relative(points: &Matrix3xX<f32>, vertex: usize, base: usize) -> Vector3<f64> {
@@ -86,6 +87,7 @@ impl Fit {
             base_shift,
             full_rotation: rotation.to_rotation_matrix().into_inner(),
             frame_rotation,
+            frame_pivot: None,
         })
     }
 }
@@ -133,6 +135,35 @@ impl<'a> RigidFrame<'a> {
         })
     }
 
+    /// A centre-of-mass chord cuts inside the orbit of a body swinging
+    /// about a prescribed pivot. Rebase the *whole* fit on its shared
+    /// vertex. Interpolate the free rotation in the carrier's coordinates
+    /// so a rotating hinge does not tilt off its prescribed axis. This
+    /// affects frame publication only, never an accepted solve or a save.
+    pub(super) fn follow_anchor(
+        &mut self,
+        anchor: &crate::driver::DisplayAnchor,
+        [t0, t, t1]: [f64; 3],
+    ) {
+        let fit = self.fits.get_mut(&(anchor.body + 1)).expect("validated Static body");
+        let v = anchor.pivot;
+        let (o0, q0) = anchor.pose(t0);
+        let (o, q) = anchor.pose(t);
+        let (o1, q1) = anchor.pose(t1);
+        let prev = self.previous.column(v).map(f64::from);
+        let curr = self.current.column(v).map(f64::from);
+        let a = q0.inverse_transform_vector(&(prev - o0));
+        let b = q1.inverse_transform_vector(&(curr - o1));
+        let base = self.previous.column(fit.base).map(f64::from);
+        fit.previous_center = prev - base;
+        fit.current_center = curr - base;
+        fit.frame_pivot = Some((o - base) + q * a.lerp(&b, self.alpha));
+
+        let delta = q1.inverse() * UnitQuaternion::from_matrix(&fit.full_rotation) * q0;
+        let free = UnitQuaternion::from_scaled_axis(self.alpha * delta.scaled_axis());
+        fit.frame_rotation = (q * free * q0.inverse()).to_rotation_matrix().into_inner();
+    }
+
     /// Caller gives prescribed pins priority over this unpinned body pose.
     pub(super) fn position(&self, vertex: usize) -> Option<[f64; 3]> {
         let fit = self.fits.get(&self.props.get(vertex)?.pdrd_body_index)?;
@@ -141,10 +172,10 @@ impl<'a> RigidFrame<'a> {
         // Retain the actual accepted endpoint's residual from the proper fit.
         // Frame zero and exact bracket endpoints bypass this helper entirely.
         let residual = c - (fit.current_center + fit.full_rotation * p);
-        let at = fit.previous_center
-            + self.alpha * (fit.current_center - fit.previous_center)
-            + fit.frame_rotation * p
-            + self.alpha * residual;
+        let center = fit.frame_pivot.unwrap_or_else(|| {
+            fit.previous_center + self.alpha * (fit.current_center - fit.previous_center)
+        });
+        let at = center + fit.frame_rotation * p + self.alpha * residual;
         assert!(
             at.iter().all(|x| x.is_finite()),
             "the rigid interpolation of PDRD body vertex {vertex} is not finite"

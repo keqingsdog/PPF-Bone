@@ -167,6 +167,8 @@ pub fn fix_pin(index: u32) -> FixPair {
 pub fn pull_pin(index: u32) -> PullPair {
     PullPair {
         position: position(0.0, 0.0, 0.0),
+        goal_step_delta: position(0.0, 0.0, 0.0),
+        additive_goal: false,
         weight: 1.0,
         index,
         allow_intersection: false,

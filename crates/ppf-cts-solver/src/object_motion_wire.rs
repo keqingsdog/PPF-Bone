@@ -22,7 +22,18 @@ pub struct ObjectReferenceKey {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MixedStaticAnchors {
+    /// Solver IDs of the common points. Not additional per-vertex pins.
+    pub vertex_ids: Vec<u32>,
+    /// Ordinary hard pins on the same authored Static carrier.
+    pub follower_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectMotionBody {
+    #[serde(default)]
+    pub mixed_static_anchors: Option<MixedStaticAnchors>,
     pub runtime_body_index: u32,
     #[serde(default)]
     pub reference_body_index: Option<u32>,

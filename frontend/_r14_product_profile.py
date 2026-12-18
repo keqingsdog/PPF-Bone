@@ -306,8 +306,10 @@ def build_probe_session(root):
         try:
             for profile, (key, actual) in cache.items():
                 end_key, end_actual = _local_capabilities_uncached(profile)
-                if end_key != key or end_actual != actual:
-                    raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+                if end_key != key:
+                    raise _local_snapshot_changed(key, end_key)
+                if end_actual != actual:
+                    raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED: native capability probe result changed')
             for (profile, flag), (key, actual, probe) in feature_cache.items():
                 end_env = solver_child_env(profile, os.environ)
                 if json.dumps(end_env, sort_keys=True, default=str) != key or probe(end_env) != actual:
@@ -336,11 +338,24 @@ def _local_capabilities_key(profile):
     return json.dumps([identity, doc, env], sort_keys=True, default=str)
 
 
+def _local_snapshot_changed(previous, current):
+    # Report differing names, never values (which may contain credentials).
+    names = ("binary identity", "runtime configuration", "launch environment")
+    diffs = []
+    for label, before, after in zip(names, json.loads(previous), json.loads(current)):
+        if before != after:
+            keys = sorted(key for key in before.keys() | after.keys()
+                          if key not in before or key not in after or before[key] != after[key])
+            diffs.append(label + " [" + ", ".join(keys) + "]")
+    return ValueError("LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED: " + "; ".join(diffs))
+
+
 def _local_capabilities_uncached(profile):
     key = _local_capabilities_key(profile)
     actual = local_source_module().verify_probes(profile, _UNSET, already_verified=True)
-    if _local_capabilities_key(profile) != key:
-        raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+    current_key = _local_capabilities_key(profile)
+    if current_key != key:
+        raise _local_snapshot_changed(key, current_key)
     return key, actual
 
 
@@ -352,8 +367,9 @@ def verify_local_capabilities(profile):
         return _local_capabilities_uncached(profile)[1]
     if profile in cache:
         key, actual = cache[profile]
-        if _local_capabilities_key(profile) != key:
-            raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+        current_key = _local_capabilities_key(profile)
+        if current_key != key:
+            raise _local_snapshot_changed(key, current_key)
         return deepcopy(actual)
     key, actual = _local_capabilities_uncached(profile)
     cache[profile] = (key, deepcopy(actual))

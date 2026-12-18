@@ -30,20 +30,20 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 安装和使用
 
-**当前下载**　Blender 插件 **1.0.75**，Windows x64 求解器 **2026.12.12**。插件和求解器分别发版。
+**当前下载**　Blender 插件 **1.0.76**，Windows x64 求解器 **2026.12.18**。插件和求解器分别发版。
 
-1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.12/PPF-Bone-Windows-CPU-CUDA-a507b94.zip)，其中包含便携 Python。
-2. 下载 [Blender 插件 1.0.75 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.75/PPF-Bone-Blender-1.0.75.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向解压得到的 `blender_runtime_g_d2` 文件夹。
+1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.18/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.18.zip)，其中包含便携 Python。
+2. 下载 [Blender 插件 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向解压得到的 `Runtime` 文件夹。
 3. 配置骨骼代理和连接，传输场景并运行模拟，再获取结果和烘焙动画。
 
 本分支发布的预编译求解器仅支持 Windows x64，目前没有 Linux 或 macOS 的预编译求解器。
 
 ### 本次更新
 
-- 每个 PDRD 刚体都可选择力驱动、强制关键帧或关键帧弹簧。推力和扭矩的六个分量可分别打键。强制模式只控制打键通道，弹簧模式通过刚度和阻尼追踪目标，受阻时允许偏离。驱动可参考物体或骨骼，曲线可与骨骼动画一键捕获。动力学组列表新增与视口双向同步选择的开关。[Blender 插件 1.0.75](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.75)
-- Windows CPU 和 CUDA 支持上述驱动。求解器采用上游刚体姿态拟合和接触时的转角限制，减轻复杂接触中的刚体拉长，并改进中间帧的刚体姿态插值。修正点与三角面内部接触时可能出现的额外切向力。[Windows 求解器 2026.12.12](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.12)
+- 同一网格支持随心配混合动力学材质分区、局部参与权重和跨材质槽处理，改进分区颜色预览并新增未分配材质面的一键选择。[Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)
+- 改进 Solid / PDRD 的多开口自动封底与曲面共享接口，保留合法通孔和原网格；恢复硬 Pin 修复并改进刚体运动学缩步重试。[Windows 求解器 2026.12.18](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.18)
 
-[下载 2026.12.12 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.12.zip)。
+[下载 2026.12.18 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.18.zip)。
 
 ## English
 
@@ -53,20 +53,20 @@ In Blender, create rigid or soft proxies for individual bones, connect bone chai
 
 ### Installation and use
 
-**Current downloads:** Blender add-on **1.0.75** and Windows x64 solver **2026.12.12**. The add-on and solver have separate releases.
+**Current downloads:** Blender add-on **1.0.76** and Windows x64 solver **2026.12.18**. The add-on and solver have separate releases.
 
-1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.12/PPF-Bone-Windows-CPU-CUDA-a507b94.zip), which includes portable Python.
-2. Download the [Blender add-on 1.0.75 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.75/PPF-Bone-Blender-1.0.75.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the extracted `blender_runtime_g_d2` folder.
+1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.18/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.18.zip), which includes portable Python.
+2. Download the [Blender add-on 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the extracted `Runtime` folder.
 3. Configure bone proxies and connections, transfer the scene and run the simulation, then fetch the results and bake animation.
 
 Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Linux or macOS solver is provided by this fork.
 
 ### What's new
 
-- Each PDRD body can use Force Drive, Forced Keyframes or Keyframe Spring. Key force and torque on all six components individually. Forced Keyframes constrain only the keyed channels. Springs track the targets with stiffness and damping and can yield under load. Drives can reference objects or bones and share one capture pass with bone animation. Group lists can sync selection with the viewport in either direction. [Blender add-on 1.0.75](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.75)
-- The Windows CPU and CUDA solvers support these drive modes. The upstream rigid-pose fit and contact rotation limit reduce stretching in dense contact, and intermediate frames now interpolate rigid poses. The solver also corrects spurious tangential forces in point-to-triangle interior contact. [Windows solver 2026.12.12](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.12)
+- Mixed dynamics material regions and local participation weights on a single mesh, improved region color previews, and one-click selection of unassigned faces. [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)
+- Improved multi-opening automatic closure and curved shared interfaces for Solid and PDRD, preserving valid through-holes and the original mesh; restored hard-pin and improved rigid-body kinematic retries. [Windows solver 2026.12.18](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.18)
 
-[Download the 2026.12.12 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.12.zip).
+[Download the 2026.12.18 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.18.zip).
 
 ## License and attribution / 许可与署名
 

@@ -7,6 +7,7 @@ from ..i18n.props import BoolProperty, EnumProperty, StringProperty
 
 from .. import i18n
 from ..core.utils import get_category_name
+from .group_cards import PPF_OT_MoveGroupCard
 
 ADDON_KEY = __package__.rsplit('.', 1)[0]
 
@@ -146,11 +147,13 @@ def _modules():
         (0, 'show_scene', MAIN_PT_SceneConfiguration, None),
         (0, 'show_snap', SNAPMERGE_PT_SnapAndMerge, None),
         (0, 'show_tools', UTILITY_PT_UtilityTools, None),
-        (0, 'show_groups', DYNAMICS_PT_Groups, None),
         (1, 'show_bones', PPF_PT_BonePhysics, None),
         (1, 'show_cross_links', PPF_PT_CrossLinks, PPF_PT_BonePhysics),
         (1, 'show_visualization', VISUALIZATION_PT_Visualization, None),
         (1, 'show_statistics', STATISTICS_PT_Statistics, None),
+        # Last left module. Draw it after the original right modules so
+        # moved cards append below them, with no second group heading.
+        (0, 'show_groups', DYNAMICS_PT_Groups, None),
     )
 
 
@@ -180,7 +183,10 @@ def draw_content(layout, context):
                     icon='TRIA_DOWN' if getattr(prefs, key) else 'TRIA_RIGHT',
                     emboss=False)
         if getattr(prefs, key):
-            panel_type.draw(_LegacyDrawer(panel_type, _WorkbenchLayout(module.column())), context)
+            drawer = _LegacyDrawer(panel_type, _WorkbenchLayout(module.column()))
+            if key == 'show_groups':
+                drawer.workbench_right_column = _WorkbenchLayout(columns[1])
+            panel_type.draw(drawer, context)
         column.separator()
 
 
@@ -218,7 +224,8 @@ class PPF_PT_TwoColumnWorkbench(bpy.types.Panel):
         draw_content(self.layout, context)
 
 
-classes = (PPF_LayoutPreferences, PPF_OT_WorkbenchSection, PPF_PT_LayoutSelector, PPF_PT_TwoColumnWorkbench)
+classes = (PPF_LayoutPreferences, PPF_OT_WorkbenchSection, PPF_OT_MoveGroupCard,
+           PPF_PT_LayoutSelector, PPF_PT_TwoColumnWorkbench)
 
 
 def register():

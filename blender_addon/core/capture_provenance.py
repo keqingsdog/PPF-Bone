@@ -95,7 +95,13 @@ def _proof_digest(proof):
 
 def make_proof(obj, kind, entry):
     """Facts come from the completed frozen entry, never inferred on reload."""
+    digest = entry.get('mixed_topology')
+    if digest:
+        from ..mixed_mesh.deformation import topology
+        if topology(obj.data) != digest:
+            raise ValueError(f"{obj.name}: 捕获期间原网格编号改变，请重新捕获。")
     return dict(schema=SCHEMA, status='complete', generation=uuid.uuid4().hex,
+                **({'mixed_topology': digest} if digest else {}),
                 object_uuid=entry['obj_uuid'], kind=kind,
                 frame_start=int(entry['frame_start']), frame_end=int(entry['frame_end']),
                 vertex_indices=[int(i) for i in entry['pin_indices']] if kind == 'PIN' else None)
@@ -333,6 +339,10 @@ def validate_capture(scene, obj, frames, kind, vg_name=None, pin_item=None, *, d
             raise ValueError('this Scene cannot prove ownership of this capture generation')
         if proof.get('object_uuid') != get_object_uuid(obj) or proof.get('kind') != kind:
             raise ValueError('capture object or kind differs from the proven source')
+        if proof.get('mixed_topology'):
+            from ..mixed_mesh.deformation import topology
+            if topology(obj.data) != proof['mixed_topology']:
+                raise ValueError('随心配原网格的顶点、边或面编号已改变，请重新捕获')
         if kind == 'PIN' and pin_item is not None:
             from ..ui.dynamics.pin_capture_ops import _effective_pin_frame_range
             start, end = _effective_pin_frame_range(scene, obj, pin_item)[:2]
@@ -428,7 +438,7 @@ def validate_static_param_inputs(scene, groups):
     from . import pc2
     from .uuid_registry import resolve_assigned
     for group in groups:
-        if group.object_type != 'STATIC':
+        if group.object_type not in {'STATIC', 'MIXED'}:
             continue
         for assigned in group.assigned_objects:
             if not assigned.included:
@@ -436,6 +446,11 @@ def validate_static_param_inputs(scene, groups):
             obj = resolve_assigned(assigned)
             if obj is None or obj.type != 'MESH':
                 continue
+            if group.object_type == 'MIXED':
+                from ..mixed_mesh.deformation import has_static_faces, require_stable
+                require_stable(obj)
+                if not has_static_faces(obj):
+                    continue
             frames = load_for_export(scene, obj, 'STATIC')
             if frames is not None:
                 validate_capture(scene, obj, frames, 'STATIC')

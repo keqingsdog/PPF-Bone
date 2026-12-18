@@ -217,6 +217,9 @@ def requested_extensions(data=None, holder=None, path=None):
             raise ValueError('BUILD_CONTRACT_INVALID_PARAM_DOCUMENT')
         if any(key in data for key in object_motion.PARAMETERS):
             return True
+        if any("participation_pull_v1" in cfg for pins in data.get("pin_config", {}).values()
+               for cfg in pins.values()):
+            return True
         if 'blender_bones_v1' in data:
             if not isinstance(data['blender_bones_v1'], dict):
                 raise ValueError('BLENDER_BONE_INVALID: expected document object')
@@ -228,6 +231,10 @@ def requested_extensions(data=None, holder=None, path=None):
             if active(data['restoring_curves_v1']):
                 return True
     if holder is not None:
+        if getattr(holder, "_mixed_welds", None):
+            return True
+        if any(getattr(p, "additive_goal", False) for p in getattr(holder, "_pin", ())):
+            return True
         if any(getattr(holder, key, None) is not None for key in _NATIVE_EXTENSION_ATTRS):
             return True
         author = getattr(holder, '_restoring_curves_author', None)
@@ -303,6 +310,9 @@ def validate_requests(contract, param_data):
 
 def validate_fixed(contract, fixed, path=None):
     object_motion.capability(contract, fixed=fixed, path=path)
+    if getattr(fixed, "_mixed_sources", None):
+        from ._mixed_scene_ import require_solver
+        require_solver(contract, fixed)
     if getattr(fixed, '_pmx_joints_payload', None) is not None:
         from ._pmx_joints_ import capability as pmx_capability
         snapshot = getattr(fixed, '_pmx_capability_snapshot', None)

@@ -97,7 +97,7 @@ use super::kernels::{VecFillArgs,FttEmbedArgs,
         RodStretchEmbedArgs,
         ShellStrainEmbedArgs,
         ShellStrainToiFromRecordsArgs,
-    ShellStretchTermsArgs, StitchAtomicEmbedForceArgs, StitchForceHessianGatheredArgs, Svd3x2Args,
+    ShellMixedStretchTermsArgs, StitchAtomicEmbedForceArgs, StitchForceHessianGatheredArgs, Svd3x2Args,
     Svd3x3RvArgs,
     TetConvertForceArgs, TetSpectralConvertHessianArgs, TetDampingArgs, TetDeformationGradientArgs, TetMaterialDiffTableArgs,
     TetSpectralForceArgs,
@@ -2367,7 +2367,7 @@ pub unsafe fn stretch_indicator<D: Device>(
                 inv_rest.len()
             )));
         }
-        // NO HOST LOOP AND NO TWO ARRAYS. `shell_stretch_terms` reads the
+        // NO HOST LOOP AND NO TWO ARRAYS. `shell_mixed_stretch_terms` reads the
         // face's own material and applies the same gate in the face's own
         // thread, taking `min(shrink_x, shrink_y)` off the record it is already
         // holding. A host gather would maintain a per-face array of each, and
@@ -2398,7 +2398,7 @@ pub unsafe fn stretch_indicator<D: Device>(
             seam_arena_count: 0,
         };
         device.launch("assemble.stretch.svd3x2", &svd_args, count)?;
-        let terms_args = ShellStretchTermsArgs {
+        let terms_args = ShellMixedStretchTermsArgs {
             sigma: state.stretch.sigma.handle(),
             face: state.mesh_face.handle(),
             prop: state.prop_face.handle(),
@@ -7885,7 +7885,11 @@ mod tests {
             match case {
                 0 => fixture.scene.data.prop.face.as_mut_slice()[0].collider = true,
                 1 => fixture.scene.data.prop.face.as_mut_slice()[0].fixed = true,
-                _ => fixture.scene.vertex_props_mut()[0].pdrd_body_index = 1,
+                _ => {
+                    for vertex in fixture.scene.vertex_props_mut() {
+                        vertex.pdrd_body_index = 1;
+                    }
+                }
             }
             let ShellStrain { scene, state, device } = &mut fixture;
             // The scene was placed directly, so the committed pose follows it.
@@ -7904,6 +7908,26 @@ mod tests {
                 state.stretch.ratio.host()[0], 0.0,
                 "case {case} must be excluded from the stretch indicator"
             );
+        }
+    }
+
+    #[test]
+    fn mixed_weld_stretch_retains_every_partially_rigid_shell() {
+        // Every mask except all-zero and all-one is a possible weld.
+        for mask in 1..7 {
+            let mut fixture = ShellStrain::unit_triangle(limited_material(0.5, 1.0, 1.0), 2.0);
+            fixture.scene.place(1, 1.25, 0.0, 0.0);
+            for (index, vertex) in fixture.scene.vertex_props_mut().iter_mut().enumerate() {
+                vertex.pdrd_body_index = (mask >> index) & 1;
+            }
+            let ShellStrain { scene, state, device } = &mut fixture;
+            crate::driver::state::reseed_committed(device, state, &scene.data);
+            crate::driver::state::reseed_props(device, state, &scene.data);
+            crate::driver::state::reseed_pattern(device, state, &scene.data);
+            // Safety: the fixture lives through the dispatch and download.
+            unsafe { stretch_indicator(device, &scene.data, state) }.unwrap();
+            state.stretch.ratio.download(device).unwrap();
+            assert!((state.stretch.ratio.host()[0] - 1.25).abs() < 1e-5, "mask={mask}");
         }
     }
 

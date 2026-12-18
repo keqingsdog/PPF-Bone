@@ -163,9 +163,8 @@ struct VertexProp {
     // Source-object identity, the only thing that separates a SELF-
     // intersection from an INTER-OBJECT one. `param_index` cannot serve:
     // identical materials deduplicate to one entry, so two objects share it.
-    // Read off an element's FIRST vertex, the convention `pdrd_body_index` and
-    // `collider` already use, which holds because a vertex belongs to exactly
-    // one object and therefore so does every element built on it.
+    // Object policy, unlike PDRD ownership, is constant across an element.
+    // Each vertex belongs to exactly one source object.
     // NO_OBJECT_INDEX when the session directory carries no object_vert.bin.
     unsigned object_index;
     // Source-GROUP identity, which separates an INTER-GROUP pair from two
@@ -335,8 +334,10 @@ struct FixPair {
 
 struct PullPair {
     Vec3f position;
+    Vec3f goal_step_delta;
     float weight;
     unsigned index;
+    bool additive_goal;
     // See FixPair::allow_intersection. A pull pin holds its vertex only to the
     // extent of its own force, so an intersection under one is often not
     // something the pin is responsible for; that is the case issue #138

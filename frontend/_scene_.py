@@ -32,6 +32,7 @@ import json
 import shutil
 from dataclasses import replace as _dc_replace
 from enum import Enum
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
@@ -731,19 +732,16 @@ class FixedScene:
             bar_format="{desc}: {n_fmt}/{total_fmt} {postfix}",
         )
         checks_pbar.set_postfix_str("self-intersection BVH")
-        # Per-dynamic-tri 1-based PDRD body id (0 = not rigid), keyed on each
-        # triangle's first vertex (every vertex of a rigid body shares its
-        # id). Two triangles of the same body are an intra-rigid-body self-
+        # Only a triangle entirely owned by one PDRD body is rigid: a
+        # deformable triangle can have one or two welded rigid vertices.
+        # Two triangles of the same body are an intra-rigid-body self-
         # intersection the solver tolerates (a rigid body never deforms), so
         # the self-intersection scan skips them while still reporting rigid-
         # vs-external overlaps. Absent PDRD bodies -> all zeros (old behavior).
         if self._pdrd_vert_index is not None and n_tris > 0:
-            tri_body_id = np.ascontiguousarray(
-                np.asarray(self._pdrd_vert_index)[
-                    np.ascontiguousarray(self._tri, dtype=np.int64)[:, 0]
-                ],
-                dtype=np.int32,
-            )
+            owners = np.asarray(self._pdrd_vert_index)[np.asarray(self._tri, dtype=np.int64)]
+            tri_body_id = np.where((owners[:, 0] == owners[:, 1]) &
+                                   (owners[:, 0] == owners[:, 2]), owners[:, 0], 0).astype(np.int32)
         else:
             tri_body_id = np.zeros(n_tris, dtype=np.int32)
         result = _rust.scene_fixed_scene_assemble(
@@ -1534,8 +1532,12 @@ class FixedScene:
         from . import _cbor_bridge_ as _cbor
 
         map_path = os.path.join(path, "map.pickle")
+        playback_map = self._map_by_name
+        if getattr(self, "_mixed_sources", None):
+            from ._mixed_scene_ import export_map
+            playback_map = export_map(self, path)
         with open(map_path, "wb") as f:
-            f.write(_cbor.dumps_envelope(_cbor.KIND_VERTEX_MAP, self._map_by_name))
+            f.write(_cbor.dumps_envelope(_cbor.KIND_VERTEX_MAP, playback_map))
         if self._statistics_objects:
             import cbor2
 
@@ -1631,6 +1633,8 @@ class FixedScene:
             f.write(f"tet = {len(self._tet)}\n")
             f.write(f"static_vert = {len(self._static_vert[1])}\n")
             f.write(f"static_tri = {len(self._static_tri)}\n")
+            if getattr(self, "_mixed_anchor_seal", None):
+                f.write(f"mixed_static_anchor_count = {self._mixed_anchor_count}\n")
             f.write(f"pin_block = {len(self._pin)}\n")
             f.write(f"display_pin_block = {len(self._display_pin)}\n")
             f.write(f"wall = {len(self._wall)}\n")
@@ -2112,6 +2116,12 @@ class FixedScene:
             if getattr(pin, "pull_weights", None) is not None:
                 with open(os.path.join(bin_path, f"{section}-pullw-{i}.bin"), "wb") as f:
                     np.asarray(pin.pull_weights, dtype=np.float32).tofile(f)
+
+            goal_marker = Path(bin_path) / f"{section}-goal-v1-{i}.bin"
+            if getattr(pin, "additive_goal", False):
+                goal_marker.write_bytes(b"\x01")
+            else:
+                goal_marker.unlink(missing_ok=True)
 
             # Write operation data
             for j, op in enumerate(pin.operations):
@@ -3467,7 +3477,9 @@ class Scene:
                     "PDRD body moves as one rigid transform, which a stitch "
                     "cannot hold"
                 )
-            obj.update_static(stitched=name in stitched)
+            # A mixed object keeps a single UUID in the solved namespace,
+            # even when the entire surface happens to be held at rest.
+            obj.update_static(stitched=name in stitched or hasattr(obj, "_mixed_mesh"))
             self._check_static_material(name, obj)
             self._check_rest_shape_tracking(name, obj)
         pbar.update(1)
@@ -3515,6 +3527,10 @@ class Scene:
         ]
 
         result = _rust.scene_build_index_map(rust_objects)
+        mixed = {name: obj._mixed_mesh for name, obj in dyn_objects if hasattr(obj, "_mixed_mesh")}
+        if mixed:
+            from . import _mixed_scene_
+            _mixed_scene_.reindex(result, rust_objects, mixed)
         map_by_name = dict(result["map_by_name"])
         concat_count = int(result["concat_count"])
         rod_vert_start, rod_vert_end = result["rod_vert_range"]
@@ -4103,6 +4119,15 @@ class Scene:
                 shell_face_cursor += tri_added
             tet_cursor += tet_added
 
+        if mixed:
+            (concat_rod, concat_tri, concat_tet, concat_rod_is_collider_arr,
+             concat_tri_is_collider_arr) = _mixed_scene_.append_elements(
+                mixed, self._object, map_by_name, statistics_objects, concat_rod, concat_tri,
+                concat_tet, concat_rod_is_collider_arr, concat_tri_is_collider_arr,
+                (concat_rod_param, concat_tri_param, concat_tet_param),
+                concat_dyn_tri_color, concat_dyn_tri_intensity, concat_tri_param_anim, _extend_param)
+            rod_count = len(concat_rod)
+
         # ----- Pin assembly (Python-side: PinData is a Python dataclass) -----
         # Flatten every (object, pin) pair into a single list comprehension
         # so there's no incremental .append on the outer concat list nor
@@ -4284,6 +4309,7 @@ class Scene:
                 # remap above is element-wise (same order), so the array
                 # stays aligned. Carry it so pin-pullw is exported.
                 pull_weights=getattr(p, "pull_weights", None),
+                additive_goal=bool(getattr(p, "additive_goal", False)),
                 transition=p.transition,
                 pin_group_id=p.pin_group_id,
                 hide_in_preview=bool(getattr(obj, "_is_static_moving", False)),
@@ -4502,10 +4528,16 @@ class Scene:
                 pdrd_body_rows[row_off + 2] = vol
                 pdrd_body_rows[row_off + 15] = mass_per_vertex
 
+        if mixed:
+            pdrd_rest_centered, next_body_id = _mixed_scene_.add_bodies(
+                mixed, map_by_name, pdrd_body_rows, pdrd_vert_index, pdrd_vert_list,
+                pdrd_rest_centered, pdrd_body_bindings)
+
         # ----- Global pinned-vertex set + rest_vert computation -----
         global_pinned_vertices: set[int] = set()
         for pin in concat_pin:
-            global_pinned_vertices.update(pin.index)
+            if not getattr(pin, "additive_goal", False):
+                global_pinned_vertices.update(pin.index)
 
         # Which vertices are pinned by a pin that asked for its intersections
         # to be tolerated (issue #138). A vertex can be covered by more than
@@ -4880,6 +4912,9 @@ class Scene:
             statistics_objects=statistics_objects,
             quiet=quiet,
         )
+
+        if mixed:
+            _mixed_scene_.finish(fixed, mixed, map_by_name)
 
         # Linear (velocity:) and angular (angular_velocity:) overwrite
         # schedules share the same dyn_param table (distinct key prefixes); the

@@ -3975,6 +3975,13 @@ mod tests {
                 let overlap = buffer(&mut device, &[0u32; ccd::OVERLAP_WORDS * 5]);
                 let assembled = buffer(&mut device, &[0u32]);
                 let native = ContactEdgeEdgeTraverseArgs {
+                    // Match the memory-disabled production dispatch: the
+                    // generated ABI still resolves each handle to a live arena.
+                    memory_word0: residual.handle(), memory_word1: residual.handle(),
+                    memory_slip: residual.handle(), memory_count: 0,
+                    record_word0: residual.handle(), record_word1: residual.handle(),
+                    record_vertex: residual.handle(), record_float: residual.handle(),
+                    record_count: residual.handle(), record_capacity: 0, mesh_memory_active: 0,
                     statistics_contact_count: stats.handle(), statistics_contact_count_size: 5,
                     statistics_object_index: object.handle(), statistics_object_index_size: 10,
                     x0: x0.handle(), x: x.handle(), edge: edge.handle(), vertex_prop: vertex.handle(),
@@ -4626,7 +4633,10 @@ mod tests {
 
     /// Drive the second edge from `separation` to `end_separation` in z.
     fn sweep_two_edges(separation: f32, end_separation: f32) -> f32 {
-        let data = scene_of_two_edges(separation);
+        sweep_edge_scene(scene_of_two_edges(separation), end_separation)
+    }
+
+    fn sweep_edge_scene(data: Box<crate::data::DataSet>, end_separation: f32) -> f32 {
         let param = collision_param();
         // Safety: the boxed scene outlives every borrow below.
         unsafe {
@@ -5595,6 +5605,43 @@ mod tests {
             // fail here rather than in a scene weeks later.
             assert_eq!(masked[i].min, plain[i].min, "box {i} bounds must match");
             assert_eq!(masked[i].max, plain[i].max, "box {i} bounds must match");
+        }
+    }
+
+    #[test]
+    fn mixed_weld_ccd_is_cyclic_and_keeps_only_true_body_self_exclusions() {
+        use crate::data::{Vec2u, Vec3u};
+        // A rigid vertex is driven through the interior of a shell. This
+        // fixture has no edges, so the face CCD visit alone stops the step.
+        // The old first-vertex shortcut skipped every row starting at a weld.
+        for tri in [[0,1,2], [1,2,0], [2,0,1]] {
+            for members in [[1,0,0], [1,1,0], [1,2,1], [1,1,1]] {
+                let mut data = scene_over_a_dynamic_face(0.5);
+                data.mesh.mesh.face = crate::cvec::CVec::from(
+                    &[Vec3u::new(tri[0], tri[1], tri[2])][..]);
+                let props = data.prop.vertex.as_mut_slice();
+                for j in 0..3 { props[j].pdrd_body_index = members[j]; }
+                props[3].pdrd_body_index = 1;
+                let toi = sweep_scene_over_a_dynamic_face(data, -0.5);
+                if members == [1,1,1] {
+                    assert_eq!(toi, 1.0);
+                } else {
+                    assert!(toi > 0.49 && toi < 0.5, "face={tri:?} owners={members:?} toi={toi}");
+                }
+            }
+        }
+        // Neither endpoint reaches the other edge: only EE can cut this.
+        for edge in [[0,1], [1,0]] {
+            for other in [0,1,2] {
+                let mut data = scene_of_two_edges(0.5);
+                data.mesh.mesh.edge = crate::cvec::CVec::from(
+                    &[Vec2u::new(edge[0],edge[1]), Vec2u::new(2,3)][..]);
+                let props = data.prop.vertex.as_mut_slice();
+                for (p,id) in props.iter_mut().zip([1,other,1,1]) { p.pdrd_body_index=id; }
+                let toi = sweep_edge_scene(data, -0.5);
+                if other == 1 { assert_eq!(toi, 1.0); }
+                else { assert!(toi > 0.49 && toi < 0.5, "edge={edge:?} owner={other} toi={toi}"); }
+            }
         }
     }
 

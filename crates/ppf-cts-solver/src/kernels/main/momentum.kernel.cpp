@@ -125,7 +125,12 @@
             const float weight = pull[j].weight;
             f += weight * (y - position).cast<float>();
             H += weight * Mat3x3f::Identity();
-            pulled = true;
+            if (pull[j].additive_goal && dt > 0.0f) {
+                const float damping_scale = (2.0f * fmath::sqrt(mass) * fmath::sqrt(weight)) / dt;
+                f += damping_scale * ((y - x).cast<float>() - pull[j].goal_step_delta);
+                H += damping_scale * Mat3x3f::Identity();
+            }
+            pulled = !pull[j].additive_goal;
             break;
         }
     }

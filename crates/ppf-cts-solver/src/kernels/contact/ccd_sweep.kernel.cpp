@@ -207,7 +207,7 @@ struct CcdPointFaceVisitor {
         const FaceProp fprop = face_prop[index];
         const VertexProp anchor = vertex_prop[f[0]];
         if (!contact_pair_admitted(pair_side_of_vertex(vprop, vertex_index),
-                                   pair_side_of_face(anchor, fprop, f),
+                                   pair_side_of_face(anchor, fprop, f, vertex_prop),
                                    start_link_index, start_link_offset,
                                    has_start_link)) {
             return false;
@@ -378,8 +378,8 @@ struct CcdEdgeEdgeVisitor {
         const EdgeProp pb = edge_prop[index];
         const VertexProp anchor_a = vertex_prop[e0[0]];
         const VertexProp anchor_b = vertex_prop[e1[0]];
-        if (!contact_pair_admitted(pair_side_of_edge(anchor_a, pa, e0),
-                                   pair_side_of_edge(anchor_b, pb, e1),
+        if (!contact_pair_admitted(pair_side_of_edge(anchor_a, pa, e0, vertex_prop),
+                                   pair_side_of_edge(anchor_b, pb, e1, vertex_prop),
                                    start_link_index, start_link_offset,
                                    has_start_link)) {
             return false;
@@ -566,7 +566,7 @@ struct CcdCollisionPointFaceC2mVisitor {
             return false;
         }
         const VertexProp anchor = vertex_prop[f[0]];
-        if (!collider_pair_admitted(pair_side_of_face(anchor, fprop, f),
+        if (!collider_pair_admitted(pair_side_of_face(anchor, fprop, f, vertex_prop),
                                     pair_side_of_filtered_collision_vertex(collider_vertex_prop[vertex_index].collision_filter,vertex_index),
                                     start_link_index, start_link_offset,
                                     has_start_link)) {
@@ -646,7 +646,7 @@ struct CcdCollisionEdgeEdgeVisitor {
         }
         const Vec2u e1 = collider_edge[index];
         const VertexProp anchor = vertex_prop[e0[0]];
-        if (!collider_pair_admitted(pair_side_of_edge(anchor, dyn, e0),
+        if (!collider_pair_admitted(pair_side_of_edge(anchor, dyn, e0, vertex_prop),
                                     pair_side_of_filtered_collision_edge(collider_vertex_prop[e1[0]].collision_filter,e1),
                                     start_link_index, start_link_offset,
                                     has_start_link)) {
@@ -1021,7 +1021,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const Vec2u e = edge[element];
     const EdgeProp eprop = edge_prop[element];
     const VertexProp anchor = vertex_prop[e[0]];
-    if (collider_intersection_allowed(pair_side_of_edge(anchor, eprop, e))) {
+    if (collider_intersection_allowed(pair_side_of_edge(anchor, eprop, e, vertex_prop))) {
         return;
     }
     const EdgeParam eparam = edge_param[eprop.param_index];

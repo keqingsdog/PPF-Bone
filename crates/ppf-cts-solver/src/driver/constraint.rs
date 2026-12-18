@@ -102,7 +102,10 @@ pub unsafe fn rebuild_pins(view:&SceneView,fix:&[crate::data::FixPair],pull:&[cr
         vertex_props[pin.index as usize].fix_index = i as u32 + 1;
     }
     for (i, pin) in pull.iter().enumerate() {
-        vertex_props[pin.index as usize].pull_index = i as u32 + 1;
+        // The index marks legacy soft-pin collision classification only.
+        if !pin.additive_goal {
+            vertex_props[pin.index as usize].pull_index = i as u32 + 1;
+        }
     }
 
     // Re-borrowed read-only so the element loops below can read the pin state

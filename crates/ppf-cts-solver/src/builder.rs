@@ -791,7 +791,10 @@ pub fn build(
         vertex_prop[pair.index as usize].fix_index = (i + 1) as u32;
     }
     for (i, pair) in constraint.pull.iter().enumerate() {
-        vertex_prop[pair.index as usize].pull_index = (i + 1) as u32;
+        // The index marks legacy soft-pin collision classification only.
+        if !pair.additive_goal {
+            vertex_prop[pair.index as usize].pull_index = (i + 1) as u32;
+        }
     }
 
     // Same latch the face and edge props took above, now per vertex: it is
@@ -1193,6 +1196,7 @@ pub fn build(
             // neighbor keeps weight_sum == 0 and yields None below.
             // One definition, shared with the per-frame animated path.
             let derived = averaged_vertex_param(
+                vertex_prop[j].pdrd_body_index != 0,
                 &mesh.mesh.neighbor.vertex.face[j],
                 &mesh.mesh.neighbor.vertex.edge[j],
                 face_props,
@@ -2268,7 +2272,10 @@ pub(crate) fn area_weighted_face_param(
 /// while the hinges held their build-time stiffness. The averaging functions
 /// are the same ones `build` uses, so the two cannot diverge.
 ///
-/// The averaging is LINEAR in the face params, which is why the caller may
+/// The ordinary averaging is LINEAR in the face params. The fixed Rod
+/// end-cap floor is also respected at each key and between keys (interpolating
+/// two clamped values remains conservative for that constant floor). Thus
+/// the caller may
 /// interpolate these derived tables between keyframes instead of re-deriving
 /// at every step: averaging interpolated faces and interpolating averaged
 /// hinges give the same answer.
@@ -2324,6 +2331,7 @@ pub fn rederive_animated_tables(
             continue;
         }
         if let Some(vparam) = averaged_vertex_param(
+            vprop.pdrd_body_index != 0,
             &mesh.mesh.neighbor.vertex.face[j],
             &mesh.mesh.neighbor.vertex.edge[j],
             face_props,
@@ -2370,7 +2378,9 @@ pub fn rederive_animated_tables(
     (vertex_out, edge_out, hinge_out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn averaged_vertex_param(
+    owned_by_rigid: bool,
     neighbor_faces: &[usize],
     neighbor_edges: &[usize],
     face_props: &[FaceProp],
@@ -2384,6 +2394,7 @@ pub(crate) fn averaged_vertex_param(
     let mut friction_sum = 0.0f32;
     let mut weight_sum = 0.0f32;
 
+    let mut welded_rod_radius = 0.0f32;
     for &fi in neighbor_faces.iter() {
         let face_prop = &face_props[fi];
         let face_param = &face_params[face_prop.param_index as usize];
@@ -2402,6 +2413,14 @@ pub(crate) fn averaged_vertex_param(
             let edge_prop = &edge_props[ei];
             let edge_param = &edge_params[edge_prop.param_index as usize];
             let weight = edge_prop.length;
+            // A rigid attachment is the physical end cap of this Rod. Its
+            // radius must not be diluted by the body's (often zero-thickness)
+            // skin. Otherwise adjacent Rod CCD parks at r0 + r1 while the
+            // point-edge barrier at the attachment is still out of reach.
+            // Preserve the authored averages for all non-rigid endpoints.
+            if owned_by_rigid {
+                welded_rod_radius = welded_rod_radius.max(edge_param.offset);
+            }
             ghat_sum += weight * edge_param.ghat;
             offset_sum += weight * edge_param.offset;
             friction_sum += weight * edge_param.friction;
@@ -2411,7 +2430,11 @@ pub(crate) fn averaged_vertex_param(
 
     (weight_sum > 0.0).then(|| VertexParam {
         ghat: ghat_sum / weight_sum,
-        offset: offset_sum / weight_sum,
+        offset: if owned_by_rigid && welded_rod_radius > 0.0 {
+            (offset_sum / weight_sum).max(welded_rod_radius)
+        } else {
+            offset_sum / weight_sum
+        },
         friction: friction_sum / weight_sum,
     })
 }
@@ -3071,5 +3094,28 @@ mod start_link_tests {
     #[should_panic(expected = "past the")]
     fn a_link_past_both_pools_is_refused() {
         start_link_table(&[0, 9], 2, 2);
+    }
+}
+
+#[cfg(test)]
+mod mixed_weld_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_weld_preserves_rod_end_cap_but_not_on_ordinary_vertices() {
+        let faces = [FaceProp { area: 0.1, ..Default::default() }];
+        let face_material = [FaceParam { ghat: 0.001, offset: 0.0,
+            friction: 0.25, ..Default::default() }];
+        let edges = [EdgeProp { length: 0.1, ..Default::default() }];
+        let edge_material = [EdgeParam { ghat: 0.0001, offset: 0.001,
+            friction: 0.75, ..Default::default() }];
+        let derive = |owned| averaged_vertex_param(owned, &[0], &[0], &faces,
+            &face_material, &edges, &edge_material, 1).unwrap();
+        let ordinary = derive(false);
+        let weld = derive(true);
+        assert!((ordinary.offset - 0.0005).abs() < 1.0e-9);
+        assert_eq!(weld.offset, edge_material[0].offset);
+        assert_eq!(weld.friction, ordinary.friction);
+        assert_eq!(weld.ghat, ordinary.ghat);
     }
 }

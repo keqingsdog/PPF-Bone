@@ -91,7 +91,13 @@ template <class Pull, class TorqueVertex, class TorqueGroup>
             float weight = pull[j].weight;
             gradient += weight * (iterate - position).cast<float>();
             hessian += weight * Mat3x3f::Identity();
-            pulled = true;
+            if (pull[j].additive_goal && dt > 0.0f) {
+                const float damping_scale = (2.0f * fmath::sqrt(mass) * fmath::sqrt(weight)) / dt;
+                gradient += damping_scale *
+                            ((iterate - current).cast<float>() - pull[j].goal_step_delta);
+                hessian += damping_scale * Mat3x3f::Identity();
+            }
+            pulled = !pull[j].additive_goal;
             break;
         }
     }

@@ -1,28 +1,15 @@
-# Fork modification: changed from the upstream baseline.
-# File: blender_manifest.toml
-# Code: Claude Code and Codex
-# Review: Ryoichi Ando (ryoichi.ando@zozo.com)
-# License: Apache v2.0
-
 schema_version = "1.0.0"
 id = "ppf_contact_solver"
-version = "1.0.75"
+version = "1.0.76"
 name = "ZOZO's Contact Solver"
-tagline = "用于物理模拟的接触求解器"
+tagline = "融合五种物理材质、静态锚点与统一缩步的开发版"
 maintainer = "keqingsdog"
 type = "add-on"
-website = "https://github.com/st-tech/ppf-contact-solver"
 blender_version_min = "4.2.0"
-license = [
-  "Apache-2.0",
-]
+license = ["SPDX:Apache-2.0"]
+platforms = ["linux-x64", "windows-x64"]
 
-# Dependency wheels are inserted by wheels/build_package.py for the target ABI.
 # PPF_WHEELS_BUILD_PLACEHOLDER
-platforms = [
-  "macos-arm64",
-  "linux-x64",
-  "linux-arm64",
-  "windows-x64",
-  "windows-arm64",
-]
+
+[permissions]
+files = "Read and write local mesh, solver and cache files"

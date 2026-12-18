@@ -31,6 +31,27 @@ _PIN_WEIGHT_EPS = 1e-4
 _DEFAULT_FIX_WEIGHT_THRESHOLD = 0.5
 
 
+def _apply_static_deformation(pin, vert_frames, solver_fps):
+    """One Static clock and native position target for full or selected rows.
+
+    The first frame is the rest pose. Subsequent deltas compose at the
+    solver's accepted time (including a reduced step); no playback counter.
+    """
+    import numpy as np
+    n_frames = len(vert_frames)
+    times = [k / solver_fps for k in range(n_frames)]
+    for k in range(n_frames - 1):
+        delta = np.ascontiguousarray(
+            vert_frames[k + 1] - vert_frames[k], dtype=np.float64,
+        )
+        pin.move_by(
+            delta,
+            t_start=float(times[k]),
+            t_end=float(times[k + 1]),
+            transition="linear",
+        )
+
+
 @dataclass
 class _SolidPinGroups:
     """The pin groups one SOLID pin holder spans, with each group's pin weight
@@ -367,6 +388,10 @@ class BlenderApp:
                     _u = _cs.get(_key)
                     if _u:
                         stitch_endpoint_uuids.add(_u)
+        self._scene_decoder._mixed_materials = (
+            self._param_decoder._data.get("mixed_mesh_v1", {}) if self._param_decoder else {})
+        self._scene_decoder._mixed_rest_scaling = (
+            self._param_decoder._data.get('scene', {}).get('world-scaling', 1.) if self._param_decoder else 1.)
         self._scene_decoder.populate_objects(
             self._scene,
             verbose=self._verbose,
@@ -492,6 +517,9 @@ class BlenderApp:
         bone_receipt = param_decoder.apply_bones(self._fixed_scene)
         from ._pdrd_object_motion_ import install as install_pdrd_object_motion
         install_pdrd_object_motion(self._fixed_scene, param_decoder._data)
+        if getattr(self._fixed_scene, "_mixed_anchor_rows", None):
+            from ._mixed_scene_ import merge_motion
+            merge_motion(self._fixed_scene, param_decoder._data["scene"].get("world-scaling", 1.))
         self._report_progress(0.94, "Initializing session...")
         self._session = Session(
             self._name,
@@ -775,6 +803,9 @@ class ParamDecoder:
                     print(f"*** name: {obj_name} (uuid={obj_uuid}) ***")
                 obj = scene.select(obj_uuid)
                 obj.param.clear_all()
+                mixed = getattr(obj, "_mixed_mesh", None)
+                if mixed is not None and getattr(mixed, "weight_fields", None):
+                    mixed.weight_times = tuple(anim_times or ())
                 # The add-on group this object is assigned to, which is what
                 # the inter-group intersection allowance compares. Each entry
                 # of the payload is one group, so its position names it.
@@ -1171,6 +1202,10 @@ class ParamDecoder:
             for dyn_name, dyn_obj in scene.object_dict.items():
                 # pin_config keyed by UUID; objects are registered by UUID
                 obj_cfg = self._pin_config.get(dyn_name, {})
+                if hasattr(dyn_obj, "_mixed_participation_ids"):
+                    actual = {int(i) for i, cfg in obj_cfg.items() if cfg.get("participation_pin_v1")}
+                    if actual != dyn_obj._mixed_participation_ids:
+                        raise ValueError("随心配局部软体权重成员已变，请重新传输")
                 if not obj_cfg:
                     continue
                 # Collapse the single all-vertex holder (built by
@@ -1244,6 +1279,12 @@ class ParamDecoder:
         instead, after the intent split.
         """
         holders = list(dyn_obj.pin_list)
+        prefix = getattr(dyn_obj, "_mixed_pin_prefix", None)
+        if prefix is not None:
+            holders = holders[prefix:]
+            allowed = {int(i) for h in holders for i in h.index}
+            if not set(obj_cfg).issubset(allowed):
+                raise ValueError("随心配 Pin 与已传输的网格不符，请重新传输")
         if not holders:
             return
         if any(getattr(h._data, "_blender_pin_indices", None)
@@ -1264,7 +1305,10 @@ class ParamDecoder:
         # Already one-holder-per-group: nothing to do.
         if len(holders) == len(gid_order):
             return
-        dyn_obj.pin_list.clear()
+        if prefix:
+            del dyn_obj.pin_list[prefix:]
+        else:
+            dyn_obj.pin_list.clear()
         for key in gid_order:
             dyn_obj.pin(gid_verts[key])
 
@@ -1926,6 +1970,7 @@ class ParamDecoder:
     def _apply_pin_cfg_entry(self, pin_holder, dyn_name, vi, cfg, obj_cfg,
                              verbose):
         """Apply a single pin-config entry to ``pin_holder``."""
+        import numpy as np
         if "unpin_time" in cfg:
             pin_holder.unpin(cfg["unpin_time"])
             if verbose:
@@ -1938,10 +1983,16 @@ class ParamDecoder:
             # kept as the soft-vs-hard classification marker).
             sp_weights = getattr(pin_holder._data, "_solid_pin_weights", None)
             if sp_weights is not None:
-                import numpy as np
                 pin_holder.pull_per_vertex(
                     float(cfg["pull_strength"]) * np.asarray(sp_weights)
                 )
+        if "participation_pull_v1" in cfg:
+            strengths = np.asarray([obj_cfg[int(i)]["participation_pull_v1"]
+                                    for i in pin_holder.index], dtype=np.float32)
+            if not np.isfinite(strengths).all() or np.any(strengths <= 0.):
+                raise ValueError("局部软体逐点回拉系数必须为有限正数")
+            pin_holder.pull_per_vertex(strengths)
+            pin_holder._data.additive_goal = True
         if "pin_group_id" in cfg:
             pin_holder.set_pin_group_id(cfg["pin_group_id"])
             if verbose:
@@ -3222,6 +3273,7 @@ class SceneDecoder:
                 decoder.populate_objects(scene, verbose=True)
                 fixed_scene = scene.build()
         """
+        self._solid_cap_previews = []
         plan = self._plan_build(progress_callback, ftetwild_by_uuid)
         object_entries = plan["object_entries"]
         canonical_meshes = plan["canonical_meshes"]
@@ -3288,6 +3340,30 @@ class SceneDecoder:
                         F,
                         name,
                     )
+                elif group_type == "MIXED":
+                    from ._mixed_scene_ import prepare
+                    mixed = prepare(obj, getattr(self, "_mixed_materials", {}), solver_fps,
+                                    rest_scaling=getattr(self, '_mixed_rest_scaling', 1.))
+                    if mixed.cap_preview:
+                        if not hasattr(self, "_solid_cap_previews"):
+                            self._solid_cap_previews = []
+                        self._solid_cap_previews.extend(mixed.cap_preview)
+                    _obj = self._populate_shell(
+                        scene, obj_uuid, None, canonical_meshes, canonical_asset_name,
+                        name, mixed.x, mixed.plan.surface[:mixed.shell_count], None, vert, mixed.uv(),
+                    )
+                    mixed.attach(_obj)
+                    # Static holders already carry baked transforms, soft
+                    # plate strengths or carrier-follower motion. They are
+                    # not ordinary pin groups and must survive regrouping.
+                    _obj._mixed_pin_prefix = len(_obj.pin_list)
+                    _obj._mixed_participation_ids = set(obj["mixed_mesh_v1"].get("participation_ids_v1", []))
+                    if "pin" in obj:
+                        reserved = {int(i) for h in _obj.pin_list for i in h.index}
+                        if mixed.plan.body:
+                            reserved.update(mixed.plan.body[0])
+                        if reserved.intersection(obj["pin"]):
+                            raise ValueError(f"{name}: Pin 与 Static 或刚体锚点重复")
                 elif group_type == "SHELL":
                     _obj = self._populate_shell(
                         scene, obj_uuid, mesh_ref, canonical_meshes,
@@ -3729,12 +3805,10 @@ class SceneDecoder:
                     f"'{name}' must be (n_frames, n_verts, 3); got "
                     f"shape {vert_frames.shape}"
                 )
-            n_frames = vert_frames.shape[0]
             n_verts = vert_frames.shape[1]
             # Row i IS frame offset i (no time array on the wire), so the
             # row times derive from the Param fps by construction and this
             # channel cannot desync from the rest of the schedule.
-            times = [k / solver_fps for k in range(n_frames)]
             if n_verts != len(local_vert):
                 raise ValueError(
                     f"static_deform_animation for '{name}': "
@@ -3743,19 +3817,7 @@ class SceneDecoder:
                 )
             _obj, _ = _setup_pin_shell()
             pin = _driven_pin(_obj)
-            # Successive MoveBy segments compose: at t=times[k],
-            # pin pos = local_vert + sum(deltas up to k) = vert_frames[k]
-            # (because the encoder set local_vert == vert_frames[0]).
-            for k in range(n_frames - 1):
-                delta = np.ascontiguousarray(
-                    vert_frames[k + 1] - vert_frames[k], dtype=np.float64,
-                )
-                pin.move_by(
-                    delta,
-                    t_start=float(times[k]),
-                    t_end=float(times[k + 1]),
-                    transition="linear",
-                )
+            _apply_static_deformation(pin, vert_frames, solver_fps)
             return _obj
         # Case 4: rest-pose static (never moves).
         if is_stitch_endpoint or soft_stiffness is not None:

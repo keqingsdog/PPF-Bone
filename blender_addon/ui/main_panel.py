@@ -1058,7 +1058,8 @@ class MAIN_PT_RemotePanel(Panel):
             # `layout.label` draws a multi-line string on a single line with
             # the breaks as glyphs. Show the headline; the Show Console button
             # on the next row opens the full report, one line each.
-            headline = server_error.partition("\n")[0]
+            from ..core.status import build_error_headline
+            headline = build_error_headline(server_error)
             layout.label(text=iface_("Remote: {error}").format(error=headline), icon="ERROR")
 
         row = layout.row()

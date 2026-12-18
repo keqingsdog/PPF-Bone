@@ -9,6 +9,12 @@ import bpy  # pyright: ignore
 from mathutils import Vector  # pyright: ignore
 
 
+def show_mixed_violations(context):
+    space = context.space_data
+    return bool(space and space.type == "VIEW_3D" and space.shading.type == "SOLID"
+                and space.overlay.show_overlays)
+
+
 def draw_overlay_labels(overlay_cache):
     """Draw text labels for direction previews, operations, and velocity (POST_PIXEL handler)."""
     context = bpy.context
@@ -17,6 +23,8 @@ def draw_overlay_labels(overlay_cache):
     vel_labels = overlay_cache.get("velocity_labels", [])
     violation_labels = (overlay_cache.get("violation_labels", [])
                         + overlay_cache.get("exemption_labels", []))
+    if show_mixed_violations(context):
+        violation_labels += overlay_cache.get("mixed_violation_labels", [])
     if not dir_labels and not op_labels and not vel_labels and not violation_labels:
         return
 

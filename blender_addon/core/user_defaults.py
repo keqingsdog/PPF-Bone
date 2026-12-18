@@ -105,7 +105,7 @@ def preference_changed(prefs, context):
 @persistent
 def _defaults_load_post(_unused):
     _seen_scenes.clear()
-    _initialize_new_scenes(legacy_loaded=True)
+    _initialize_new_scenes(legacy_loaded=bool(bpy.data.filepath))
 
 
 def _initialize_new_scenes(legacy_loaded=False):

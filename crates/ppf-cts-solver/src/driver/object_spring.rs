@@ -252,6 +252,16 @@ impl Springs {
         !self.tracks.is_empty()
     }
 
+    /// A prescribed carrier or drive can change slope inside the step. It
+    /// participates in the same scene clock as hard animation and pins.
+    pub(super) fn next_key_after(&self, start: f64) -> Option<f64> {
+        self.tracks.iter().flat_map(|track| {
+            let key = track.keys.get(track.keys.partition_point(|k| k.time_s <= start));
+            [key.map(|k| k.time_s), track.reference_frames.as_ref()
+                .and_then(|t| t.next_key_after(start))]
+        }).flatten().min_by(f64::total_cmp)
+    }
+
     pub(super) fn angular_active(&self) -> bool {
         self.tracks.iter().any(Track::angular_active)
     }
@@ -382,12 +392,14 @@ impl Springs {
         Ok(())
     }
 
-    pub(super) fn apply(
+    // The f64 endpoint belongs to the common scene plan. Do not reconstruct
+    // it from a rounded duration, especially at a moving reference key.
+    pub(super) fn apply_through(
         &self,
         combined: &mut [f32],
         x: &[f32],
         time: f64,
-        clock_dt: f64,
+        end_s: f64,
         dt: f64,
         previous_dt: f64,
     ) -> FatalResult<()> {
@@ -407,7 +419,7 @@ impl Springs {
                 (
                     start,
                     start,
-                    Some(track.carry(initial, frames.sample(time + clock_dt), initial.rotation)),
+                    Some(track.carry(initial, frames.sample(end_s), initial.rotation)),
                 )
             } else if let Some(carrier) = &track.material_carrier {
                 let initial = carrier.reference.first();
@@ -463,7 +475,7 @@ impl Springs {
             };
 
             let start = track.sample(time);
-            let end = track.sample(time + clock_dt);
+            let end = track.sample(end_s);
             let (angle_error, angular_rate, world_to_euler) = if track.angular_active() {
                 let current = track.actual_angles(delta, reference, track.accepted_angles[0])?;
                 let previous = track.accepted_angles[1];
@@ -721,7 +733,7 @@ mod tests {
         let torque = |time, dt| {
             let mut field = [0.; 24];
             springs
-                .apply(&mut field, &rest_pose, time, dt, dt, 0.02)
+                .apply_through(&mut field, &rest_pose, time, time + dt, dt, 0.02)
                 .unwrap();
             (0..4)
                 .map(|i| position(&rest_pose, i).cross(&position(&field, i)).z)
@@ -788,7 +800,7 @@ mod tests {
         let mut applied = [[0.; 24]; 2];
         for (drive, field) in [&mut springs, &mut restored].into_iter().zip(&mut applied) {
             drive.prepare(&current, &previous).unwrap();
-            drive.apply(field, &current, 5., 0.02, 0.02, 0.02).unwrap();
+            drive.apply_through(field, &current, 5., 5.02, 0.02, 0.02).unwrap();
         }
         assert_eq!(applied[0], applied[1]);
     }
@@ -921,7 +933,7 @@ mod tests {
         let mut field = [0.; 24];
         springs.prepare(&current, &initial).unwrap();
         springs
-            .apply(&mut field, &current, 1., 0.02, 0.02, 0.02)
+            .apply_through(&mut field, &current, 1., 1.02, 0.02, 0.02)
             .unwrap();
         assert!(field.iter().all(|a| a.abs() < 1e-10));
 
@@ -930,7 +942,7 @@ mod tests {
         let current = placement(&rest, offset + V3::y(), moved_ref, spin);
         springs.prepare(&current, &current).unwrap();
         springs
-            .apply(&mut field, &current, 1., 0.02, 0.02, 0.02)
+            .apply_through(&mut field, &current, 1., 1.02, 0.02, 0.02)
             .unwrap();
         assert!(
             field[..12]
@@ -959,7 +971,7 @@ mod tests {
         springs.prepare(&current, &initial).unwrap();
         let mut field = [0.; 24];
         springs
-            .apply(&mut field, &current, 1., 0.02, 0.02, 0.02)
+            .apply_through(&mut field, &current, 1., 1.02, 0.02, 0.02)
             .unwrap();
         assert!(field.iter().all(|a| a.abs() < 1e-6));
     }
@@ -989,12 +1001,12 @@ mod tests {
         springs.prepare(&initial, &initial).unwrap();
         let mut field = [0.; 24];
         springs
-            .apply(&mut field, &initial, 0., 0.1, 0.1, 0.1)
+            .apply_through(&mut field, &initial, 0., 0.1, 0.1, 0.1)
             .unwrap();
         assert!(field.iter().all(|a| a.abs() < 1e-10));
 
         springs
-            .apply(&mut field, &initial, 1., 0.1, 0.1, 0.1)
+            .apply_through(&mut field, &initial, 1., 1.1, 0.1, 0.1)
             .unwrap();
         let a = |i| position(&field, i);
         let force = (0..4).map(a).sum::<V3>();
@@ -1026,7 +1038,7 @@ mod tests {
         let evaluate = |dt| {
             let mut field = [0.; 24];
             springs
-                .apply(&mut field, &current, 0.25, dt, dt, 0.15)
+                .apply_through(&mut field, &current, 0.25, 0.25 + dt, dt, 0.15)
                 .unwrap();
             field
         };
@@ -1062,7 +1074,7 @@ mod tests {
             let native_dt = 0.2;
             let mut field = [0.; 24];
             springs
-                .apply(&mut field, &initial, time, clock_dt, native_dt, 0.12)
+                .apply_through(&mut field, &initial, time, time + clock_dt, native_dt, 0.12)
                 .unwrap();
             assert_eq!(field[12..], [0.; 12]);
             field[0]
@@ -1117,14 +1129,14 @@ mod tests {
         springs.prepare(&carried, &initial).unwrap();
         let mut field = [0.; 24];
         springs
-            .apply(&mut field, &carried, 1., 0.02, 0.02, 0.02)
+            .apply_through(&mut field, &carried, 1., 1.02, 0.02, 0.02)
             .unwrap();
         assert!(field.iter().all(|a| a.abs() < 1e-10));
 
         let off_axis = placement(&rest, offset + V3::x(), moved_ref, spin);
         springs.prepare(&off_axis, &off_axis).unwrap();
         springs
-            .apply(&mut field, &off_axis, 1., 0.02, 0.02, 0.02)
+            .apply_through(&mut field, &off_axis, 1., 1.02, 0.02, 0.02)
             .unwrap();
         assert!(
             field[..12]

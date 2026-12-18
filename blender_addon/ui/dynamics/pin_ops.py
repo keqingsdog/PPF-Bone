@@ -22,6 +22,14 @@ from ..state import iterate_active_object_groups
 from .utils import get_group_from_index
 
 
+def _check_mixed_name(group, vg_name):
+    if group.object_type == "MIXED":
+        from ...mixed_mesh.slot_data import POINT_GROUPS
+        from ...mixed_mesh.drivers import NAMES
+        if vg_name in (*POINT_GROUPS.values(), *NAMES):
+            raise PinReferenceError(f"{vg_name} 是旧版约束组，请在顶点组中编辑或另选 Pin 名称")
+
+
 def pin_already_exists(group, obj_uuid: str, vg_name: str) -> bool:
     """Return True when *group* already holds a pin for (obj_uuid, vg_name).
 
@@ -134,6 +142,7 @@ class OBJECT_OT_CreatePinVertexGroup(Operator):
             return {"CANCELLED"}
 
         try:
+            _check_mixed_name(group, name)
             validate_pin_name_for_write(obj, name)
             validate_stored_pin_items(group.pin_vertex_groups)
             from ...core.uuid_registry import get_object_by_uuid
@@ -206,6 +215,8 @@ class OBJECT_OT_CreatePinVertexGroup(Operator):
             item.name = identifier
             item.object_uuid = obj_uuid
             item.vg_hash = new_hash
+            if group.object_type == "MIXED":
+                group.pin_vertex_groups_index = len(group.pin_vertex_groups) - 1
 
         bpy.ops.object.mode_set(mode="EDIT")
         apply_object_overlays()
@@ -247,6 +258,7 @@ class OBJECT_OT_AddPinVertexGroup(Operator):
         obj, vg_name = selected
 
         try:
+            _check_mixed_name(group, vg_name)
             validate_pin_name_for_write(obj, vg_name)
         except PinReferenceError as exc:
             self.report({"ERROR"}, str(exc))
@@ -267,6 +279,8 @@ class OBJECT_OT_AddPinVertexGroup(Operator):
             item.object_uuid = resolved_uuid
             if vg_name:
                 item.vg_hash = str(compute_vg_hash(obj, vg_name))
+            if group.object_type == "MIXED":
+                group.pin_vertex_groups_index = len(group.pin_vertex_groups) - 1
 
         apply_object_overlays()
         return {"FINISHED"}
@@ -388,6 +402,8 @@ class OBJECT_OT_RenamePinVertexGroup(Operator):
             if plan is None:
                 raise PinReferenceError("Cannot resolve Pin owner")
             planned_obj, _, planned_old, _ = plan
+            _check_mixed_name(group, new_vg)
+            _check_mixed_name(group, planned_old)
             validate_pin_name_for_write(planned_obj, new_vg)
             if new_vg != planned_old:
                 exists = (planned_obj.vertex_groups.get(new_vg) is not None

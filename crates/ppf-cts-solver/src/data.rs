@@ -403,9 +403,8 @@ pub struct VertexProp {
     /// Source-object identity, the only thing that separates a SELF-
     /// intersection from an INTER-OBJECT one. `param_index` cannot serve:
     /// identical materials deduplicate to one entry, so two objects share it.
-    /// Read off an element's FIRST vertex, the convention `pdrd_body_index`
-    /// and `collider` already use, which holds because a vertex belongs to
-    /// exactly one object and therefore so does every element built on it.
+    /// Object policy, unlike PDRD ownership, is constant across an element.
+    /// Each vertex belongs to exactly one source object.
     /// `NO_OBJECT_INDEX` when the session directory carries no
     /// `object_vert.bin`. Field order must mirror `VertexProp` in
     /// `data_records.hpp` (repr(C) ABI).
@@ -781,8 +780,10 @@ unsafe impl ppf_cts_compute::Pod for FixPair {}
 #[derive(Serialize, Deserialize, Clone, Copy, Default)]
 pub struct PullPair {
     pub position: Vec3f,
+    pub goal_step_delta: Vec3f,
     pub weight: f32,
     pub index: u32,
+    pub additive_goal: bool,
     /// See `FixPair::allow_intersection`. A pull pin holds its vertex only to
     /// the extent of its own force, so an intersection under one is often not
     /// something the pin is responsible for; that is the case issue #138

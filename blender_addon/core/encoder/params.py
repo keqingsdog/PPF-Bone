@@ -475,6 +475,13 @@ def _encode_group_params(context, groups, state, fps, start_frame):
         objects = [assigned.name for assigned in group.assigned_objects if assigned.included]
         object_uuids = [assigned.uuid for assigned in group.assigned_objects if assigned.included]
         active_entries = {
+            "MIXED": [
+                "friction", "contact-gap", "contact-offset", "velocity",
+                "velocity-schedule", "collision-windows", "deformation-damping",
+                "allow-self-intersection", "allow-inter-object-intersection",
+                "allow-inter-group-intersection", "allow-existing-intersection",
+                "force-field-weight", "angular-velocity-schedule", "angular-velocity-world-schedule",
+            ],
             "SOLID": [
                 "density",
                 "young-mod",
@@ -1155,6 +1162,12 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         )
         scene_params = _encode_scene_params(context, state, fps)
         group_params = _encode_group_params(context, groups, state, fps, start_frame)
+        mixed = {}
+        if any(group.object_type == "MIXED" for group in groups):
+            from ...mixed_mesh.scene_transport import encode_materials
+            mixed = encode_materials(groups, state.world_scaling, context=context,
+                                     fps=fps, start_frame=start_frame)
+
         from . import captured_pdrd_motion, pdrd_animation, pdrd_reference
         from .bones import (finish_transport_bones, has_sampled_bone_motion, prepare_transport_bones,
                             sample_prepared_bones_steps, sample_transport_bone_frame)
@@ -1247,6 +1260,9 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         anim_times, anim_by_group = encode_param_anim(
             state, groups, fps, start_frame, int(state.frame_count), map_schedules
         )
+        if mixed:
+            from ...mixed_mesh.slot_weights import merge_times
+            anim_times, anim_by_group = merge_times(mixed, anim_times, anim_by_group)
         ic = _encode_invisible_colliders(state, fps, start_frame)
         force_field = _encode_force_field(
             context, groups, state, start_frame, int(state.frame_count), fps
@@ -1308,6 +1324,8 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
             if series:
                 params_dict["material-maps"] = series
 
+    if mixed:
+        result["mixed_mesh_v1"] = mixed
     if ic:
         result["invisible_colliders"] = ic
     if collision_data is not None:

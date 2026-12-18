@@ -1,0 +1,22 @@
+[count]
+vert = 5
+rod = 0
+tri = 6
+tet = 1
+static_vert = 0
+static_tri = 0
+pin_block = 0
+display_pin_block = 0
+wall = 0
+sphere = 0
+stitch = 0
+rod_vert_start = 0
+rod_vert_end = 0
+shell_vert_start = 0
+shell_vert_end = 0
+rod_count = 0
+shell_count = 0
+has_rest_vert = false
+has_rest_vert_anim = false
+rest_vert_anim_frames = 0
+has_bend_rest_vert = false

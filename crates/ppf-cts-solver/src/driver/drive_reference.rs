@@ -59,6 +59,7 @@ impl MaterialReference {
 /// Authored native-world poses on the immutable physical clock.
 pub(super) struct ReferenceTrack {
     samples: Vec<(f64, ReferencePose)>,
+    pin_interpolation: bool,
 }
 
 impl ReferenceTrack {
@@ -91,7 +92,13 @@ impl ReferenceTrack {
                 },
             ));
         }
-        Ok(Some(Self { samples }))
+        Ok(Some(Self { samples, pin_interpolation: false }))
+    }
+
+    /// A Static plate and its attached PDRD anchor must share the
+    /// TransformKeyframes quaternion path even at intermediate substeps.
+    pub fn use_pin_interpolation(&mut self) {
+        self.pin_interpolation = true;
     }
 
     pub fn first(&self) -> ReferencePose {
@@ -123,8 +130,48 @@ impl ReferenceTrack {
         let u = (time_s - left_time) / (right_time - left_time);
         ReferencePose {
             origin: (1.0 - u) * left.origin + u * right.origin,
-            rotation: left.rotation.slerp(&right.rotation, u),
+            rotation: if self.pin_interpolation {
+                let xyzw = |p: ReferencePose| {
+                    let q = p.rotation.quaternion();
+                    [q.w, q.i, q.j, q.k]
+                };
+                let [w,x,y,z] = ppf_cts_core::datamodel::quat::slerp(xyzw(left),xyzw(right),u);
+                UnitQuaternion::new_normalize(Quaternion::new(w,x,y,z))
+            } else {
+                left.rotation.slerp(&right.rotation, u)
+            },
         }
+    }
+}
+
+/// Output-only view of an already validated Static reference. Its motion
+/// uses the same pin interpolation as the accepted constraint, not nlerp
+/// over a frame or an independent clock.
+pub(crate) struct DisplayAnchor {
+    pub body: u32,
+    pub pivot: usize,
+    track: ReferenceTrack,
+}
+
+impl DisplayAnchor {
+    pub(crate) fn bind(
+        motion: &[crate::object_motion_wire::ObjectMotionBody],
+    ) -> Result<Vec<Self>, String> {
+        let mut anchors = Vec::new();
+        for body in motion {
+            let Some(spec) = &body.mixed_static_anchors else { continue };
+            let pivot = *spec.vertex_ids.first().ok_or("missing Static pivot")? as usize;
+            let mut track = ReferenceTrack::new(&body.reference_frames)?
+                .ok_or("missing Static display reference")?;
+            track.use_pin_interpolation();
+            anchors.push(Self { body: body.runtime_body_index, pivot, track });
+        }
+        Ok(anchors)
+    }
+
+    pub(crate) fn pose(&self, time_s: f64) -> (Vector3<f64>, UnitQuaternion<f64>) {
+        let pose = self.track.sample(time_s);
+        (pose.origin, pose.rotation)
     }
 }
 

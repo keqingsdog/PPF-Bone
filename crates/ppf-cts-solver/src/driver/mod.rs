@@ -301,7 +301,12 @@ mod hard;
 mod hard_snapshot;
 mod roots;
 mod object_motion;
+pub(crate) use object_motion::{preflight_mixed_anchors, preflight_object_drive_resume};
+mod control_plan;
+#[cfg(all(test, feature="cpu"))]
+pub(crate) mod controlled_retry_test;
 mod drive_reference;
+pub(crate) use drive_reference::DisplayAnchor;
 mod object_force;
 mod object_spring;
 mod object_motion_chart;
@@ -1130,6 +1135,13 @@ pub(crate) unsafe fn advance_static_inputs(
 /// CPU and a currently audited rollback state can produce a new fallback
 /// token; all other target/scene routes retain their existing behavior.
 fn ordinary_retry_state_supported(
+    state: &state::SolverState, playback: f32, fix_xz: f32, has_translation_locks: bool,
+) -> bool {
+    !state.object_motion.active() && !state.object_force.active()
+        && cpu_retry_state_supported(state, playback, fix_xz, has_translation_locks)
+}
+
+fn cpu_retry_state_supported(
     state: &state::SolverState,
     playback: f32,
     fix_xz: f32,
@@ -1141,7 +1153,6 @@ fn ordinary_retry_state_supported(
         && state.roots.transaction.is_none() && state.fem_roots.runtime.is_none()
         && !state.joints.active() && !state.joints.has_control()
         && !state.joints.curves.active() && !state.joints.soft.active()
-        && !state.object_motion.active() && !state.object_force.active()
         && !state.plastic.any() && state.plane_friction.is_none() && state.sizes.grains == 0
         && !state.factor_tet.uses_assembled()
         && !ordinary_retry_has_experimental_solver_state()
@@ -1175,6 +1186,8 @@ struct OrdinaryBoundary {
     rotation: String,
     friction: String,
     fixed: String,
+    controlled_history: String,
+    grain_omega: String,
 }
 
 impl OrdinaryBoundary {
@@ -1201,11 +1214,35 @@ impl OrdinaryBoundary {
         // writable handle on a ReadbackBuffer would falsely stale its mirror.
         state.positions.download(device)?;
         state.positions_prev.download(device)?;
+        // FixPair ends in two bools. Hash every device field, not the
+        // trailing C padding (uninitialized at independent host uploads).
+        use crate::data::FixPair;
+        let stride = std::mem::size_of::<FixPair>();
+        let payload = std::mem::offset_of!(FixPair, allow_intersection) + std::mem::size_of::<bool>();
+        let mut rows = vec![0; state.fix.len().checked_mul(stride)
+            .ok_or_else(|| Fatal::invariant("ORDINARY_RETRY_AUDIT: fix size overflow"))?];
+        if !rows.is_empty() { device.read(state.fix.handle(), 0, &mut rows)?; }
+        for row in rows.chunks_exact_mut(stride) { row[payload..].fill(0); }
         let friction = state.mesh_friction.as_ref().filter(|memory| memory.has_accepted_slip())
             .map(|memory| memory.snapshot(device)).transpose()?;
         let friction = bincode::serialize(&friction)
             .map_err(|e| Fatal::invariant(format!("ORDINARY_RETRY_AUDIT: {e}")))?;
+        // Root history excludes the monotonically increasing attempt
+        // nonce but includes its committed clock, handoff epoch and cursor.
+        let root_history = state.roots.transaction.as_ref()
+            .map(|tx| tx.accepted_boundary_history()).transpose()
+            .map_err(|e| Fatal::invariant(format!("ORDINARY_RETRY_AUDIT: {e}")))?;
+        let controlled_history = bincode::serialize(&(
+            root_history, state.fem_roots.accepted_steps,
+            state.mesh_friction.as_ref().and_then(|memory| memory.record_schedule()),
+            state.object_motion.accepted_euler(),
+            state.object_force.springs.snapshot_angles(),
+            state.plane_friction.as_ref().map(|memory| &memory.accepted),
+            state.restoring_commit_count, state.restoring_commit_time,
+        )).map_err(|e| Fatal::invariant(format!("ORDINARY_RETRY_AUDIT: {e}")))?;
         Ok(Self {
+            controlled_history: digest(&controlled_history),
+            grain_omega: read::<f32>(device, state.grain_omega.handle(), state.grain_omega.len())?,
             current: position_bits(state.positions.host()),
             previous: position_bits(state.positions_prev.host()),
             rigid: read::<crate::data::PdrdRigidState>(device, state.rigid_state.handle(), state.rigid_state.len())?,
@@ -1215,15 +1252,29 @@ impl OrdinaryBoundary {
                 "unseeded".to_owned()
             },
             friction: digest(&friction),
-            fixed: read::<crate::data::FixPair>(device, state.fix.handle(), state.fix.len())?,
+            fixed: digest(&rows),
         })
     }
 
     fn emit(&self, verdict: &str, start_bits: u64, requested: f32, clock: (u64, u32, u32)) {
-        ::log::info!("ORDINARY_RETRY_AUDIT: verdict={verdict} start_bits={start_bits:016x} requested={requested:.9e} end_bits={:016x} time_f32_bits={:08x} prev_dt_bits={:08x} current={} previous={} rigid={} rotation={} friction={} fixed={}",
+        ::log::info!("ORDINARY_RETRY_AUDIT: verdict={verdict} start_bits={start_bits:016x} requested={requested:.9e} end_bits={:016x} time_f32_bits={:08x} prev_dt_bits={:08x} current={} previous={} rigid={} rotation={} friction={} fixed={} controlled_history={} grain_omega={}",
             clock.0, clock.1, clock.2, self.current, self.previous, self.rigid,
-            self.rotation, self.friction, self.fixed);
+            self.rotation, self.friction, self.fixed, self.controlled_history, self.grain_omega);
     }
+}
+
+/// Check the live native program, not just the CLI sidecar flag. Driven
+/// retries need a prepared plan even when the scene has no animated pins.
+pub(crate) fn controlled_retry_scope(
+    playback: f32, fix_xz: f32, has_translation_locks: bool,
+) -> FatalResult<Option<bool>> {
+    let guard = SOLVER.lock().map_err(|_| Fatal::invariant("CONTROL_PLAN: solver lock poisoned"))?;
+    let state = guard.as_ref().ok_or_else(|| Fatal::invariant("CONTROL_PLAN: no live state"))?;
+    if !control_plan::driven(state) { return Ok(None); }
+    if state.object_motion.active() && (playback != 1.0 || fix_xz != 0.0) {
+        return Err(Fatal::invariant("PDRD_OBJECT_ANIMATION: playback or fix-xz conflicts with channel animation"));
+    }
+    Ok(Some(cpu_retry_state_supported(state, playback, fix_xz, has_translation_locks)))
 }
 
 pub(crate) fn ordinary_retry_scope(
@@ -1318,16 +1369,17 @@ static NEXT_ADAPTIVE_RETRY_TOKEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Debug)]
-pub(super) struct HostRetryPending { token:u64, dataset:usize, start_bits:u64, failed_h_bits:u32, requires_prepared:bool, swing_route:bool, newton_root_route:bool, root_generation:Option<u64>, material_generation:Option<(Option<u64>,Option<u64>)> }
+pub(super) struct HostRetryPending { token:u64, dataset:usize, start_bits:u64, failed_h_bits:u32, requires_prepared:bool, kinematics_route:bool, swing_route:bool, newton_root_route:bool, root_generation:Option<u64>, material_generation:Option<(Option<u64>,Option<u64>)> }
 #[derive(Clone,Copy)]
-pub(crate) struct HostPreparedPlan {dataset:usize,start_bits:u64,continuation:u64,requested_bits:u32,newton_root:bool,plan:crate::joint_root_motion_state::NativeStep}
+pub(crate) struct HostPreparedPlan {dataset:usize,start_bits:u64,continuation:u64,requested_bits:u32,newton_root:bool,controlled:bool,scene_event:Option<f64>,plan:crate::joint_root_motion_state::NativeStep}
 impl HostPreparedPlan {pub fn end_s(&self)->f64{self.plan.end_s} pub fn integration_h(&self)->f32{self.plan.integration_dt_s}}
 pub(crate) enum HostAdvanceOutcome {
     KinematicsShortened{actual_h:f32,continuation:u64},
     Accepted(StepResult),
     Refused(StepResult),
     PcgCap{result:StepResult,continuation:u64,failed_dt:f32},
-    OrdinaryRetry{result:StepResult,continuation:u64},
+    OrdinaryRetry{result:StepResult,continuation:u64,failed_dt:f32},
+    PrescribedRejected{refusal:step::PrescribedRefusal,continuation:u64},
     FemMaterialRejected{refusal:step::FemHostRefusal,continuation:u64},
     SwingSampleRejected{refusal:step::SwingHostRefusal,continuation:u64},
     ChartPathRejected{refusal:step::ChartHostRefusal,continuation:u64},
@@ -1448,7 +1500,7 @@ pub(crate) unsafe fn prepare_initial_newton_root_plan(requested_h:f32)->Result<H
     let plan=state.fem_roots.plan(start,requested_h,root)?;
     if plan.start_s.to_bits()!=start.to_bits() || !plan.end_s.is_finite() || plan.end_s<=start
         || !plan.integration_dt_s.is_finite() || plan.integration_dt_s<=0. {return Err(Fatal::invariant("HOST_NEWTON_PLAN: invalid endpoint"));}
-    Ok(HostPreparedPlan{dataset:dataset as usize,start_bits:start.to_bits(),continuation:0,requested_bits:requested_h.to_bits(),newton_root:true,plan})
+    Ok(HostPreparedPlan{dataset:dataset as usize,start_bits:start.to_bits(),continuation:0,requested_bits:requested_h.to_bits(),newton_root:true,controlled:false,scene_event:None,plan})
 }
 pub(crate) unsafe fn prepare_host_plan(continuation:u64,requested_h:f32)->Result<HostPreparedPlan,Fatal>{
     let live=SCENE.lock().ok().and_then(|slot|slot.as_ref().map(|s|(s.is_live(),s.dataset,s.param)));
@@ -1470,7 +1522,7 @@ pub(crate) unsafe fn prepare_host_plan(continuation:u64,requested_h:f32)->Result
         !plan.integration_dt_s.is_finite() || plan.integration_dt_s<=0. {
         return Err(Fatal::invariant("HOST_RETRY_PLAN: invalid planned endpoint"));
     }
-    Ok(HostPreparedPlan{dataset:dataset as usize,start_bits:start.to_bits(),continuation,requested_bits:requested_h.to_bits(),newton_root:pending.newton_root_route,plan})
+    Ok(HostPreparedPlan{dataset:dataset as usize,start_bits:start.to_bits(),continuation,requested_bits:requested_h.to_bits(),newton_root:pending.newton_root_route,controlled:false,scene_event:None,plan})
 }
 pub(crate) unsafe fn advance_host(continuation:u64,budget:u32,allow_cg:bool,allow_fem:bool,prepared:Option<HostPreparedPlan>)->Result<HostAdvanceOutcome,Fatal>{
     advance_host_impl(continuation,budget,allow_cg,allow_fem,false,prepared,false,None)
@@ -1483,26 +1535,54 @@ pub(crate) fn host_kinematics_retry_scope(playback:f32)->Result<bool,Fatal> {
     let state=guard.as_ref().ok_or_else(||Fatal::invariant("KINEMATICS_SCOPE: no live state"))?;
     Ok(playback.is_finite() && playback > 0.0 && !state.hard.active()
         && state.roots.transaction.is_none() && state.fem_roots.runtime.is_none())
-}pub(crate) unsafe fn prepare_kinematics_plan(continuation:u64, requested_h:f32, next_event:Option<f64>)->Result<HostPreparedPlan,Fatal> {
-    let live=SCENE.lock().ok().and_then(|slot|slot.as_ref().map(|s|(s.is_live(),s.dataset,s.param)));
-    let Some((true,dataset,param))=live else{return Err(Fatal::invariant("KINEMATICS_PLAN: no live scene"));};
-    let state=SOLVER.lock().map_err(|_|Fatal::invariant("KINEMATICS_PLAN: solver lock poisoned"))?;
-    let state=state.as_ref().ok_or_else(||Fatal::invariant("KINEMATICS_PLAN: no live state"))?;
-    if !(*param).playback.is_finite() || (*param).playback <= 0.0 || state.hard.active() || state.roots.transaction.is_some() || state.fem_roots.runtime.is_some() {
-        return Err(Fatal::invariant("KINEMATICS_PLAN: combined hard/root/FEM control or invalid playback requires additional support"));
-    }
-    let start=(*param).time;
-    let plan=crate::joint_root_motion_state::native_step_before_scene_boundary(start,requested_h,next_event,(*param).playback)
-        .map_err(|e|Fatal::invariant(format!("KINEMATICS_PLAN: {e:?}")))?;
-    Ok(HostPreparedPlan{dataset:dataset as usize,start_bits:start.to_bits(),continuation,requested_bits:requested_h.to_bits(),newton_root:false,plan})
 }
+
+pub(crate) unsafe fn prepare_kinematics_plan(
+    continuation: u64, requested_h: f32, next_event: Option<f64>,
+) -> Result<HostPreparedPlan, Fatal> {
+    let live = SCENE.lock().ok().and_then(|slot| slot.as_ref().map(|s| (s.is_live(), s.dataset, s.param)));
+    let Some((true, dataset, param)) = live else {return Err(Fatal::invariant("KINEMATICS_PLAN: no live scene"));};
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("KINEMATICS_PLAN: solver lock poisoned"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("KINEMATICS_PLAN: no live state"))?;
+    let controlled = control_plan::driven(state);
+    let start = (*param).time;
+    if !(*param).playback.is_finite() || (*param).playback <= 0.0 || state.hard.active()
+        || (!controlled && (state.roots.transaction.is_some() || state.fem_roots.runtime.is_some()))
+        || requested_h.to_bits() != (*param).dt.to_bits() || !requested_h.is_finite() || requested_h <= 0.0
+        || state.roots.retry_request().is_some() || state.adaptive_retry_token != 0
+    {
+        return Err(Fatal::invariant("KINEMATICS_PLAN: incompatible controller, stale duration or invalid playback"));
+    }
+    // Validate before touching the seed or emitting new host input.
+    match (&state.host_retry_pending, continuation) {
+        (None, 0) => {
+            if controlled {
+                // A release/takeover at this accepted start can change the
+                // next root boundary. Apply it once, before ANY sampling.
+                with_device(|device| roots::control_boundary(device, &*dataset, state, param))?;
+            }
+        }
+        (Some(p), token) if token != 0 && p.token == token && p.dataset == dataset as usize
+            && p.start_bits == start.to_bits() && requested_h < f32::from_bits(p.failed_h_bits)
+            && (!controlled || p.root_generation == state.roots.transaction.as_ref().map(|r| r.hard_epoch().0))
+            && p.material_generation.is_none_or(|g| g == (
+                state.joints.accepted_material_spin().map(|x| x.generation),
+                state.joints.soft.accepted_material_spin().map(|x| x.generation),
+            )) => {}
+        _ => return Err(Fatal::invariant("KINEMATICS_PLAN: continuation, scope, clock or h mismatch")),
+    }
+    let plan = control_plan::plan(state, start, requested_h, (*param).playback, next_event)?;
+    Ok(HostPreparedPlan {dataset:dataset as usize, start_bits:start.to_bits(), continuation,
+        requested_bits:requested_h.to_bits(), newton_root:false, controlled, scene_event:next_event, plan})
+}
+
 pub(crate) unsafe fn advance_host_kinematics(
     continuation: u64, budget: u32, allow_cg: bool, prepared: Option<HostPreparedPlan>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
 ) -> Result<HostAdvanceOutcome, Fatal> {
     advance_host_impl(continuation,budget,allow_cg,false,false,prepared,true,affine_pins)
 }
-unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:bool,allow_swing:bool,prepared:Option<HostPreparedPlan>,allow_kinematics:bool,
+pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:bool,allow_swing:bool,prepared:Option<HostPreparedPlan>,allow_kinematics:bool,
     affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>)->Result<HostAdvanceOutcome,Fatal>{
     let live=SCENE.lock().ok().and_then(|slot|slot.as_ref().map(|s|(s.is_live(),s.dataset,s.param)));
     let Some((true,dataset,param))=live else{return Err(Fatal::invariant("HOST_RETRY: no live scene"));};
@@ -1518,21 +1598,59 @@ unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:
     }else{
         let pending=state.host_retry_pending.as_ref().ok_or_else(||Fatal::invariant("HOST_RETRY: missing continuation"))?;
         if pending.token!=continuation || pending.dataset!=dataset as usize || pending.start_bits!=start.to_bits() ||
-            !h.is_finite() || h<=0. || h>=f32::from_bits(pending.failed_h_bits) || pending.swing_route!=allow_swing || (pending.newton_root_route && (!newton_root_scope(state,(*param).playback) || pending.root_generation!=state.roots.transaction.as_ref().map(|r|r.hard_epoch().0) || pending.material_generation!=Some((state.joints.accepted_material_spin().map(|x|x.generation),state.joints.soft.accepted_material_spin().map(|x|x.generation))))) || (pending.requires_prepared && prepared.is_none()) {
+            !h.is_finite() || h<=0. || h>=f32::from_bits(pending.failed_h_bits) || pending.kinematics_route!=allow_kinematics || pending.swing_route!=allow_swing || (pending.newton_root_route && (!newton_root_scope(state,(*param).playback) || pending.root_generation!=state.roots.transaction.as_ref().map(|r|r.hard_epoch().0) || pending.material_generation!=Some((state.joints.accepted_material_spin().map(|x|x.generation),state.joints.soft.accepted_material_spin().map(|x|x.generation))))) || (pending.requires_prepared && prepared.is_none()) {
             return Err(Fatal::invariant("HOST_RETRY: continuation, scene, clock or h mismatch"));
         }
     }
     if let Some(plan)=prepared {
         if plan.dataset!=dataset as usize || plan.start_bits!=start.to_bits() || plan.continuation!=continuation || plan.requested_bits!=h.to_bits(){return Err(Fatal::invariant("HOST_RETRY_PLAN: prepared identity mismatch"));}
     }
+    let controlled = control_plan::driven(state);
+    if controlled {
+        let sample = prepared.filter(|p| p.controlled)
+            .ok_or_else(|| Fatal::invariant("CONTROL_PLAN: driven host step requires a prepared endpoint"))?;
+        let expected = control_plan::plan(state, start, h, (*param).playback, sample.scene_event)?;
+        if expected != sample.plan {
+            return Err(Fatal::invariant("CONTROL_PLAN: endpoint changed after host sampling"));
+        }
+    }
     let newton_enabled=prepared.is_some_and(|p|p.newton_root);
-    let (result,domain,pcg_failed_dt)=with_device(|device|step::advance_host(device,&*dataset,param,state,continuation!=0,budget,allow_cg,allow_fem,allow_swing,newton_enabled,prepared.map(|p|p.plan),allow_kinematics,affine_pins))?;
+    let accepted_clock = || (
+        (*param).time.to_bits(), (*param).time_f32.to_bits(), (*param).prev_dt.to_bits(),
+    );
+    let before_clock = accepted_clock();
+    let (result,domain,pcg_failed_dt) = with_device(|device| {
+        let before = (controlled && ordinary_retry_audit_enabled())
+            .then(|| OrdinaryBoundary::capture(device, state)).transpose()?;
+        let outcome = step::advance_host(device, &*dataset, param, state,
+            controlled || continuation != 0, budget, allow_cg, allow_fem, allow_swing,
+            newton_enabled, prepared.map(|p|p.plan), allow_kinematics, affine_pins)?;
+        if controlled && !outcome.0.success() && accepted_clock() != before_clock {
+            return Err(Fatal::invariant("CONTROL_RETRY: refusal changed the accepted clock"));
+        }
+        if let Some(before) = before {
+            let after = OrdinaryBoundary::capture(device, state)?;
+            let verdict = if outcome.0.success() {
+                "accepted"
+            } else if before == after {
+                "rollback_identical"
+            } else {
+                return Err(Fatal::invariant("CONTROL_RETRY_AUDIT: refused trial changed accepted state"));
+            };
+            after.emit(verdict, before_clock.0, h, accepted_clock());
+            #[cfg(all(test, feature="cpu"))]
+            controlled_retry_test::observe(state, &after, verdict, before_clock.0, h,
+                prepared.expect("controlled audit requires a plan").plan, accepted_clock());
+        }
+        Ok(outcome)
+    })?;
     state.host_retry_pending=None;
-    let actual_pcg_dt=if newton_enabled && result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {
-        pcg_failed_dt.filter(|v|v.is_finite() && *v>0.).ok_or_else(||Fatal::invariant("HOST_NEWTON_PCG: invalid actual trial dt"))?
+    let actual_pcg_dt=if (newton_enabled || controlled || allow_kinematics) && result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {
+        pcg_failed_dt.filter(|v|v.is_finite() && *v>0.).ok_or_else(||Fatal::invariant("HOST_RETRY_PCG: invalid actual trial dt"))?
     } else {h};
     let (failed_h,can_continue)=match domain.as_ref() {
         Some(step::HostDomainRefusal::Kinematics(refusal))=>(h,refusal.native_rejections<budget),
+        Some(step::HostDomainRefusal::Prescribed(r)) => (r.failed_dt, r.native_rejections < budget),
         Some(step::HostDomainRefusal::Fem(refusal))=>(f32::from_bits(refusal.token.dt_bits),refusal.native_rejections<budget),
         Some(step::HostDomainRefusal::Swing(refusal))=>(f32::from_bits(refusal.token.dt_bits),refusal.native_rejections<budget),
         Some(step::HostDomainRefusal::Chart(refusal))=>(f32::from_bits(refusal.token.dt_bits),refusal.native_rejections<budget),
@@ -1545,11 +1663,12 @@ unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:
             .map_err(|_|Fatal::invariant("HOST_RETRY: continuation exhausted"))?;
         let newton_root_route=newton_enabled && newton_root_scope(state,(*param).playback);
         let material_generation=(newton_root_route || matches!(domain.as_ref(),Some(step::HostDomainRefusal::MaterialSpin(_)))).then(||(state.joints.accepted_material_spin().map(|x|x.generation),state.joints.soft.accepted_material_spin().map(|x|x.generation)));
-        let root_generation=if newton_root_route {state.roots.transaction.as_ref().map(|r|r.hard_epoch().0)} else {None};
-        state.host_retry_pending=Some(HostRetryPending{token,dataset:dataset as usize,start_bits:start.to_bits(),failed_h_bits:failed_h.to_bits(),requires_prepared:(domain.is_some() && !matches!(domain.as_ref(),Some(step::HostDomainRefusal::Kinematics(_))))||prepared.is_some(),swing_route:allow_swing,newton_root_route,root_generation,material_generation});token
+        let root_generation=if newton_root_route || controlled {state.roots.transaction.as_ref().map(|r|r.hard_epoch().0)} else {None};
+        state.host_retry_pending=Some(HostRetryPending{token,dataset:dataset as usize,start_bits:start.to_bits(),failed_h_bits:failed_h.to_bits(),requires_prepared:(domain.is_some() && !matches!(domain.as_ref(),Some(step::HostDomainRefusal::Kinematics(_))))||prepared.is_some(),kinematics_route:allow_kinematics,swing_route:allow_swing,newton_root_route,root_generation,material_generation});token
     }else{0};
     if let Some(refusal)=domain {match refusal {
         step::HostDomainRefusal::Kinematics(refusal)=>{ let playback=(*param).playback; let actual_h=refusal.actual_dt/playback; if !actual_h.is_finite() || actual_h<=0.0 || actual_h>=h {return Err(Fatal::invariant("KINEMATICS_RETRY: invalid scene duration"));} Ok(HostAdvanceOutcome::KinematicsShortened{actual_h,continuation:token}) },
+        step::HostDomainRefusal::Prescribed(refusal) => Ok(HostAdvanceOutcome::PrescribedRejected {refusal, continuation:token}),
         step::HostDomainRefusal::Fem(refusal)=>Ok(HostAdvanceOutcome::FemMaterialRejected{refusal,continuation:token}),
         step::HostDomainRefusal::Swing(refusal)=>Ok(HostAdvanceOutcome::SwingSampleRejected{refusal,continuation:token}),
         step::HostDomainRefusal::Chart(refusal)=>Ok(HostAdvanceOutcome::ChartPathRejected{refusal,continuation:token}),
@@ -2580,13 +2699,58 @@ pub(crate) fn install_object_drives(
     springs: &[crate::object_motion_wire::ObjectSpringBody],
     world_scaling: f32, initial: Option<&[f32]>,
     material_bindings: &[crate::soft_pose_output::MaterialBinding],
+    restored: Option<(&crate::checkpoint_object_drive::Accepted, f64)>,
 ) -> FatalResult<()> {
     let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("object drive: poisoned solver"))?;
     let state = guard.as_mut().ok_or_else(|| Fatal::invariant("object drive before initialization"))?;
     let view = require_scene("install_object_drives");
     with_device(|device| unsafe {
         object_motion::install_native(device, view.data(), state, motion, initial, material_bindings)?;
+        if let Some((saved, time)) = restored {
+            if saved.fitted.len() != state.rigid_state.len() {
+                return Err(Fatal::invariant("drive checkpoint: rigid buffer extent differs"));
+            }
+            state.object_motion.restore_committed(&saved.rows, time)?;
+            state.rigid_state.write(device, 0, &saved.fitted)?;
+            if let Some(contact) = state.contact.as_mut() {
+                contact.matrix.restore_pattern(device, &saved.pattern)?;
+            } else {
+                saved.pattern.validate(0).map_err(Fatal::invariant)?;
+            }
+            if let Some(schedule) = saved.schedule {
+                // Slip may already be gone even though the accepted record
+                // capacity is still live. Do not require or synthesize slip.
+                if state.mesh_friction.is_none() {
+                    state.mesh_friction = Some(friction_memory::allocate_for_scene(
+                        device, view.data(), state.sizes.vertices,
+                    )?);
+                }
+                if let Some(memory) = state.mesh_friction.as_mut() {
+                    memory.restore_record_schedule(device, schedule)?;
+                }
+            }
+        }
         object_force::install_native(device, view.data(), state, forces, springs, world_scaling, initial, material_bindings)
+    })
+}
+
+pub(crate) fn export_object_drive() -> FatalResult<crate::checkpoint_object_drive::Accepted> {
+    let guard = SOLVER.lock().map_err(|_| Fatal::invariant("object drive: poisoned solver"))?;
+    let state = guard.as_ref().ok_or_else(|| Fatal::invariant("drive checkpoint before initialization"))?;
+    if state.adaptive_retry_token != 0 || state.fem_roots.attempt.is_some() {
+        return Err(Fatal::invariant("drive checkpoint requires an accepted boundary"));
+    }
+    let mut fitted = vec![crate::data::PdrdRigidState::default(); state.rigid_state.len()];
+    let pattern = with_device(|device| {
+        state.rigid_state.read(device, 0, &mut fitted)?;
+        match state.contact.as_ref() {
+            Some(contact) => contact.matrix.checkpoint_pattern(device),
+            None => Ok(Default::default()),
+        }
+    })?;
+    Ok(crate::checkpoint_object_drive::Accepted {
+        rows: state.object_motion.checkpoint_rows(), fitted, pattern,
+        schedule: state.mesh_friction.as_ref().and_then(|memory| memory.record_schedule()),
     })
 }
 
@@ -2848,12 +3012,16 @@ pub(crate) fn install_soft_joints_from_rest(owned:&crate::soft_joint::OwnedSoftS
 
 /// Plan exact FEM endpoint before the host constructs scheduled constraints.
 /// Ordinary scenes retain their original endpoint and arrays byte-for-byte.
-pub(crate) fn prepare_fem_control_constraint(constraint:&mut Constraint,time:f64,dt:f32,playback:f32)->FatalResult<Option<f64>> {
+pub(crate) fn prepare_fem_control_constraint(constraint:&mut Constraint,time:f64,dt:f32,playback:f32,prepared:Option<HostPreparedPlan>)->FatalResult<Option<f64>> {
     let mut guard=SOLVER.lock().map_err(|_|Fatal::invariant("FEM prepare poisoned solver"))?;
     let state=guard.as_mut().ok_or_else(||Fatal::invariant("FEM prepare before initialization"))?;
     if state.fem_roots.runtime.is_none(){return Ok(None);}
     if playback!=1. {return Err(Fatal::invariant("FEM event physical clock requires unit playback"));}
-    let plan=state.fem_roots.plan(time,dt,state.roots.plan_step(time,dt)?)?;
+    let plan=if let Some(sample) = prepared.filter(|p| p.controlled) {
+        sample.plan
+    } else {
+        state.fem_roots.plan(time,dt,state.roots.plan_step(time,dt)?)?
+    };
     let rt=state.fem_roots.runtime.as_ref().unwrap();
     let mut fix=unsafe{scene::slice(&constraint.fix)}.to_vec();fix.extend(fem_roots::pins(rt,time,plan.end_s)?);
     constraint.fix=crate::cvec::CVec::from(fix.as_slice());

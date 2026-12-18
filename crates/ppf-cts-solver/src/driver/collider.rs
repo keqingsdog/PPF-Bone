@@ -1146,7 +1146,7 @@ mod tests {
                 Ok(actual[3]<=mesh_ceiling)
             };
             let result=analytic.certified_plane_accept(&mut device,mesh.refs(),start.handle(),end.handle(),
-                2,1.0,&floors,&[0],false,Some(&mut check)).map_err(|error|format!("{error:?}"));
+                2,1.0,&floors,&[0],false,Some(&mut check), &mut false).map_err(|error|format!("{error:?}"));
             let actual_origin=Analytic::failure_read::<f32>(&mut device,start.handle(),6).unwrap();
             let actual_proposal=Analytic::failure_read::<f32>(&mut device,end.handle(),6).unwrap();
             assert_eq!(actual_origin,origin,"every retry must preserve the fixed origin");
@@ -1391,7 +1391,9 @@ impl Analytic {
         controlled_bodies: &[u32],
         b32_device_compare: bool,
         mut mesh_certificate: Option<&mut dyn FnMut(&mut D, ppf_cts_compute::Handle, u32, f32, Option<bool>, f64)->FatalResult<bool>>,
+        numeric_refusal: &mut bool,
     ) -> FatalResult<f32> {
+        *numeric_refusal = false;
         let has_planes=self.surface_vertices>0 && floors.host().iter().any(|p|!p.kinematic);
         if !has_planes && mesh_certificate.is_none() {
             let args=super::kernels::PositionAcceptArgs {
@@ -1495,6 +1497,7 @@ impl Analytic {
                                 continue;
                             }
                         }
+                        *numeric_refusal = true;
                         let error=Fatal::invariant("ANALYTIC_ACCEPT_UNRESOLVED: no representable free candidate progress");
                         // ACCEPT FAILURE OBSERVER: BEGIN decided original Fatal
                         if capture_failure {
@@ -1566,6 +1569,7 @@ impl Analytic {
             fraction*=0.5;
             if fraction==0.0 || !fraction.is_finite() { break; }
         }
+        *numeric_refusal = true;
         Err(Fatal::invariant("ANALYTIC_ACCEPT_UNRESOLVED: bounded conservative candidate search exhausted"))
     }
 }

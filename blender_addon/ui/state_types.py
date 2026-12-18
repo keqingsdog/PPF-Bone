@@ -1229,6 +1229,16 @@ class PinVertexGroupItem(PropertyGroup):
         update=_invalidate_pin_overlay,
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
+    mixed_follow_owner: BoolProperty(
+        name="跟随物体关键帧",
+        description="随心配的硬 Pin 跟随原物体变换；刚体顶点作为锚点。关闭时按普通 Pin 处理",
+        default=False, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    mixed_participation: BoolProperty(
+        name="局部软体参与权重",
+        description="顶点组：0 硬跟随，1 自由解算，中间按现有 Pin 回拉强度过渡。未加入组的点保持自由",
+        default=False, options=NOT_ANIMATABLE,
+    )  # pyright: ignore
     use_pin_duration: BoolProperty(
         name="Duration",
         default=False,

@@ -1178,6 +1178,35 @@ fn query_solver(target_dir: &Path, tree: &Path, query: &str) -> Result<String, S
     Ok(answer.to_string())
 }
 
+fn drive_v2_reader(answer: &str) -> bool {
+    [
+        ("pdrd-object-drive-resume-v1:", "pdrd-object-drive-resume-v1: 1"),
+        ("pdrd-object-drive-record-version:", "pdrd-object-drive-record-version: 2"),
+    ].into_iter().all(|(key, expected)| {
+        let mut lines = answer.lines().filter(|line| line.trim_start().starts_with(key));
+        lines.next() == Some(expected) && lines.next().is_none()
+    })
+}
+
+/// Ask only the server-selected solver. Cache for polling on this fixed
+/// target, never for launch: a stale v1 executable must not read a v2 body.
+pub(crate) fn object_drive_resume_capable(target: &str, polling: bool) -> bool {
+    static CAPABLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if target.is_empty() {
+        return false;
+    }
+    let query = || {
+        let worker = locate_build_worker()?;
+        let tree = worker.parent()?.parent()?;
+        let answer = query_solver(Path::new(target), tree, "--probe").ok()?;
+        drive_v2_reader(&answer).then(|| target.to_owned())
+    };
+    if !polling {
+        return query().is_some();
+    }
+    CAPABLE.get_or_init(query).as_deref() == Some(target)
+}
+
 /// Deliver a cancel signal to the build worker.
 ///
 /// On Unix this sends SIGTERM, which the worker's signal handler
@@ -1221,6 +1250,25 @@ async fn send_cancel_signal(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drive_reader_requires_one_of_each_exact_capability() {
+        let gate = "pdrd-object-drive-resume-v1: 1";
+        let version = "pdrd-object-drive-record-version: 2";
+        let pair = format!("backend: cpu\r\n{gate}\r\n{version}\r\n");
+        assert!(super::drive_v2_reader(&pair));
+        for wrong in [
+            String::new(), gate.to_owned(), version.to_owned(),
+            format!("{pair}{gate}"), format!("{pair}{version}"),
+            format!("{pair} pdrd-object-drive-record-version: 1"),
+            pair.replace("version: 2", "version: 1"),
+            pair.replace("version: 2", "version: 20"),
+            pair.replace("resume-v1: 1", "resume-v1: 0"),
+            pair.replace("resume-v1: 1", "resume-v1: 1 extra"),
+        ] {
+            assert!(!super::drive_v2_reader(&wrong), "{wrong}");
+        }
+    }
+
     use super::*;
 
     #[test]

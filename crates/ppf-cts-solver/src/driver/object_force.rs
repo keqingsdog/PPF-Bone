@@ -42,7 +42,7 @@ pub(super) struct ObjectForce {
     combined: Buffer<f32>,
     combined_host: Vec<f32>,
     pub(super) springs: Springs,
-    prepared_duration: Option<f64>,
+    prepared_duration: Option<(f64, f64)>,
 }
 fn fail(s: impl std::fmt::Display) -> Fatal {
     Fatal::invariant(format!("PDRD_OBJECT_FORCE: {s}"))
@@ -290,17 +290,18 @@ impl ObjectForce {
         previous: &mut ppf_cts_compute::ReadbackBuffer<f32>,
         field: Handle,
         start: f64,
-        dt: f64,
+        end: f64,
         native_dt: f64,
         previous_dt: f64,
     ) -> FatalResult<Handle> {
         if !self.active() {
             return Ok(field);
         }
+        let dt = end - start;
         if !dt.is_finite() || dt <= 0.0 {
             return Err(fail("invalid trial duration"));
         }
-        if self.prepared_duration == Some(native_dt) {
+        if self.prepared_duration == Some((native_dt, end)) {
             return Ok(self.combined.handle());
         }
         // CCD can hand out the accepted-position handle between the first
@@ -324,7 +325,7 @@ impl ObjectForce {
         device.read(field, 0, bytes)?;
         for t in &self.tracks {
             let active_start = start.max(t.begin);
-            let active_end = (start + dt).min(t.end);
+            let active_end = end.min(t.end);
             let weight = (active_end - active_start).max(0.0) / dt;
             if weight == 0.0 {
                 continue;
@@ -390,13 +391,13 @@ impl ObjectForce {
             }
         }
         self.springs
-            .apply(combined, x, start, dt, native_dt, previous_dt)?;
+            .apply_through(combined, x, start, end, native_dt, previous_dt)?;
         let bytes = std::slice::from_raw_parts(
             combined.as_ptr().cast::<u8>(),
             combined.len() * std::mem::size_of::<f32>(),
         );
         device.write(self.combined.handle(), 0, bytes)?;
-        self.prepared_duration = Some(native_dt);
+        self.prepared_duration = Some((native_dt, end));
         Ok(self.combined.handle())
     }
 }

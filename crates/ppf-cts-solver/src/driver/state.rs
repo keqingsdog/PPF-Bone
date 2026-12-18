@@ -415,7 +415,7 @@ pub(crate) fn reseed_props(
         .upload(device)
         .expect("the fixture re-stages the props");
     // THE FACE PROPS AND MATERIALS TOO, because a kernel reads them on the
-    // device now. `shell_stretch_terms` takes the face's own `FaceProp` and
+    // device now. `shell_mixed_stretch_terms` takes the face's own `FaceProp` and
     // `FaceParam` and applies the collider, fixed and PDRD gate there, so a
     // fixture that marks a collider after `allocate` is seen by the gate only
     // if these two travel with the vertex props. The failure is silent on a
@@ -1250,7 +1250,7 @@ pub struct TetScratch {
     /// THE TET SINGULAR VALUES AND THE FACE ONES ARE NOT IN THE SAME STATE,
     /// and the difference is which records name them rather than anything
     /// about the arrays. `state.face.svd_sigma` is reached by
-    /// `ShellStrainRestoreSigmaArgs` and `ShellStretchTermsArgs`, whose entry
+    /// `ShellStrainRestoreSigmaArgs` and `ShellMixedStretchTermsArgs`, whose entry
     /// points are still hand-written, so a shim there would be handed a handle
     /// it has nothing to resolve against.
     pub svd_u: Buffer<f32>,

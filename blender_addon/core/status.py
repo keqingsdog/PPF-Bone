@@ -72,6 +72,14 @@ CRASH_CAUSE_SUMMARY: dict[str, str] = {
 CRASH_CAUSE_FALLBACK = "Solver exited abnormally without reporting a cause"
 
 
+def build_error_headline(error: str) -> str:
+    """Translate only a known, unambiguous legacy-worker refusal."""
+    headline = error.partition("\n")[0]
+    if any(line.rstrip().endswith("Unknown group type: MIXED") for line in error.splitlines()):
+        return "旧求解器不支持随心配，请换配套运行库并重新连接"
+    return headline
+
+
 def crash_cause_summary(kind: str) -> str:
     """Untranslated one-line summary for a ``crash_kind`` tag."""
     return CRASH_CAUSE_SUMMARY.get(kind, CRASH_CAUSE_FALLBACK)

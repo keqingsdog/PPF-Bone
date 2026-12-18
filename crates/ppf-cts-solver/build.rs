@@ -2156,7 +2156,7 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
     // released the whole component.
     //
     // THE FACE ANALOGUE IS RELEASED THE SAME WAY. It was blocked by
-    // `ShellStrainRestoreSigmaArgs` and `ShellStretchTermsArgs`, which name
+    // `ShellStrainRestoreSigmaArgs` and `ShellMixedStretchTermsArgs`, which name
     // `state.face.svd_sigma` and were both hand-written; generating them freed
     // the component exactly as generating `PlasticityCreepSingular3Args` freed
     // the tet one. It is a THREE-buffer component, and the two fields that
@@ -2169,7 +2169,7 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
     ("utility/svd3x2", "ShellStrainRestoreSigmaArgs.restored"),
     ("energy/model/material_diff_table", "FaceMaterialDiffTableArgs.sigma"),
     ("eigenanalysis/face_eigenanalysis", "FaceSpectralHessianArgs.sigma"),
-    ("utility/face_deformation", "ShellStretchTermsArgs.sigma"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.sigma"),
     // `state.rod_strain.strain`: the per-rod strain reading, written by the
     // gated force-and-Hessian pass and read by the stiffness pass, with no host
     // access between them.
@@ -2228,10 +2228,10 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
     // The stretch terms read the face's own material now, as the reference
     // does, so the two host-filled shrink arrays are gone and the records they
     // named with them.
-    ("utility/face_deformation", "ShellStretchTermsArgs.face"),
-    ("utility/face_deformation", "ShellStretchTermsArgs.prop"),
-    ("utility/face_deformation", "ShellStretchTermsArgs.face_param"),
-    ("utility/face_deformation", "ShellStretchTermsArgs.vertex_prop"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.face"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.prop"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.face_param"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.vertex_prop"),
     ("main/stretch", "RodStretchRatioGatedArgs.prop"),
     // The rod strain limiter's gate arrays, the rod analogue of the face gate
     // and gathered by the same shape of loop. The gather is shared by the
@@ -2300,7 +2300,7 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
     ("energy/model/shell_bend", "ShellBendForceHessianCheckedArgs.hessian"),
     ("strainlimiting/rod_strain", "RodStrainForceHessianGatedArgs.force"),
     ("strainlimiting/rod_strain", "RodStrainForceHessianGatedArgs.hessian"),
-    ("utility/face_deformation", "ShellStretchTermsArgs.largest"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.largest"),
     // THE SCALE half of the same triple, and a component of its own because it
     // names a disjoint buffer set: the per-element masses and stiffnesses each
     // model scales its staged force and Hessian by. All three buffer types appear
@@ -2346,7 +2346,7 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
     ("strainlimiting/shell_strain", "ShellStrainStiffnessFromRecordsArgs.shifted_sigma"),
     ("strainlimiting/shell_strain", "ShellStrainStiffnessFromRecordsArgs.stiffness"),
     ("strainlimiting/rod_strain", "RodStrainStiffnessGatedArgs.stiffness"),
-    ("utility/face_deformation", "ShellStretchTermsArgs.shrink_min"),
+    ("utility/face_deformation", "ShellMixedStretchTermsArgs.shrink_min"),
     // THE DESTINATION half, and the last of the three. These are the
     // accumulators every element model folds into: the per-element gradient and
     // Hessian, the two lagged damping Hessians and the stretch ratio. Each opens

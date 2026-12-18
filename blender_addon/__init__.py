@@ -7,7 +7,7 @@
 bl_info = {
     "name": "ZOZO's Contact Solver",
     "author": "keqingsdog",
-    "version": (1, 0, 75),
+    "version": (1, 0, 76),
     "blender": (4, 2, 0),
     "category": "Physics",
 }
@@ -247,7 +247,7 @@ def _reconcile_manifest_on_load(*_args):
         from .core.user_defaults import initialize_scene
         import bpy
         for scene in bpy.data.scenes:
-            initialize_scene(scene, legacy_loaded=True)
+            initialize_scene(scene, legacy_loaded=bool(bpy.data.filepath))
     except Exception:
         pass
     try:
@@ -372,6 +372,12 @@ def _clear_deferred_timers() -> None:
 
 def register():
     global reload_server
+    import bpy
+    # Both variants own the same ObjectGroup RNA and operator namespace.
+    # Refuse coexistence before entering rollback, which would otherwise
+    # destroy registrations belonging to an already-enabled PPF Bone.
+    if hasattr(bpy.types.Scene, "zozo_contact_solver") or hasattr(bpy.types.Scene, "ppfmix_cells"):
+        raise RuntimeError("请先停用已启用的 PPF Bone 或独立混合网格插件，再启用随心配开发版。")
     # A refused controlled reload leaves the existing owner retired. A plain
     # enable must not revive it or partially register classes before failing.
     from .core.facade import runner
@@ -430,6 +436,8 @@ def _register_body():
     main_panel.register()
     solver.register()
     dynamics.register()
+    from . import mixed_mesh
+    mixed_mesh.register(integrated=True)
     from .models import bone_bindings
     from .ops import bone_proxy
     from .ui import bone_physics
@@ -889,6 +897,8 @@ def unregister():
     _bone_context.unregister_undo_operator()
     console.unregister()
     mesh_ops.unregister()
+    from . import mixed_mesh
+    mixed_mesh.unregister()
     dynamics.unregister()
     solver.unregister()
     main_panel.unregister()

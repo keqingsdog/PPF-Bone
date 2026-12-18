@@ -287,6 +287,58 @@ impl DynCsrMat {
         self.nrow
     }
 
+    /// Read the two persistent arrays only, and only at a sealed checkpoint.
+    /// Do not stage or copy accumulated values, transpose or transient rows.
+    pub(super) fn checkpoint_pattern<D: Device>(
+        &self, device: &mut D,
+    ) -> FatalResult<crate::checkpoint_object_drive::ContactPattern> {
+        use crate::checkpoint_object_drive::ContactPattern;
+        if self.building || self.nrow > u32::MAX as usize || self.carried > u32::MAX as usize {
+            return Err(Fatal::invariant("invalid dynamic contact checkpoint boundary"));
+        }
+        let mut pattern = ContactPattern { extent: self.nrow as u32, ..Default::default() };
+        if self.carried == 0 { return Ok(pattern); }
+        let mut offsets = vec![0u32; self.nrow + 1];
+        self.fixed_offset.read(device, 0, &mut offsets)?;
+        if offsets[0] != 0 || offsets[self.nrow] as usize != self.carried
+            || offsets.windows(2).any(|w| w[1] < w[0])
+        {
+            return Err(Fatal::invariant("inconsistent dynamic contact carry offsets"));
+        }
+        pattern.ends = offsets.windows(2).enumerate().filter_map(|(row, pair)| {
+            (pair[0] != pair[1]).then_some((row as u32, pair[1]))
+        }).collect();
+        pattern.columns.resize(self.carried, 0);
+        self.fixed_index.read(device, 0, &mut pattern.columns)?;
+        pattern.validate(self.nrow as u32).map_err(Fatal::invariant)?;
+        Ok(pattern)
+    }
+
+    /// Install once into a newly allocated contact matrix. The ordinary
+    /// assembly will size its own slab and form every value from scratch.
+    pub(super) fn restore_pattern<D: Device>(
+        &mut self, device: &mut D, pattern: &crate::checkpoint_object_drive::ContactPattern,
+    ) -> FatalResult<()> {
+        if self.building || self.carried != 0 || self.nrow > u32::MAX as usize {
+            return Err(Fatal::invariant("drive history requires a fresh contact matrix"));
+        }
+        pattern.validate(self.nrow as u32).map_err(Fatal::invariant)?;
+        if pattern.columns.is_empty() { return Ok(()); }
+        let mut offsets = vec![0u32; self.nrow + 1];
+        for &(row, end) in &pattern.ends {
+            offsets[row as usize + 1] = end;
+        }
+        for i in 0..self.nrow {
+            if offsets[i + 1] == 0 { offsets[i + 1] = offsets[i]; }
+        }
+        reserve(&mut self.fixed_offset, device, offsets.len(), AllocLabel("csr.dyn_pattern_offset"))?;
+        reserve(&mut self.fixed_index, device, pattern.columns.len(), AllocLabel("csr.dyn_pattern_index"))?;
+        self.fixed_offset.write(device, 0, &offsets)?;
+        self.fixed_index.write(device, 0, &pattern.columns)?;
+        self.carried = pattern.columns.len();
+        Ok(())
+    }
+
     /// Contributions staged this step, before any compaction.
     ///
     /// BOTH PATHS COUNT. A block appended by a kernel is staged exactly as one

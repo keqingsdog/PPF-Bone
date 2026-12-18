@@ -739,7 +739,19 @@ def main(argv: list[str]) -> int:
         # has already succeeded, and a lost overlay must not undo that.
         try:
             fs = app._fixed_scene
-            exemptions = fs.start_link_exemptions() if fs is not None else []
+            exemptions = list(fs.start_link_exemptions()) if fs is not None else []
+            # Opaque build annotations are already returned by the server.
+            # Only publish previews after a successful build, alongside (but
+            # not styled as) existing-intersection diagnostics.
+            preview_budget = 2 * 1024 * 1024
+            for preview in getattr(app._scene_decoder, "_solid_cap_previews", ()):
+                size = len(json.dumps(preview, ensure_ascii=True, separators=(",", ":")))
+                if size > preview_budget:
+                    preview = {k: v for k, v in preview.items() if k not in ("vertices", "faces")}
+                    preview["unavailable"] = "preview_size_limit"
+                else:
+                    preview_budget -= size
+                exemptions.append(preview)
             if exemptions:
                 with open(os.path.join(root, "build_exemptions.json"), "w") as fp:
                     json.dump({"exemptions": exemptions}, fp)

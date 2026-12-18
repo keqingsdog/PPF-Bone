@@ -201,6 +201,7 @@ GROUP_TYPE_ICONS = {
     "STATIC": {"header": "FREEZE", "object": "OBJECT_ORIGIN"},
     "PDRD": {"header": "MESH_ICOSPHERE", "object": "MESH_ICOSPHERE"},
     "SAND": {"header": "PARTICLE_DATA", "object": "PARTICLE_DATA"},
+    "MIXED": {"header": "MESH_DATA", "object": "MESH_DATA"},
 }
 
 
@@ -217,6 +218,8 @@ def get_object_type(object_type):
         color = (intensity, intensity, 0.0, alpha)  # Yellow for rod
     elif object_type == "PDRD":
         color = (intensity, 0.0, intensity, alpha)  # Magenta for PDRD
+    elif object_type == "MIXED":
+        color = (0.0, .52, .69, alpha)
     elif object_type == "SAND":
         color = (intensity, 0.5 * intensity, 0.0, alpha)  # Tan/orange for sand
     else:
@@ -503,7 +506,7 @@ def iterate_active_object_groups(scene):
 
 
 # Object types that participate in the dynamics solve (STATIC is excluded).
-DYNAMIC_OBJECT_TYPES = ("SOLID", "SHELL", "ROD", "PDRD", "SAND")
+DYNAMIC_OBJECT_TYPES = ("SOLID", "SHELL", "ROD", "PDRD", "SAND", "MIXED")
 
 
 def has_simulatable_dynamics(scene) -> bool:

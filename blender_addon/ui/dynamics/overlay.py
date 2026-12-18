@@ -28,7 +28,7 @@ from .overlay_geometry import (
     _build_velocity_arrow_batches,
     _resolve_scene_dyn_params,
 )
-from .overlay_labels import draw_overlay_labels
+from .overlay_labels import draw_overlay_labels, show_mixed_violations
 
 # Global overlay handler
 overlay_handler = None
@@ -73,6 +73,8 @@ _overlay_cache = {
     "violation_batches": [],
     "violation_labels": [],
     "violation_version": -1,
+    "mixed_violation_batches": [],
+    "mixed_violation_labels": [],
     "exemption_batches": [],
     "exemption_labels": [],
     "exemption_version": None,
@@ -92,7 +94,7 @@ def exemptions_to_draw(scene, exemptions):
         return []
     if scene.frame_current != resolve_start_frame_or_default(scene):
         return []
-    return exemptions
+    return [row for row in exemptions if isinstance(row, dict) and row.get("type") != "solid_cap_preview_v1"]
 
 
 # Zoom delta that triggers rebuild of view-scaled batches.
@@ -217,6 +219,13 @@ def draw_overlay_callback():
     hide_overlay_colors = bool(getattr(vis_state, "hide_overlay_colors", False))
     hide_snaps = bool(getattr(vis_state, "hide_snaps", False))
     hide_pin_operations = bool(getattr(vis_state, "hide_pin_operations", False))
+
+    if not hide_overlay_colors:
+        from ...mixed_mesh.region_overlay import draw_regions
+        draw_regions(context, vis_state)
+
+    from ...mixed_mesh.cap_preview import draw_caps
+    draw_caps(context)
 
     # NOTE: previous versions of this draw callback forced
     # ``space.shading.color_type = "OBJECT"`` whenever any group had
@@ -567,12 +576,12 @@ def draw_overlay_callback():
             if v_list:
                 if depsgraph is None:
                     depsgraph = context.evaluated_depsgraph_get()
-                vb, vl = _build_violation_batches(scene, depsgraph, v_list)
-                _overlay_cache["violation_batches"] = vb
-                _overlay_cache["violation_labels"] = vl
-            else:
-                _overlay_cache["violation_batches"] = []
-                _overlay_cache["violation_labels"] = []
+            for prefix, mixed in (("violation", False), ("mixed_violation", True)):
+                records = [v for v in (v_list or [])
+                           if ("mixed_source_faces" in v or "mixed_source_edges" in v) == mixed]
+                vb, vl = _build_violation_batches(scene, depsgraph, records)
+                _overlay_cache[f"{prefix}_batches"] = vb
+                _overlay_cache[f"{prefix}_labels"] = vl
     except Exception:
         pass
 
@@ -603,6 +612,8 @@ def draw_overlay_callback():
 
     violation_batches = (_overlay_cache["violation_batches"]
                          + _overlay_cache["exemption_batches"])
+    if show_mixed_violations(context):
+        violation_batches += _overlay_cache["mixed_violation_batches"]
     if violation_batches:
         # Two shaders: TRIS use UNIFORM_COLOR, POINTS use
         # POINT_UNIFORM_COLOR (Metal point-size, see snap_points block).
@@ -777,6 +788,8 @@ def unregister_overlay():
         bpy.types.SpaceView3D.draw_handler_remove(_text_handler, "WINDOW")
         _text_handler = None
     clear_point_shaders()
+    from ...mixed_mesh.cap_preview import clear_caps
+    clear_caps()
 
 
 def refresh_bone_proxy_color(settings, scene):
@@ -840,6 +853,10 @@ def apply_object_overlays():
     target_color: dict[str, tuple[float, float, float, float]] = {}
     target_visible: dict[str, bool] = {}
     for group in iterate_active_object_groups(scene):
+        if group.object_type == "MIXED":
+            # Mixed data are drawn in POST_VIEW, not stamped into Object
+            # Color. The user's material slots and shading mode stay intact.
+            continue
         if (not hide_overlay_colors) and group.show_overlay_color:
             tint = (
                 float(group.color[0]),

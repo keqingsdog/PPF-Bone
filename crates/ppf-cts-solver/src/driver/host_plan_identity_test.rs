@@ -26,7 +26,7 @@ fn host_prepared_plan_rejects_wrong_identity_before_device_advance() {
         assert!(state.fem_roots.runtime.is_none());
         state.host_retry_pending = Some(super::HostRetryPending {
             token, dataset: (&data as *const _) as usize, start_bits: param.time.to_bits(),
-            failed_h_bits: 0.1f32.to_bits(), requires_prepared: true, swing_route: false, newton_root_route: false, root_generation: None, material_generation: None,
+            failed_h_bits: 0.1f32.to_bits(), requires_prepared: true, kinematics_route: false, swing_route: false, newton_root_route: false, root_generation: None, material_generation: None,
         });
     }
     let plan = unsafe { super::prepare_host_plan(token, param.dt) }.unwrap();

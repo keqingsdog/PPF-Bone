@@ -481,6 +481,18 @@ for %%F in (fem_scale.py fem_body_control_events.py) do (
 )
 echo   [OK] Copied shared frontend helpers
 
+REM Mixed mesh backend loads these pure NumPy helpers by relative path.
+if not exist "%DIST_DIR%\blender_addon\mixed_mesh" mkdir "%DIST_DIR%\blender_addon\mixed_mesh"
+for %%F in (drivers.py mixed_topology.py rigid_export.py static_anchors.py) do (
+    copy /Y "%SRC_DIR%\blender_addon\mixed_mesh\%%F" "%DIST_DIR%\blender_addon\mixed_mesh\%%F" >nul
+    if errorlevel 1 (
+        echo ERROR: Failed to copy shared mixed-mesh helper %%F
+        exit /b 1
+    )
+)
+copy /Y "%SRC_DIR%\LICENSE-AutoClose-MIT.txt" "%DIST_DIR%\LICENSE-AutoClose-MIT.txt" >nul
+if errorlevel 1 exit /b 1
+
 REM ============================================================
 REM Copy crate source roots used by frontend log harvesting
 REM ============================================================

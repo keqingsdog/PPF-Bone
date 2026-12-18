@@ -118,6 +118,9 @@ def iter_export_groups(scene):
     for group in iterate_object_groups(scene):
         if not group.active:
             continue
+        # An excluded mixed group has neither scene data nor a material table.
+        if group.object_type == "MIXED" and not any(a.included for a in group.assigned_objects):
+            continue
         orphan_records = []
         for assigned in group.assigned_objects:
             if not assigned.included:

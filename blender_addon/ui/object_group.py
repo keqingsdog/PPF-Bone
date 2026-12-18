@@ -345,6 +345,9 @@ class ObjectGroup(PropertyGroup):
         # reference goes with the group rather than outliving it.
         from ..models.force_field_targets import drop_group
         drop_group(self.id_data, self.uuid)
+        if self.uuid:
+            from .group_cards import forget_card
+            forget_card(self.id_data, self.uuid)
         self.uuid = ""
         from ..models.material_locks import LOCKABLE_MATERIAL_PROPS, lock_name
         for locked_prop in LOCKABLE_MATERIAL_PROPS:
@@ -364,7 +367,26 @@ class ObjectGroup(PropertyGroup):
         clear(self)
 
     def update_object_type(self, _):
+        if self.object_type == "MIXED" and self.active and self.show_overlay_color:
+            # A normal dynamics group paints its preview into Object Color.
+            # Mixed uses a draw overlay; release only tints this group owns
+            # before resetting its palette. Do not touch artist-set colors,
+            # material slots, viewport shading, or wire display.
+            from ..core.uuid_registry import get_object_by_uuid
+
+            previous_tint = tuple(self.color)
+            for ref in self.assigned_objects:
+                if not ref.included or not ref.uuid:
+                    continue
+                obj = get_object_by_uuid(ref.uuid)
+                if obj is None or obj.type not in {"MESH", "CURVE"} or obj.is_property_readonly("color"):
+                    continue
+                if tuple(obj.color) == previous_tint:
+                    obj.color = (1.0, 1.0, 1.0, 1.0)
         self.color = get_object_type(self.object_type)
+        if self.object_type == "MIXED":
+            from ..mixed_mesh.slot_data import hydrate_group
+            hydrate_group(self)
         # Ensure rod_model is always ARAP for ROD objects
         if self.object_type == "ROD":
             self.rod_model = "ARAP"
@@ -395,6 +417,8 @@ class ObjectGroup(PropertyGroup):
             ("STATIC", "Static", "Static object"),
             ("PDRD", "PDRD", "Painless Differentiable Rotation Dynamics: exactly-rigid body whose surface mesh moves as a single best-fit rigid transform (no tetrahedralization)"),
             ("SAND", "Sand", "Granular / sand body"),
+            # 0..5 are the original saved enum numbers. Never reuse them.
+            ("MIXED", "随心配", "按同一网格的面、体区、杆边和锚点组合解算", 6),
         ],
         default=OBJECT_GROUP_DEFAULTS["object_type"],
         update=update_object_type,

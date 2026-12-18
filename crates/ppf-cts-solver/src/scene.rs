@@ -423,6 +423,7 @@ struct Pin {
     /// pull different vertices with different (graceful, diffused)
     /// strengths. Absent for hard pins and scalar pull pins.
     pull_weights: Option<Vec<f32>>,
+    additive_goal: bool,
     pin_group_id: String,
     /// This pin allows the elements it fully covers to intersect: they get no
     /// contact, no CCD filter and no report. Carried onto every FixPair and
@@ -1531,6 +1532,15 @@ impl Scene {
                 v
             });
 
+            let goal_path = format!("{}/bin/{section}-goal-v1-{i}.bin", args.path);
+            let additive_goal = if std::path::Path::new(&goal_path).exists() {
+                assert_eq!(std::fs::read(goal_path).unwrap(), [1u8], "Invalid goal mode");
+                assert!(section == "pin" && pull_weights.as_ref().is_some_and(|weights|
+                    weights.iter().all(|&w| w.is_finite() && w > 0.0)),
+                    "Additive goal requires valid positive per-vertex pull weights");
+                true
+            } else { false };
+
             // Read operations in order
             let mut operations = Vec::new();
             for j in 0..operation_count {
@@ -1721,6 +1731,7 @@ impl Scene {
                 unpin_time,
                 pull_w,
                 pull_weights,
+                additive_goal,
                 pin_group_id,
                 allow_intersection,
             }
@@ -2888,6 +2899,66 @@ impl Scene {
         }
     }
 
+    /// A copied session may still name a hard Pin, but point to another
+    /// carrier's transform. Prove each claimed follower has the same keys,
+    /// no alternate interpolation and exactly one source before advancing.
+    /// Ordinary pins (including independent motion on other meshes) do not
+    /// participate in this check.
+    pub(crate) fn validate_mixed_static_followers(
+        &self, motions: &[crate::object_motion_wire::ObjectMotionBody],
+    ) -> Result<(), String> {
+        let mut expected = HashMap::new();
+        for motion in motions {
+            if let Some(spec) = &motion.mixed_static_anchors {
+                for &v in &spec.follower_ids {
+                    expected.insert(v as usize, motion);
+                }
+            }
+        }
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+        for pin in &self.pin {
+            let Some(&motion) = pin.index.iter().find_map(|i| expected.get(i)) else { continue };
+            let id = motion.runtime_body_index;
+            let bad = || format!("Static follower Pin does not match carrier {id}");
+            let [PinOperation::TransformKeyframes {
+                local, times, translations, quaternions, scales, interps, rest_t, ..
+            }] = pin.operations.as_slice() else { return Err(bad()) };
+            if pin.unpin_time.is_some() || pin.pull_w != 0.0 || pin.pull_weights.is_some()
+                || pin.allow_intersection || local.ncols() != pin.index.len()
+                || times.len() != motion.reference_frames.len()
+                || interps.iter().any(|&code| code != 0)
+                || scales.iter().any(|&s| s != [1.; 3])
+            {
+                return Err(bad());
+            }
+            for &v in &pin.index {
+                if !seen.insert(v) || expected.get(&v).map(|m| m.runtime_body_index) != Some(id) {
+                    return Err(bad());
+                }
+                let dx = self.displacement.column(self.vert_dmap[v] as usize);
+                if (0..3).any(|k| !near(f64::from(dx[k]), rest_t[k])) {
+                    return Err(bad());
+                }
+            }
+            for (i, k) in motion.reference_frames.iter().enumerate() {
+                if times[i] != k.time_s
+                    || (0..3).any(|j| !near(translations[i][j], k.origin_world_m[j]))
+                    || (0..4).any(|j| !near(quaternions[i][j], k.rotation_world_wxyz[j]))
+                {
+                    return Err(bad());
+                }
+            }
+        }
+        if expected.len() != seen.len() {
+            return Err("missing Static follower Pin".into());
+        }
+        Ok(())
+    }
+
     pub fn get_initial_velocity(&self) -> Matrix3xX<f32> {
         self.vel.clone()
     }
@@ -2969,6 +3040,8 @@ impl Scene {
                         position: position + dx,
                         index: ind as u32,
                         weight: w,
+                        additive_goal: pin.additive_goal,
+                        goal_step_delta: if pin.additive_goal { step_delta } else { Vec3f::zeros() },
                         allow_intersection: pin.allow_intersection,
                     });
                 } else {
@@ -4062,6 +4135,7 @@ mod pin_op_tests {
             unpin_time: None,
             pull_w: 0.0,
             pull_weights: None,
+            additive_goal: false,
             pin_group_id: String::new(),
             allow_intersection: false,
         };
@@ -4105,6 +4179,7 @@ mod pin_op_tests {
             unpin_time: None,
             pull_w: 0.0,
             pull_weights: None,
+            additive_goal: false,
             pin_group_id: String::new(),
             allow_intersection: false,
         };

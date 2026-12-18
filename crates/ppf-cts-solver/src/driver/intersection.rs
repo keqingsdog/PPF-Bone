@@ -1539,6 +1539,19 @@ mod tests {
     }
 
     #[test]
+    fn mixed_weld_scan_detects_a_piercing_rigid_edge_in_all_owner_orders() {
+        let body = VertexProp { mass: 1.0, pdrd_body_index: 1, ..Default::default() };
+        for free in 0..5 {
+            // 0..3 are the pierced face, 3..5 the piercing edge. Releasing
+            // any one of them must preserve the hit in the final scan.
+            let mut props = [body; 6];
+            props[free].pdrd_body_index = 0;
+            let report = scan_crossed(&[free_face(0); 2], &[free_edge(0); 6], &props);
+            assert!(report.edge_flag[0], "missed pierce with free node {free}");
+        }
+    }
+
+    #[test]
     fn two_colliders_are_not_reported() {
         let report = scan_crossed(
             &[free_face(0); 2],

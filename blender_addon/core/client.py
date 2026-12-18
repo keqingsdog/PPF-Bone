@@ -348,7 +348,7 @@ def _gap_fill_poses(obj, n_verts):
     # of the undeformed rest mesh, so frames before the first sim arrival
     # still show the depsgraph-baked pose at each gap frame.
     sd_cache_world = None
-    if has_static_deform_animation(obj):
+    if has_static_deform_animation(obj) and _group_type_of(obj) != "MIXED":
         try:
             sd_cache = get_static_deform_cache(obj)
         except (OSError, ValueError) as exc:

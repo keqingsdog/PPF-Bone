@@ -108,13 +108,28 @@ struct PairSide {
     return false;
 }
 
-// A face or an edge is described by its FIRST vertex plus the element's own
-// three facts. The anchor is a thread-space copy the caller made: the MSL
-// rendering refuses to bind a `device` lvalue to a thread reference.
+// Object/material policy is homogeneous, PDRD ownership is not. An edge
+// or face touching a weld can deform; it is internal to one rigid body
+// only when ALL its vertices have the same nonzero owner. The first
+// owner is already in a thread-space copy; ordinary FEM-only primitives
+// take the zero-owner fast path without reading the other vertices.
+[[seam::device_fn]] inline unsigned primitive_face_body(
+    unsigned first, const Vec3u &face, const VertexProp *vertex_prop) {
+    return first != 0u &&
+           vertex_prop[face[1]].pdrd_body_index == first &&
+           vertex_prop[face[2]].pdrd_body_index == first ? first : 0u;
+}
+
+[[seam::device_fn]] inline unsigned primitive_edge_body(
+    unsigned first, const Vec2u &edge, const VertexProp *vertex_prop) {
+    return first != 0u &&
+           vertex_prop[edge[1]].pdrd_body_index == first ? first : 0u;
+}
 [[seam::device_fn]] inline PairSide pair_side_of_face(
     const VertexProp &anchor,
     const FaceProp &prop,
-    const Vec3u &face) {
+    const Vec3u &face,
+    const VertexProp *vertex_prop) {
     PairSide side;
     side.vert[0] = face[0];
     side.vert[1] = face[1];
@@ -124,7 +139,8 @@ struct PairSide {
     side.group_index = anchor.group_index;
     side.intersect_policy = anchor.intersect_policy;
     side.collision_filter = anchor.collision_filter;
-    side.pdrd_body_index = anchor.pdrd_body_index;
+    side.pdrd_body_index = primitive_face_body(
+        anchor.pdrd_body_index, face, vertex_prop);
     side.mass = prop.mass;
     side.fixed = prop.fixed;
     side.collider = anchor.collider;
@@ -135,7 +151,8 @@ struct PairSide {
 [[seam::device_fn]] inline PairSide pair_side_of_edge(
     const VertexProp &anchor,
     const EdgeProp &prop,
-    const Vec2u &edge) {
+    const Vec2u &edge,
+    const VertexProp *vertex_prop) {
     PairSide side;
     side.vert[0] = edge[0];
     side.vert[1] = edge[1];
@@ -145,7 +162,8 @@ struct PairSide {
     side.group_index = anchor.group_index;
     side.intersect_policy = anchor.intersect_policy;
     side.collision_filter = anchor.collision_filter;
-    side.pdrd_body_index = anchor.pdrd_body_index;
+    side.pdrd_body_index = primitive_edge_body(
+        anchor.pdrd_body_index, edge, vertex_prop);
     side.mass = prop.mass;
     side.fixed = prop.fixed;
     side.collider = anchor.collider;

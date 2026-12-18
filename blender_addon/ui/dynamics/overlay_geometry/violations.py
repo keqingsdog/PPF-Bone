@@ -41,6 +41,7 @@ def _build_violation_batches(scene, depsgraph, violations):
     COLORS = {
         "degenerate_shell_face": (1.0, 0.24, 0.08, 0.95),
         "self_intersection": (1.0, 0.1, 0.1, 0.5),
+        "mixed_boundary": (1.0, 0.12, 0.02, 1.0),
         "contact_offset": (1.0, 0.5, 0.0, 0.5),
         "wall": (1.0, 0.1, 0.1, 0.5),
         "sphere": (0.8, 0.1, 1.0, 0.5),
@@ -53,6 +54,7 @@ def _build_violation_batches(scene, depsgraph, violations):
     LABELS = {
         "degenerate_shell_face": "Degenerate Triangle",
         "self_intersection": "Self-Intersections",
+        "mixed_boundary": "待检查的边",
         "contact_offset": "Contact-Offset Violations",
         "wall": "Wall Violations",
         "sphere": "Sphere Violations",
@@ -144,31 +146,76 @@ def _build_violation_batches(scene, depsgraph, violations):
                         "color": color[:3] + (1.0,),
                     })
 
+        elif vtype == "mixed_boundary":
+            edges = []
+            for pair in violation.get("segments", []):
+                if (isinstance(pair, list) and len(pair) == 2
+                        and all(isinstance(p, list) and len(p) == 3
+                                and all(type(x) in (int, float) and math.isfinite(x)
+                                        for x in p) for p in pair)):
+                    edges.extend(_solver_to_blender(p) for p in pair)
+            if edges:
+                batches.append((batch_for_shader(tri_shader, "LINES", {"pos": edges}),
+                                "LINES", color))
+                batches.append((batch_for_shader(point_shader, "POINTS", {"pos": edges}),
+                                "POINTS", color))
+                shown = len(edges) // 2
+                total = f"{shown}/{count}" if shown != count else str(count)
+                name = violation.get("object_name", "")
+                labels.append({
+                    "pos_3d": (edges[0] + edges[1]) / 2.0 + Vector((0, 0, 0.025)),
+                    "text": f"{name}: {label_text} {total}",
+                    "color": color,
+                })
+
         elif vtype == "self_intersection":
             tri_verts = []
             centers = []
             tri_pairs = violation.get("tris", [])
-            for tri_pair in tri_pairs:
-                for tri_pos in tri_pair:
-                    if len(tri_pos) >= 3:
-                        bv = [_solver_to_blender(p) for p in tri_pos]
-                        tri_verts.extend([bv[0], bv[1], bv[2]])
-                        if not centers:
-                            centers.append((bv[0] + bv[1] + bv[2]) / 3.0)
+            sources = violation.get("mixed_source_faces")
+            seam_edges, seam_center, seen = [], None, set()
+            for i, tri_pair in enumerate(tri_pairs):
+                for j, tri_pos in enumerate(tri_pair):
+                    if len(tri_pos) < 3:
+                        continue
+                    a, b, c = [_solver_to_blender(p) for p in tri_pos[:3]]
+                    center = (a + b + c) / 3.0
+                    if sources is not None:
+                        key = tuple(tuple(p) for p in tri_pos)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        if sources[i][j] is None:
+                            seam_edges.extend((a, b, b, c, c, a))
+                            if seam_center is None:
+                                seam_center = center
+                            continue
+                    tri_verts.extend((a, b, c))
+                    if not centers:
+                        centers.append(center)
             if tri_verts:
                 batch = batch_for_shader(tri_shader, "TRIS", {"pos": tri_verts})
                 batches.append((batch, "TRIS", color))
-                if centers:
-                    label = f"{count} {label_text}"
-                    if type(count) is int and count > len(tri_pairs):
-                        sample_label = iface("Showing {shown}/{total} examples").format(
-                            shown=len(tri_pairs), total=count)
-                        label += f" ({sample_label})"
-                    labels.append({
-                        "pos_3d": centers[0] + Vector((0, 0, 0.05)),
-                        "text": label,
-                        "color": color[:3] + (1.0,),
-                    })
+            if seam_edges:
+                batches.append((batch_for_shader(tri_shader, "LINES", {"pos": seam_edges}),
+                                "LINES", (1.0, 0.22, 0.05, 1.0)))
+            anchor = centers[0] if centers else seam_center
+            if anchor is not None:
+                name = violation.get("object_name", "")
+                label = f"{count} {label_text}"
+                if name:
+                    label = f"{name}: {label}"
+                if type(count) is int and count > len(tri_pairs):
+                    sample_label = iface("Showing {shown}/{total} examples").format(
+                        shown=len(tri_pairs), total=count)
+                    label += f" ({sample_label})"
+                if seam_center is not None:
+                    label += " · " + iface("Generated seam (outline)")
+                labels.append({
+                    "pos_3d": anchor + Vector((0, 0, 0.05)),
+                    "text": label,
+                    "color": color[:3] + (1.0,),
+                })
 
         elif vtype == "existing_intersection":
             # Each pair is two elements, each a list of positions: three for a

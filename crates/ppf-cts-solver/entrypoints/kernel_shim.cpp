@@ -684,7 +684,7 @@ float shell_effective_strain_limit_abi(float strain_limit, float shrink_x,
 // A face outside the driver's dispatch gate reaches this with both shrink
 // factors seeded to zero, so its product is zero and the max reduction ignores
 // it, which is what that dispatch's cleared scratch does.
-// THE STRETCH INDICATOR IS NOT HERE AT ALL. `shell_stretch_terms` declares
+// THE STRETCH INDICATOR IS NOT HERE AT ALL. `shell_mixed_stretch_terms` declares
 // its own entry point beside its body
 // (`src/kernels/utility/face_deformation.kernel.cpp`, beside the gradient whose
 // singular values it selects from), and the rod's own half declares one beside

@@ -379,6 +379,14 @@ mkdir -p "$PKG/blender_addon/core"
 for helper in fem_scale.py fem_body_control_events.py; do
     cp "$SRC_DIR/blender_addon/core/$helper" "$PKG/blender_addon/core/$helper"
 done
+
+# Mixed-mesh frontend shares pure NumPy helpers with the add-on.
+mkdir -p "$PKG/blender_addon/mixed_mesh"
+for helper in drivers.py mixed_topology.py rigid_export.py static_anchors.py; do
+    cp "$SRC_DIR/blender_addon/mixed_mesh/$helper" "$PKG/blender_addon/mixed_mesh/$helper"
+done
+cp "$SRC_DIR/LICENSE-AutoClose-MIT.txt" "$PKG/LICENSE-AutoClose-MIT.txt"
+
 mkdir -p "$PKG/examples"
 rsync -a -m --include '*/' --include '*.ipynb' --include '*.py' --exclude '*' \
     "$SRC_DIR/examples/" "$PKG/examples/"

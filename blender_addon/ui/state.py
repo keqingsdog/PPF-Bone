@@ -1492,6 +1492,9 @@ class State(PropertyGroup):
 
 
 class SceneRoot(PropertyGroup):
+    # A UI-only ordered UUID list. Intentionally outside solver state,
+    # per-group presets and object data. Missing in old files means all left.
+    workbench_right_groups: StringProperty(default="", options={"HIDDEN"})
     state: _ppf_props.PointerProperty(type=State)  # pyright: ignore
     ssh_state: _ppf_props.PointerProperty(type=SSHState)  # pyright: ignore
     # Dedicated bone materials are unbounded authoring data, independent of

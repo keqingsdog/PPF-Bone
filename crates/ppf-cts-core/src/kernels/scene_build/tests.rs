@@ -603,6 +603,32 @@ fn rod_tri_offset_clean_geometry_passes() {
 }
 
 #[test]
+fn rod_tri_offset_exempts_only_the_actual_shared_endpoint() {
+    let v = [
+        0., 0., 0.,
+        1., 0., 0.,
+        0., 1., 0.,
+        0., 0., 1.,    // 3: separated far end
+        0., 0., 0.,    // 4: coincident with 0 but not welded
+        0.4, 0.3, 0.,  // 5: other end inside the triangle
+        0., 0., -1.,   // 6: other, non-incident triangle crosses the segment
+    ];
+    let check = |r| rod_tri_contact_offset_check(
+        &v, &[r], &[[0, 1, 2]], &[0.01], &[0.02], |_, _| false, |_, _| false,
+    );
+    check([0, 3]).unwrap();
+    check([3, 0]).unwrap();
+    for rod in [[4, 3], [0, 5], [5, 0]] {
+        assert!(matches!(check(rod), Err(RodTriOffsetViolation::VertexInsideOffset { .. })));
+    }
+    let other = rod_tri_contact_offset_check(
+        &v, &[[0, 3]], &[[0, 1, 2], [4, 1, 6]], &[0.01; 2], &[0.02],
+        |_, _| false, |_, _| false,
+    );
+    assert!(matches!(other, Err(RodTriOffsetViolation::VertexInsideOffset { tri_idx: 1, .. })));
+}
+
+#[test]
 fn rod_tri_offset_close_rod_violates() {
     let v = vec![
         0.0, 0.0, 0.0,

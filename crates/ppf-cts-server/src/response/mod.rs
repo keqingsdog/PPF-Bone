@@ -28,6 +28,7 @@ fn sealed_mesh_pcg_acceptance(session: &std::path::Path) -> Option<Value> {
 }
 
 mod scene_info;
+pub(crate) mod drive_resume;
  pub(crate) mod resume_request;
 mod shape;
 mod summary;
@@ -123,7 +124,17 @@ pub fn build_response(state: &ServerState, config: &EngineConfig) -> Value {
     if let Some(ref doc)=native_request {effective.requested_target_frame=doc["requested_target_frame"].as_i64().and_then(|v|i32::try_from(v).ok());effective.resume_from_frame=doc["restored_frame"].as_i64().and_then(|v|i32::try_from(v).ok());}
     let retained = !effective.root.is_empty()
         && crate::executor::retained_checkpoints(std::path::Path::new(&effective.root));
-    if retained {
+    let mut saved = if effective.root.is_empty() {
+        Vec::new()
+    } else {
+        scene_info::list_saved_state_frames(&effective.root)
+    };
+    // --load -1 resolves the newest on-disk frame, not the last surviving
+    // picker entry. Never silently rewind to an older compatible checkpoint.
+    let latest_on_disk = saved.last().copied();
+    let missing_drive_history = !retained
+        && drive_resume::filter(std::path::Path::new(&effective.root), &mut saved, config);
+    if retained || missing_drive_history {
         effective.resumable = false;
     }
     let state=&effective;
@@ -131,6 +142,10 @@ pub fn build_response(state: &ServerState, config: &EngineConfig) -> Value {
 
     if retained {
         m.insert("resume_block_reason".into(), Value::String("CHECKPOINTS_FROM_PREVIOUS_BUILD".into()));
+    } else if missing_drive_history {
+        m.insert("resume_block_reason".into(), Value::String(drive_resume::REASON.into()));
+    } else if saved.last().copied() != latest_on_disk {
+        m.insert("resume_latest_block_reason".into(), Value::String(drive_resume::REASON.into()));
     }
     if let Some(doc)=native_request {m.insert("resume_native_request".into(),doc);}
     shape::insert_progress(&mut m, state);
@@ -144,7 +159,6 @@ pub fn build_response(state: &ServerState, config: &EngineConfig) -> Value {
         // present (possibly empty) when a root is set, so the addon's
         // Resume dialog can populate its checkpoint list independently of
         // whether `scene_info.json` exists yet.
-        let saved = scene_info::list_saved_state_frames(&state.root);
         let info_path = session_dir(&PathBuf::from(&state.root));
         if state.build == Build::Built && saved.iter().any(|&frame| frame > 0) {
             if let Some(mode) = sealed_mesh_pcg_acceptance(&info_path) {
@@ -598,6 +612,29 @@ mod tests {
         assert_eq!(info["Last Saved"], "12");
         // The full ascending checkpoint list rides alongside scene_info.
         assert_eq!(r["saved_states"], json!([5, 12]));
+    }
+
+    #[test]
+    fn keyed_old_checkpoint_reports_reason_not_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_dir(dir.path());
+        std::fs::create_dir_all(session.join("bin")).unwrap();
+        std::fs::create_dir_all(session.join("output")).unwrap();
+        std::fs::write(session.join("output/state_5.bin.gz"), b"old").unwrap();
+        std::fs::write(session.join("bin/pdrd_object_animation_v1.json"), b"{}").unwrap();
+        let s = ServerState {
+            root: dir.path().to_string_lossy().into_owned(),
+            data: Data::Uploaded,
+            build: Build::Built,
+            solver: Solver::Idle,
+            resumable: true,
+            ..Default::default()
+        };
+        let r = build_response(&s, &EngineConfig::default());
+        assert_eq!(r["saved_states"], json!([]));
+        assert_eq!(r["resume_block_reason"], drive_resume::REASON);
+        assert_ne!(r["status"], "RESUMABLE");
+        assert!(s.resumable);
     }
 
     #[test]

@@ -218,6 +218,17 @@ def _build_entry(scene, group_index, pin_index, error_collector: list, *, alloca
         error_collector.append(iface_("Pin capture: only mesh pins can be captured"))
         return None
     obj, _, vg_name, _ = plan
+    mix_topology = None
+    if group.object_type == "MIXED":
+        from ...mixed_mesh.deformation import capture_guard
+        if pin_item.mixed_follow_owner:
+            error_collector.append(f"{obj.name}: 跟随物体关键帧的硬 Pin 不能叠加形变捕获")
+            return None
+        try:
+            mix_topology = capture_guard(obj)
+        except ValueError as exc:
+            error_collector.append(str(exc))
+            return None
     if not vg_name:
         error_collector.append(iface_("Pin capture: pin identifier is missing the vertex group"))
         return None
@@ -269,6 +280,7 @@ def _build_entry(scene, group_index, pin_index, error_collector: list, *, alloca
         "group_pointer": group.as_pointer(),
         "pin_pointer": pin_item.as_pointer(),
         "pin_indices": np.asarray(pin_indices, dtype=np.int64),
+        "mixed_topology": mix_topology,
         "object_type": group.object_type,
         "frame_start": frame_start,
         "frame_end": frame_end,
@@ -666,7 +678,7 @@ class OBJECT_OT_CapturePinDeformation(Operator):
                 _pin_obj = _rp(pin_item)
             except ValueError:
                 _pin_obj = None
-            if _pin_obj is None or _pin_obj.type != "MESH" or not pin_object_supports_capture(_pin_obj):
+            if _pin_obj is None or _pin_obj.type != "MESH" or not pin_object_supports_capture(_pin_obj, pin_item):
                 self.report(
                     {"WARNING"},
                     iface_(
@@ -926,14 +938,16 @@ class SOLVER_OT_PinCaptureAbort(Operator):
 # ---------------------------------------------------------------------------
 
 
-def pin_object_supports_capture(obj) -> bool:
+def pin_object_supports_capture(obj, pin_item=None) -> bool:
     """Cheap capture gate: enabled deformers or animated/driven shape keys.
 
     Never sample the depsgraph or move the timeline from a panel predicate.
     Keep this pin-specific instead of changing engine modifier classification.
     """
     from ...core.utils import static_mesh_deforms
-    return static_mesh_deforms(obj, None, allow_eval=False)
+    return (bool(pin_item is not None and pin_item.mixed_participation
+                 and (obj.animation_data or obj.parent or obj.constraints))
+            or static_mesh_deforms(obj, None, allow_eval=False))
 
 
 def pin_has_captured_anim(pin_item) -> bool:
@@ -1063,6 +1077,9 @@ def collect_capturable_pins(context, *, cheap: bool = False) -> list:
         if not group or not group.active or group.object_type == "STATIC":
             continue
         for pi, pin_item in enumerate(group.pin_vertex_groups):
+            if group.object_type == "MIXED" and (pin_item.mixed_follow_owner or not any(
+                    a.included and a.uuid == pin_item.object_uuid for a in group.assigned_objects)):
+                continue
             try:
                 plan = plan_pin_reference(pin_item)
                 if plan is None:
@@ -1076,7 +1093,7 @@ def collect_capturable_pins(context, *, cheap: bool = False) -> list:
                 raise
             if obj.type != "MESH":
                 continue
-            if not pin_object_supports_capture(obj):
+            if not pin_object_supports_capture(obj, pin_item):
                 continue
             if any(op.op_type == "TORQUE" for op in pin_item.operations):
                 continue

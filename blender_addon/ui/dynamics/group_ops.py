@@ -104,7 +104,7 @@ class OBJECT_OT_DeleteGroup(Operator):
         for obj_ref in group.assigned_objects:
             from ...core.uuid_registry import resolve_assigned
             obj = resolve_assigned(obj_ref)
-            if obj:
+            if obj and group.object_type != "MIXED":
                 reset_object_display(obj)
 
         # Delete the group by resetting to defaults (which now sets active=False)
@@ -193,7 +193,7 @@ class OBJECT_OT_DeleteAllGroups(Operator):
                 for obj_ref in group.assigned_objects:
                     from ...core.uuid_registry import resolve_assigned
                     obj = resolve_assigned(obj_ref)
-                    if obj:
+                    if obj and group.object_type != "MIXED":
                         reset_object_display(obj)
 
                 group.reset_to_defaults()
@@ -320,7 +320,10 @@ class OBJECT_OT_AddObjectsToGroup(Operator):
                 item = group.assigned_objects.add()
                 item.name = obj.name
                 item.uuid = obj_uid
-                if obj.type == "MESH":
+                if group.object_type == "MIXED":
+                    from ...mixed_mesh.slot_data import hydrate_group
+                    hydrate_group(group)
+                if obj.type == "MESH" and group.object_type != "MIXED":
                     obj.show_wire = True
                     obj.show_all_edges = True
                     # Wireframe requires faces: on an edge-only ROD it
@@ -339,7 +342,7 @@ class OBJECT_OT_AddObjectsToGroup(Operator):
                         if new_idx > 0:
                             obj.modifiers.move(new_idx, 0)
                 # Set object color to group color if overlay is enabled
-                if group.show_overlay_color:
+                if group.show_overlay_color and group.object_type != "MIXED":
                     obj.color = group.color
 
             apply_object_overlays()
@@ -355,7 +358,8 @@ class OBJECT_OT_AddObjectsToGroup(Operator):
             # feedback_narrow_user_owned_state_writes for the rule:
             # writes to user-owned viewport state are allowed inside
             # an explicit user-invoked operator's execute().
-            if group.show_overlay_color:
+            # Mixed draws an independent overlay in any Solid color mode.
+            if group.show_overlay_color and group.object_type != "MIXED":
                 for win in bpy.context.window_manager.windows:
                     for area in win.screen.areas:
                         if area.type != "VIEW_3D":
@@ -394,7 +398,7 @@ class OBJECT_OT_RemoveObjectFromGroup(Operator):
                 from ...core.uuid_registry import resolve_assigned
                 obj = resolve_assigned(assigned)
                 obj_uuid = assigned.uuid
-                if obj:
+                if obj and group.object_type != "MIXED":
                     reset_object_display(obj)
                     cleanup_mesh_cache(obj)
 

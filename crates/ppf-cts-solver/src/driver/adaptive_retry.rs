@@ -17,6 +17,7 @@ pub const REASON_NONE: u32 = crate::data::RETRY_REASON_NONE;
 pub const REASON_PCG_CAP: u32 = crate::data::RETRY_REASON_PCG_MAX_ITERATIONS;
 pub const REASON_UNSUPPORTED: u32 = crate::data::RETRY_REASON_UNSUPPORTED_STATE;
 
+#[cfg(test)]
 pub struct RetryAttempt {
     pub result: StepResult,
     pub continuation: u64,
@@ -41,9 +42,8 @@ pub struct RetryRun {
     pub final_remaining_budget: Option<u32>,
 }
 
-/// One concrete backend/native-attempt adapter. Production and CPU fake
-/// implementations both use the coordinator below, so budget, token, h
-/// halving, cancellation, and exactly-once cleanup are shared executable code.
+/// Scripted CPU tests use the same coordinator as the live backend.
+#[cfg(test)]
 pub trait RetryAttemptOps {
     fn prepare_and_advance(
         &mut self,
@@ -56,18 +56,21 @@ pub trait RetryAttemptOps {
     fn finish(&mut self);
 }
 
+#[cfg(test)]
 pub struct ClosureRetryAttemptOps<A, C, F> {
     attempt: A,
     cancel: C,
     finish: F,
 }
 
+#[cfg(test)]
 impl<A, C, F> ClosureRetryAttemptOps<A, C, F> {
     pub fn new(attempt: A, cancel: C, finish: F) -> Self {
         Self { attempt, cancel, finish }
     }
 }
 
+#[cfg(test)]
 impl<A, C, F> RetryAttemptOps for ClosureRetryAttemptOps<A, C, F>
 where
     A: FnMut(f32, u32, u64, u32) -> RetryAttempt,
@@ -81,28 +84,18 @@ where
     fn finish(&mut self) { (self.finish)(); }
 }
 
-/// Run complete candidates from one accepted start. `prepare_and_advance`
-/// owns the real input/seed preparation and native call; this coordinator owns
-/// only retry policy. `finish` is invoked once on every ordinary return path.
+#[cfg(test)]
 pub fn run_adaptive_attempts<O: RetryAttemptOps>(
-    ops: &mut O,
-    nominal_h: f32,
-    start_time: f64,
-    rejection_budget: u32,
+    ops: &mut O, nominal_h: f32, start_time: f64, budget: u32,
 ) -> RetryRun {
-    run_attempts(ops, nominal_h, start_time, rejection_budget, |result| {
-        !result.success() && result.retry_reason == REASON_PCG_CAP
-    })
+    run_script(ops, nominal_h, start_time, budget, false)
 }
 
-/// The caller starts at the authored duration every logical step. A consumed
-/// budget or destroyed continuation cannot turn any other failure into retry.
+#[cfg(test)]
 pub(crate) fn run_ordinary_attempts<O: RetryAttemptOps>(
-    ops: &mut O,
-    nominal_h: f32,
-    start_time: f64,
+    ops: &mut O, nominal_h: f32, start_time: f64,
 ) -> RetryRun {
-    run_attempts(ops, nominal_h, start_time, ORDINARY_MAX_REJECTIONS, ordinary_retryable)
+    run_script(ops, nominal_h, start_time, ORDINARY_MAX_REJECTIONS, true)
 }
 
 pub(crate) fn ordinary_retryable(result: &StepResult) -> bool {
@@ -119,57 +112,51 @@ pub(crate) fn ordinary_retryable(result: &StepResult) -> bool {
     }
 }
 
-fn run_attempts<O: RetryAttemptOps>(
-    ops: &mut O,
-    nominal_h: f32,
-    start_time: f64,
-    rejection_budget: u32,
-    classify: impl Fn(&StepResult) -> bool,
-) -> RetryRun {
-    let mut requested_h = nominal_h;
-    let mut remaining = rejection_budget;
-    let mut continuation = 0u64;
-    let mut retry_count = 0u32;
-    let mut events = Vec::new();
-    let result = loop {
-        let attempt = ops.prepare_and_advance(
-            requested_h,
-            retry_count,
-            continuation,
-            remaining,
-        );
-        let retryable = attempt.continuation != 0 && classify(&attempt.result);
-        if retryable {
-            let next_budget = remaining_after(remaining, attempt.result.retry_rejections, true);
-            let next_h = next_half_h(requested_h, start_time);
-            if let (Some(next_h), Some(next_budget)) = (next_h, next_budget) {
-                events.push(RetryEvent {
-                    attempt_index: retry_count,
-                    requested_h,
-                    iterations: attempt.result.retry_iterations,
-                    residual: attempt.result.retry_residual,
-                    native_rejections: attempt.result.retry_rejections,
-                    next_h,
-                    remaining_budget: next_budget,
-                });
-                requested_h = next_h;
-                remaining = next_budget;
-                continuation = attempt.continuation;
-                retry_count += 1;
-                continue;
-            }
-        }
-        if attempt.continuation != 0 {
-            ops.cancel(attempt.continuation);
-        }
-        break attempt.result;
-    };
-    ops.finish();
-    RetryRun { save_requested:false, result, requested_h, retry_count, events, final_remaining_budget:None }
+/// Turn the C entry's result into a typed decision. Do not infer a PCG
+/// refusal from a generic failed step, or promote a generic Newton failure.
+pub(crate) fn classify_entry(
+    result: StepResult, continuation: u64, requested: f32, ordinary: bool,
+) -> super::HostAdvanceOutcome {
+    use super::HostAdvanceOutcome as O;
+    if result.success() {
+        O::Accepted(result)
+    } else if ordinary {
+        O::OrdinaryRetry {result, continuation, failed_dt: requested}
+    } else if result.retry_reason == REASON_PCG_CAP {
+        O::PcgCap {result, continuation, failed_dt: requested}
+    } else {
+        O::Refused(result)
+    }
 }
 
-/// Material-aware host coordinator. The callback must resample every authored
-/// input and restore its pre-override seed for each requested h.
+#[cfg(test)]
+fn run_script<O: RetryAttemptOps>(
+    ops: &mut O, h: f32, start: f64, budget: u32, ordinary: bool,
+) -> RetryRun {
+    let ops = std::cell::RefCell::new(ops);
+    run_host_attempts(
+        |h,i,token,remaining| {
+            let a = ops.borrow_mut().prepare_and_advance(h, i, token, remaining);
+            Ok(classify_entry(a.result, a.continuation, h, ordinary))
+        },
+        |token| { ops.borrow_mut().cancel(token); Ok(()) },
+        || { ops.borrow_mut().finish(); Ok(()) }, h, start, budget,
+    ).unwrap()
+}
+
+/// All rejected physical candidates share one immutable start, continuation
+/// lifecycle and rejection budget. Halve the actual failed duration after any
+/// event or CCD cut, never the larger authored request.
+fn half_retry(
+    start: f64, requested: f32, failed: f32, remaining: u32, native: u32,
+) -> Option<(f32, u32)> {
+    let next = next_half_h(failed, start)?;
+    (next < requested).then_some((next, remaining_after(remaining, native, true)?))
+}
+
+/// Single production coordinator for ordinary CPU, controlled rigid motion,
+/// host kinematics, and the explicit adaptive lanes. The callback re-plans and
+/// re-samples all authored inputs from the same accepted start on each attempt.
 pub fn run_host_attempts<A,C,F>(mut attempt:A,mut cancel:C,mut finish:F,initial_h:f32,start:f64,budget:u32)
     ->Result<RetryRun,super::scene::Fatal>
 where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::Fatal>,
@@ -204,7 +191,8 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
                 remaining = next_budget.unwrap();
                 token = continuation;
                 count += 1;
-            }            O::SaveRequested{continuation}=>{
+            }
+            O::SaveRequested{continuation}=>{
                 if continuation==0 {return Err(super::scene::Fatal::invariant("HOST_SAVE: missing continuation"));}
                 cancel(continuation)?;
                 let mut result=StepResult::default();result.newton_progress=false;
@@ -218,17 +206,39 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
                 remaining=remaining_after(remaining,result.retry_rejections,false).ok_or_else(||super::scene::Fatal::invariant("HOST_RETRY: refused native rejection budget overflow"))?;
                 return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
             }
-            O::OrdinaryRetry{..}=>unreachable!("ordinary fallback uses the static attempt coordinator"),
-            O::PcgCap{result,continuation,failed_dt}=>{
-                let next_budget=remaining_after(remaining,result.retry_rejections,true);
-                let next_h=next_half_h(failed_dt,start);
-                if continuation==0 || next_budget.is_none() || next_h.is_none(){
+            O::OrdinaryRetry{result, continuation, ..} if !ordinary_retryable(&result) => {
+                if continuation != 0 { cancel(continuation)?; }
+                return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
+            }
+            O::OrdinaryRetry{result, continuation, failed_dt} |
+            O::PcgCap{result,continuation,failed_dt} => {
+                let retry = half_retry(start, h, failed_dt, remaining, result.retry_rejections)
+                    .filter(|_| continuation != 0);
+                let Some((new_h, new_budget)) = retry else {
                     if continuation!=0 {if let Err(error)=cancel(continuation){return Err(super::scene::Fatal::invariant(format!("PCG cap iterations={} residual={:?} requested_h={:?}; cancellation failed: {}",result.retry_iterations,result.retry_residual,h,error.detail)));}}
                     return Ok(RetryRun{save_requested:false,result,requested_h:h,retry_count:count,events,final_remaining_budget:Some(remaining)});
-                }
-                let new_h=next_h.unwrap();let new_budget=next_budget.unwrap();
+                };
                 events.push(RetryEvent{attempt_index:count,requested_h:h,iterations:result.retry_iterations,residual:result.retry_residual,native_rejections:result.retry_rejections,next_h:new_h,remaining_budget:new_budget});
                 h=new_h;remaining=new_budget;token=continuation;count+=1;
+            }
+            O::PrescribedRejected{refusal, continuation} => {
+                let retry = half_retry(start, h, refusal.failed_dt, remaining, refusal.native_rejections)
+                    .filter(|_| continuation != 0);
+                let Some((new_h, new_budget)) = retry else {
+                    let mut original = refusal.original;
+                    if continuation != 0 {
+                        if let Err(e) = cancel(continuation) {
+                            original.detail.push_str(&format!("; prescribed continuation cancellation failed: {}", e.detail));
+                        }
+                    }
+                    original.detail.push_str(&format!("; PDRD_OBJECT_ANIMATION_SWEEP_UNRESOLVED: {:?} after {count} retries, budget exhausted or dt cannot advance", refusal.cause));
+                    return Err(original);
+                };
+                ::log::info!("PRESCRIBED_RETRY cause={:?} start={start:.17e} requested={h:.9e} failed_h={:.9e} retry_h={new_h:.9e} remaining={new_budget}", refusal.cause, refusal.failed_dt);
+                h = new_h;
+                remaining = new_budget;
+                token = continuation;
+                count += 1;
             }
             O::NewtonCapRejected{refusal,continuation}=>{
                 let next_budget=remaining_after(remaining,refusal.native_rejections,true);
@@ -386,6 +396,65 @@ mod tests {
             token:super::super::soft_joints::MaterialFrameCandidateRejection{generation:1,start_bits:1f64.to_bits(),dt_bits:h.to_bits(),row:1,side:1,vertices:[0,1,2,3],fault:259,statuses:[0,259,0,0],reason:super::super::soft_joints::MaterialFrameRejectReason::StrictF32Negative},
             original:super::super::scene::Fatal::invariant("material frame prepare: row 1, native fault 259"),native_rejections:0}}
     }
+
+    fn prescribed(h: f32, continuation: u64, native_rejections: u32) -> super::super::HostAdvanceOutcome {
+        use super::super::{step::{PrescribedCause, PrescribedRefusal}, HostAdvanceOutcome, scene::Fatal};
+        HostAdvanceOutcome::PrescribedRejected {
+            continuation,
+            refusal: PrescribedRefusal {
+                failed_dt: h, cause: PrescribedCause::CurvedSweep, native_rejections,
+                original: Fatal::invariant("controlled C2"),
+            },
+        }
+    }
+
+    #[test]
+    fn controlled_event_ccd_and_solver_caps_share_one_budget() {
+        use super::super::HostAdvanceOutcome as O;
+        let mut attempts = vec![];
+        let mut finished = 0;
+        let run = run_host_attempts(|h, index, token, remaining| {
+            attempts.push((h, token, remaining));
+            Ok(match index {
+                0 => O::KinematicsShortened { actual_h: 0.006, continuation: 7 },
+                1 => prescribed(0.004, 9, 1), // earlier key than requested
+                2 => {
+                    let mut result = host_success();
+                    result.pcg_success = false;
+                    result.retry_reason = REASON_PCG_CAP;
+                    O::PcgCap { result, continuation: 11, failed_dt: 0.001 }
+                }
+                3 => O::Accepted(host_success()),
+                _ => panic!("unexpected retry"),
+            })
+        }, |_| panic!("must consume the continuation exactly once"),
+        || { finished += 1; Ok(()) }, 0.008, 1., 4).unwrap();
+        assert_eq!(attempts, [(0.008,0,4), (0.006 * 0.99,7,3), (0.002,9,1), (0.0005,11,0)]);
+        assert_eq!(run.final_remaining_budget, Some(0));
+        assert_eq!(run.retry_count, 3);
+        assert_eq!(finished, 1);
+    }
+
+    #[test]
+    fn controlled_exhaustion_cancels_once_without_losing_the_first_error() {
+        use super::super::scene::Fatal;
+        for (failed, start, budget) in [(0.004, 0., 0), (0.004, 1e18, 16), (f32::NAN, 0., 16)] {
+            let mut cancelled = vec![];
+            let mut finished = 0;
+            let outcome = run_host_attempts(|_, i, _, _| {
+                assert_eq!(i, 0);
+                Ok(prescribed(failed, 7, 0))
+            }, |token| { cancelled.push(token); Err(Fatal::invariant("cancel failed")) },
+            || { finished += 1; Err(Fatal::invariant("finish failed")) }, 0.008, start, budget);
+            let err = outcome.err().expect("no viable next step");
+            for text in ["controlled C2", "CurvedSweep", "cancel failed", "finish failed"] {
+                assert!(err.detail.contains(text), "{}", err.detail);
+            }
+            assert_eq!(cancelled, [7]);
+            assert_eq!(finished, 1);
+        }
+    }
+
     #[test] fn host_chart_swing_and_cg_share_one_budget() {
         use super::super::{HostAdvanceOutcome as O,scene::Fatal,step::{ChartHostRefusal,SwingHostRefusal},joints::{test_chart_token,test_swing_token}};
         let mut samples=Vec::new();let mut finished=0;

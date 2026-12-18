@@ -140,6 +140,10 @@ fn affine_clipped_correction_enabled() -> bool {
         .is_some_and(|value| value == "1"))
 }
 #[cfg(all(test,feature="cpu"))]
+pub(super) fn arm_private_pcg_only() {
+    PRIVATE_TEST_B3_PCG.store(2, std::sync::atomic::Ordering::SeqCst);
+}
+#[cfg(all(test,feature="cpu"))]
 pub(super) fn arm_private_b3_pcg(){PRIVATE_TEST_B3_DT.store(0,std::sync::atomic::Ordering::SeqCst);PRIVATE_TEST_B3_PCG.store(1,std::sync::atomic::Ordering::SeqCst);}
 #[cfg(all(test,feature="cpu"))]
 pub(super) fn private_b3_dt()->f32{f32::from_bits(PRIVATE_TEST_B3_DT.load(std::sync::atomic::Ordering::SeqCst))}
@@ -455,6 +459,44 @@ fn root_boundary_ready(preserve_boundary:bool,full_sweep_accepted:bool,step:u32,
     !preserve_boundary || full_sweep_accepted || step.saturating_add(1)>=maximum
 }
 
+/// A contact cut is a safe Newton iterate, not necessarily the end of a
+/// host-sampled hard-pin step. Delay B3 inside its *existing* iteration
+/// budget. The last slot still takes the normal shortened-step path.
+fn host_contact_pending(
+    eligible: bool, sweep_complete: bool, step: u32, maximum: u32,
+    toi: f32, rescale: f32, strain: f32,
+) -> bool {
+    eligible && maximum != 0 && toi > 0.0 && toi < 1.0
+        && rescale == 1.0 && strain == 1.0
+        && !root_boundary_ready(true, sweep_complete, step, maximum)
+}
+
+/// A free rigid body precludes B3's affine mesh-only prefix, even
+/// when the pin sampler is affine. Keep the ordinary B3 route while
+/// it can still request a shorter replay. Even at the terminal retry
+/// exclude all pull/additive goals, driven bodies and history paths.
+fn terminal_host_retry(remaining: Option<u32>, continuation: bool) -> bool {
+    continuation && remaining == Some(0)
+}
+
+fn mixed_host_replay(
+    kinematic: bool, continuing: bool, bodies: usize, mesh_vertices: usize,
+    controlled: bool, history_free: bool, contact_and_pin_reduction: bool,
+    hard_pins: bool, has_pull: bool,
+) -> bool {
+    kinematic && continuing && bodies != 0 && mesh_vertices != 0
+        && !controlled && history_free && contact_and_pin_reduction && hard_pins && !has_pull
+}
+
+/// Continue only a proper contact cut that advanced by at least the
+/// configured fraction of the remaining sweep. A second (rigid) cut
+/// or a stalled clock must still go through the original B3 refusal.
+fn mixed_contact_progress(
+    eligible: bool, rigid_sweep_complete: bool, toi: f32, target: f32,
+) -> bool {
+    eligible && rigid_sweep_complete && target > 0.0 && toi >= target
+}
+
 fn final_integration_dt(dt: f32, advanced: f64) -> f32 {
     (f64::from(dt) * advanced) as f32
 }
@@ -555,9 +597,63 @@ pub(crate) struct ChartHostRefusal {
 pub(crate) struct MaterialSpinHostRefusal {pub failed_dt:f32,pub generation:u64,pub start_bits:u64,pub original:Fatal,pub native_rejections:u32}
 pub(crate) struct NewtonCapHostRefusal {pub failed_dt:f32,pub generation:u64,pub start_bits:u64,pub native_rejections:u32,pub step:u32,pub last_toi:f32,pub original:Fatal}
 pub(crate) struct KinematicsRefusal { pub actual_dt: f32, pub original: Fatal, pub native_rejections: u32 }
-pub(super) enum HostDomainRefusal { Kinematics(KinematicsRefusal), Fem(FemHostRefusal), Swing(SwingHostRefusal), Chart(ChartHostRefusal), MaterialSpin(MaterialSpinHostRefusal), NewtonCap(NewtonCapHostRefusal) }
+/// Issued only by the named precommit gates. A generic CUDA fault, failed
+/// pin, invalid start, intersection or postcommit error is NOT a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrescribedCause {
+    NewtonLimit,
+    CcdNoProgress,
+    RoundedSearch,
+    RigidSweep,
+    Endpoint,
+    CurvedSweep,
+}
+
+pub(crate) struct PrescribedRefusal {
+    pub failed_dt: f32,
+    pub original: Fatal,
+    pub cause: PrescribedCause,
+    pub native_rejections: u32,
+}
+
+#[derive(Default)]
+struct TrialEvidence {
+    terminal_replay: bool,
+    newton: Option<NewtonCap>,
+    pcg_h: Option<f32>,
+    prescribed: Option<(PrescribedCause, f32)>,
+}
+
+impl TrialEvidence {
+    fn prescribed_refusal(
+        &self, outcome: &FatalResult<StepResult>, motion: bool, native_rejections: u32,
+    ) -> Option<PrescribedRefusal> {
+        let (cause, failed_dt) = self.prescribed?;
+        if !failed_dt.is_finite() || failed_dt <= 0. { return None; }
+        let original = match outcome {
+            Err(e) if cause == PrescribedCause::RoundedSearch && motion => e.clone(),
+            Ok(r) if r.retry_reason == crate::data::RETRY_REASON_NONE && r.pcg_success
+                && r.intersection_free && r.pin_feasible && r.contact_separated => {
+                let qualified = match cause {
+                    PrescribedCause::NewtonLimit => motion && r.ccd_success && !r.newton_progress
+                        && self.newton.is_some_and(|cap| cap.last_toi.is_finite() && cap.dt == failed_dt),
+                    PrescribedCause::CcdNoProgress | PrescribedCause::RigidSweep
+                        | PrescribedCause::Endpoint => motion && !r.ccd_success && r.newton_progress,
+                    PrescribedCause::CurvedSweep => !r.ccd_success && r.newton_progress,
+                    PrescribedCause::RoundedSearch => false,
+                };
+                if !qualified {return None;}
+                Fatal::invariant(format!("PRESCRIBED_TRIAL_REJECTED: {cause:?} failed_dt={failed_dt:?}"))
+            }
+            _ => return None,
+        };
+        Some(PrescribedRefusal {failed_dt, original, cause, native_rejections})
+    }
+}
+
+pub(super) enum HostDomainRefusal { Prescribed(PrescribedRefusal), Kinematics(KinematicsRefusal), Fem(FemHostRefusal), Swing(SwingHostRefusal), Chart(ChartHostRefusal), MaterialSpin(MaterialSpinHostRefusal), NewtonCap(NewtonCapHostRefusal) }
 impl HostDomainRefusal {
-    fn original(&self)->&Fatal {match self {Self::Kinematics(v)=>&v.original,Self::Fem(v)=>&v.original,Self::Swing(v)=>&v.original,Self::Chart(v)=>&v.original,Self::MaterialSpin(v)=>&v.original,Self::NewtonCap(v)=>&v.original}}
+    fn original(&self)->&Fatal {match self {Self::Prescribed(v)=>&v.original,Self::Kinematics(v)=>&v.original,Self::Fem(v)=>&v.original,Self::Swing(v)=>&v.original,Self::Chart(v)=>&v.original,Self::MaterialSpin(v)=>&v.original,Self::NewtonCap(v)=>&v.original}}
 }
 pub(super) unsafe fn advance_host<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState,
     control_boundary_already_applied:bool,rejection_budget:u32,allow_cg:bool,allow_fem:bool,allow_swing:bool,allow_newton:bool,prepared:Option<crate::joint_root_motion_state::NativeStep>,allow_kinematics:bool,
@@ -565,56 +661,10 @@ pub(super) unsafe fn advance_host<D:Device>(device:&mut D,data:&DataSet,param:*m
     ->FatalResult<(StepResult,Option<HostDomainRefusal>,Option<f32>)> {
     let mut refusal=None;
     let mut pcg_failed_dt=None;
-    let route_domain=allow_kinematics||allow_fem||allow_swing||state.joints.material_spin_active()||state.joints.soft.material_spin_active();
+    let route_domain=super::control_plan::driven(state)||allow_kinematics||allow_fem||allow_swing||state.joints.material_spin_active()||state.joints.soft.material_spin_active();
     let result=advance_impl(device,data,param,state,control_boundary_already_applied,Some(rejection_budget),allow_cg,allow_fem,allow_swing,allow_newton,
         if route_domain{Some(&mut refusal)}else{None},prepared,Some(&mut pcg_failed_dt),allow_kinematics,affine_pins,false,false)?;
     Ok((result,refusal,pcg_failed_dt))
-}
-
-fn object_hint_numeric_refusal(r: &StepResult, newton_cap: bool, object_c2: bool, rejected: u32) -> bool {
-    if rejected != 0 || !r.intersection_free || !r.pin_feasible || !r.contact_separated {
-        return false;
-    }
-    if r.retry_reason == crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {
-        return r.ccd_success && !r.pcg_success && r.newton_progress && r.retry_residual.is_finite();
-    }
-    r.retry_reason == crate::data::RETRY_REASON_NONE && r.pcg_success
-        && ((newton_cap && r.ccd_success && !r.newton_progress)
-            || (object_c2 && !r.ccd_success && r.newton_progress))
-}
-
-#[cfg(test)]
-mod object_hint_fallback_tests {
-    use super::*;
-
-    #[test]
-    fn fallback_is_only_for_initial_speculation_with_a_typed_numeric_reason() {
-        let mut result = StepResult {
-            ccd_success: true, pcg_success: true, intersection_free: true,
-            newton_progress: true, pin_feasible: true, contact_separated: true,
-            ..Default::default()
-        };
-        assert!(!object_hint_numeric_refusal(&result, false, false, 0));
-        result.ccd_success=false;
-        assert!(!object_hint_numeric_refusal(&result, false, false, 0));
-        assert!(object_hint_numeric_refusal(&result, false, true, 0));
-        assert!(!object_hint_numeric_refusal(&result, false, true, 1));
-        result.intersection_free=false;
-        assert!(!object_hint_numeric_refusal(&result, false, true, 0));
-        result.intersection_free=true;
-        result.ccd_success=true;
-        result.newton_progress=false;
-        assert!(object_hint_numeric_refusal(&result, true, false, 0));
-        result.newton_progress=true;
-        result.pcg_success=false;
-        result.retry_reason=crate::data::RETRY_REASON_PCG_MAX_ITERATIONS;
-        result.retry_residual=0.1;
-        assert!(object_hint_numeric_refusal(&result, false, false, 0));
-        result.retry_residual=f32::NAN;
-        assert!(!object_hint_numeric_refusal(&result, false, false, 0));
-        result.retry_reason=crate::data::RETRY_REASON_UNSUPPORTED_STATE;
-        assert!(!object_hint_numeric_refusal(&result, false, false, 0));
-    }
 }
 
 unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet,state:&mut SolverState,
@@ -629,15 +679,11 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
     let max_rejections=retry_budget.unwrap_or(super::adaptive_retry::MAX_REJECTIONS);
     let rotating_root=state.roots.rotating();
     let object_animation=state.object_motion.active();
-    static OBJECT_CURVE_RETRY_HINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let object_retry_hint=object_animation && (*param).playback==1.0
-        && state.roots.transaction.is_none() && state.fem_roots.runtime.is_none()
-        && prepared.is_none() && !allow_kinematics && domain_sink.is_none()
-        && *OBJECT_CURVE_RETRY_HINT.get_or_init(|| std::env::var_os("PPF_OBJECT_MOTION_CURVE_RETRY_HINT").is_some_and(|v|v=="1"));
+    let controlled = super::control_plan::driven(state);
     let acceptance_retry_root=root_acceptance_retry_enabled() && state.roots.active();
-    let direct = !object_animation && !rotating_root && !acceptance_retry_root
+    let direct = !controlled && !rotating_root && !acceptance_retry_root
         && !state.joints.has_control() && !state.joints.soft.active() && !adaptive_retry && !allow_kinematics;
-    if direct {let mut committed=false;let outcome=advance_trial(device,data,param,state,false,false,None,&mut committed,&mut None,&mut None,None);if !outcome.as_ref().is_ok_and(|r|r.success()){state.fem_roots.abort();}return outcome;}
+    if direct {let mut committed=false;let outcome=advance_trial(device,data,param,state,false,false,None,&mut committed,&mut TrialEvidence::default(),&mut None,None);if !outcome.as_ref().is_ok_and(|r|r.success()){state.fem_roots.abort();}return outcome;}
     use ppf_cts_compute::{Buffer,AllocLabel};
     // Buffer has no releasing Drop. Keep every handle reachable even when a
     // size/copy/restore returns early, then explicitly attempt all four frees.
@@ -658,7 +704,9 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
         let continuous=state.joints.twist_selection().is_some();
         let material_spin=state.joints.material_spin_active();
         let fem_material_spin=state.joints.soft.material_spin_active();
-        let needs_full_trial_snapshot=object_animation||continuous||material_spin||state.joints.soft.active()||allow_kinematics;
+        let before_motion=state.object_motion.interval();
+        let before_record = state.mesh_friction.as_ref().and_then(|memory| memory.record_schedule());
+        let needs_full_trial_snapshot=controlled||continuous||material_spin||state.joints.soft.active()||allow_kinematics;
         let before_clock=((*param).time,(*param).time_f32,(*param).prev_dt,(*param).dt);
         let before_root=state.roots.transaction.clone();
         let before_fem=state.fem_roots.runtime.clone();
@@ -673,19 +721,11 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             device.copy(accepted_previous.handle(),0,state.positions_prev.handle(),0,state.positions_prev.len()*std::mem::size_of::<f32>())?;
             state.joints.curves.snapshot_trial(device)?
         } else {None};
-        let mut requested=if object_retry_hint {state.object_motion.take_retry_hint(history.0,history.2)} else {None};
-        if let Some(h)=requested {
-            log::message!("PDRD_OBJECT_ANIMATION_RETRY_HINT start={:.17e} initial_h={h:.9e} incoming_h={:.9e}",history.0,history.2);
-        }
-        let mut hinted_trial=requested.is_some();
-        let mut hint_fell_back=false;
-        let mut curve_rejections=0;
+        let mut requested=None;
         let mut rejections=0u32;
         loop {
             let retry=rejections;
             state.roots.retry_step(requested);
-            state.object_motion.trial_curve_refused=false;
-            state.object_motion.trial_ends_at_boundary=false;
             state.joints.reset_candidate_retry()?;
             if material_spin {
                 state.joints.begin_material_spin_trial()?;
@@ -705,13 +745,21 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 !state.hard.active() && state.roots.transaction.is_none() && state.fem_roots.runtime.is_none() && state.joints.swing_retry_scope_supported();
             let mut committed=false;
             let newton_scope=allow_newton && domain_sink.is_some() && super::newton_root_scope(state,(*param).playback);
-            let mut newton_candidate=None;
+            let mut evidence = TrialEvidence {
+                terminal_replay: terminal_host_retry(retry_budget, state.host_retry_pending.is_some()),
+                ..Default::default()
+            };
             let mut kinematics_shortened=if allow_kinematics {Some(0.0)} else {None};
-            let outcome=advance_trial(device,data,param,state,adaptive_retry,swing_scope_supported,prepared,&mut committed,&mut newton_candidate,&mut kinematics_shortened,affine_pins);
-            let was_hinted=std::mem::take(&mut hinted_trial);
-            if object_retry_hint && state.object_motion.trial_curve_refused {curve_rejections+=1;}
-            let root_pcg=newton_scope && !committed && outcome.as_ref().is_ok_and(|r|r.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
-            let root_pcg_dt=if root_pcg {state.roots.trial_dt().filter(|h|h.is_finite() && *h>0.)} else {None};
+            let outcome=advance_trial(device,data,param,state,adaptive_retry,swing_scope_supported,prepared,&mut committed,&mut evidence,&mut kinematics_shortened,affine_pins);
+            if !committed && !outcome.as_ref().is_ok_and(|result| result.success()) {
+                if let Some(memory) = state.mesh_friction.as_mut() {
+                    memory.abandon_record(before_record);
+                }
+            }
+            let newton_candidate = evidence.newton;
+            let root_pcg=(newton_scope || controlled || allow_kinematics) && !committed
+                && outcome.as_ref().is_ok_and(|r|r.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS);
+            let root_pcg_dt=if root_pcg {evidence.pcg_h.filter(|h|h.is_finite() && *h>0.)} else {None};
             if !committed && outcome.is_err() && (material_spin||fem_material_spin) {
                 let faults=state.joints.curves.snapshot_faults(device)?;
                 if (!faults.is_empty()||state.joints.soft.material_spin_base_fault()) && faults.iter().all(|(family,_,code)|matches!(*family,"angular"|"fem") && *code==8) && state.joints.material_spin_control_retry_compatible(device)? {
@@ -722,12 +770,6 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             // a trial failure: preserve the original outcome and never route it
             // through root/FEM abort or any automatic retry path.
             if needs_full_trial_snapshot && committed {
-                if object_retry_hint && !hint_fell_back && outcome.as_ref().is_ok_and(|r|r.success()) {
-                    if let Some(h)=state.object_motion.observe_retry_hint((*param).time,history.2,requested,
-                        curve_rejections!=0,rejections>curve_rejections) {
-                        log::message!("PDRD_OBJECT_ANIMATION_RETRY_HINT_SAVED endpoint={:.17e} next_h={h:.9e} c2_rejections={curve_rejections}",(*param).time);
-                    }
-                }
                 state.roots.retry_step(None);
                 return outcome.map(|mut result|{result.retry_rejections=rejections;result});
             }
@@ -766,6 +808,13 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                         (None,None)=>{},_=>return Err(Fatal::invariant("continuous rollback FEM identity changed")),
                     }
                     state.fem_roots.attempt=before_fem_attempt.clone();state.fem_roots.accepted_steps=before_fem_steps;state.fem_roots.prepared_end=before_fem_end;
+                    if controlled {
+                        // Accepted Euler and spring angles are C5-only. All
+                        // trial-local targets, history caches and dt are stale.
+                        state.object_motion.set_interval(before_motion.0, before_motion.1);
+                        state.object_force.begin_trial();
+                        state.roots.invalidate_trial_targets(device).map_err(Fatal::from)?;
+                    }
                     state.joints.curves.restore_trial(device,&before_curves)?;
                     state.joints.soft.invalidate_trial_cache();
                     state.restoring_commit_count=before_restoring.0;state.restoring_commit_time=before_restoring.1;
@@ -775,21 +824,6 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 if let Err(error)=rollback {
                     ::log::error!("continuous pre-C5 rollback failed; original failure retained: {:?}",error);
                     return match outcome {Err(mut original)=>{original.detail.push_str(&format!("; trial rollback failed: {}",error.detail));Err(original)},Ok(_)=>Err(error)};
-                }
-                // A single speculative prediction gets no retry budget of its own.
-                // Restart the original schedule only after the normal pre-C5
-                // rollback succeeded for an explicitly classified numeric refusal.
-                if was_hinted && !state.joints.candidate_has_fatal_fault()
-                    && state.joints.candidate_retry_dt().is_none()
-                    && state.joints.material_spin_retry_dt().is_none()
-                    && state.joints.soft.candidate_rejection().is_none()
-                    && outcome.as_ref().is_ok_and(|r| object_hint_numeric_refusal(r,
-                        newton_candidate.is_some(),state.object_motion.trial_curve_refused,rejections)) {
-                    log::message!("PDRD_OBJECT_ANIMATION_RETRY_HINT_FALLBACK start={:.17e} incoming_h={:.9e}",history.0,history.2);
-                    requested=None;
-                    curve_rejections=0;
-                    hint_fell_back=true;
-                    continue;
                 }
             }
             if allow_kinematics && !committed {
@@ -806,12 +840,13 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                     refused.newton_progress = false;
                     return Ok(refused);
                 }
-            }            if newton_scope && !committed && !outcome.as_ref().is_ok_and(|r|r.success()) {
+            }
+            if newton_scope && !committed && !outcome.as_ref().is_ok_and(|r|r.success()) {
                 state.roots.invalidate_trial_targets(device).map_err(Fatal::from)?;
             }
             if root_pcg {
-                let failed=root_pcg_dt.ok_or_else(||Fatal::invariant("HOST_NEWTON_PCG: missing actual trial dt after rollback"))?;
-                *pcg_sink.as_deref_mut().ok_or_else(||Fatal::invariant("HOST_NEWTON_PCG: missing host sink after rollback"))?=Some(failed);
+                let failed=root_pcg_dt.ok_or_else(||Fatal::invariant("HOST_PCG: missing actual trial dt after rollback"))?;
+                *pcg_sink.as_deref_mut().ok_or_else(||Fatal::invariant("HOST_PCG: missing host sink after rollback"))?=Some(failed);
             }
             if newton_scope && !committed {
                 if let (Some(NewtonCap{dt:failed_dt,step,last_toi,..}),Ok(result))=(newton_candidate,outcome.as_ref()) {
@@ -868,8 +903,25 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 let mut result=StepResult::default();result.newton_progress=false;result.retry_rejections=rejections;
                 return Ok(result);
             }
-            if (acceptance_retry_root || (object_animation && !state.roots.curve_retry)) && root_trial_needs_subdivision(&outcome) {
-                let failed_dt=state.roots.trial_dt().or_else(||state.object_motion.trial_dt(history.0))
+            // A driven attempt ends here. Only a typed refusal after a
+            // successful rollback may request a fresh globally sampled trial.
+            // No native-only half-step, sticky prediction, or stale host pins.
+            if controlled && !committed && !state.joints.candidate_has_fatal_fault() {
+                if let Some(mut refusal) = evidence.prescribed_refusal(&outcome, object_animation, rejections) {
+                    if let Some(plan) = prepared {
+                        refusal.failed_dt = super::control_plan::scene_h(plan, refusal.failed_dt, (*param).playback);
+                    }
+                    state.roots.retry_step(None);
+                    let Some(sink) = domain_sink.as_deref_mut() else {return outcome};
+                    *sink = Some(HostDomainRefusal::Prescribed(refusal));
+                    let mut result = StepResult::default();
+                    result.newton_progress = false;
+                    result.retry_rejections = rejections;
+                    return Ok(result);
+                }
+            }
+            if !controlled && acceptance_retry_root && root_trial_needs_subdivision(&outcome) {
+                let failed_dt=state.roots.trial_dt()
                     .filter(|dt|dt.is_finite() && *dt>0.0)
                     .ok_or_else(||Fatal::invariant("ROOT_MOTION_COMMIT_MISMATCH: rejected native trial has no duration"))?;
                 log::message!("ROOT_TRIAL_SUBDIVISION: rejected uncommitted trial dt={failed_dt:?} restored_subdivision={retry}");
@@ -896,7 +948,7 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 state.roots.retry_step(None);
                 let mut result=StepResult::default();result.newton_progress=false;result.retry_rejections=rejections;return Ok(result);
             }
-            if prepared.is_some() && wants_retry {
+            if (controlled || prepared.is_some()) && wants_retry {
                 // Such an inner subdivision would need another host resample.
                 // It is outside this first material retry scope: retain the
                 // original failure instead of using a stale sampled endpoint.
@@ -977,9 +1029,6 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 if chart_failed_dt.is_some() || material_failed_dt.is_some() {
                     return Err(Fatal::invariant(format!("JOINT_CHART_FEASIBILITY_UNRESOLVED: candidate domain subdivision exhausted or dt underflow after {retry} restored subdivisions; original={:?}",outcome.as_ref().err())));
                 }
-                if object_animation {
-                    return Err(Fatal::invariant(format!("PDRD_OBJECT_ANIMATION_SWEEP_UNRESOLVED: candidate certification exhausted {max_rejections} restored physical subdivisions")));
-                }
                 return Err(Fatal::invariant(format!("ROOT_MOTION_SWEEP_UNRESOLVED: curved CCD exhausted {max_rejections} restored physical subdivisions")));
             }
             if chart_failed_dt.is_some() {state.joints.consume_candidate_faults(device)?;}
@@ -1021,19 +1070,19 @@ unsafe fn advance_trial<D: Device>(
     allow_swing_retry: bool,
     prepared: Option<crate::joint_root_motion_state::NativeStep>,
     c5_committed: &mut bool,
-    newton_candidate: &mut Option<NewtonCap>,
+    evidence: &mut TrialEvidence,
     kinematics_shortened: &mut Option<f32>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
 ) -> FatalResult<StepResult> {
     let result = advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
-        prepared, c5_committed, newton_candidate, kinematics_shortened, affine_pins, false);
+        prepared, c5_committed, evidence, kinematics_shortened, affine_pins, false);
     if std::mem::take(&mut state.factor_tet.retry_with_factor) {
         if *c5_committed {
             return Err(Fatal::invariant("assembled tetra fallback signalled after commit"));
         }
         eprintln!("PPF_PRIVATE_TET_FACTOR_FALLBACK time={:.17e}", (*param).time);
         return advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
-            prepared, c5_committed, newton_candidate, kinematics_shortened, affine_pins, true);
+            prepared, c5_committed, evidence, kinematics_shortened, affine_pins, true);
     }
     let Some(memory) = state.plane_friction.as_mut() else { return result };
     if !std::mem::take(&mut memory.retry_with_legacy) {
@@ -1049,7 +1098,7 @@ unsafe fn advance_trial<D: Device>(
     state.analytic.as_mut().expect("configured plane friction has an analytic driver").normal_only_floor = false;
     eprintln!("PPF_PLANE_FRICTION_FALLBACK dynamic_contact time={:.17e}", (*param).time);
     let result = advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
-        prepared, c5_committed, newton_candidate, kinematics_shortened, affine_pins, false);
+        prepared, c5_committed, evidence, kinematics_shortened, affine_pins, false);
     state.analytic.as_mut().expect("configured plane friction has an analytic driver").normal_only_floor = true;
     state.plane_friction.as_mut().expect("configured plane friction exists").legacy_trial = false;
     result
@@ -1064,7 +1113,7 @@ unsafe fn advance_trial_impl<D: Device>(
     allow_swing_retry:bool,
     prepared:Option<crate::joint_root_motion_state::NativeStep>,
     c5_committed:&mut bool,
-    newton_candidate:&mut Option<NewtonCap>,
+    evidence:&mut TrialEvidence,
     kinematics_shortened:&mut Option<f32>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
     retry_factor_only: bool,
@@ -1325,31 +1374,32 @@ unsafe fn advance_trial_impl<D: Device>(
     // STEP A5. The step size this advance aims at. Host arithmetic on two
     // scalars the scene already carries.
     super::roots::gate_runtime(data,state,prm.playback)?;
-    let mut authored_root_plan = state.roots.plan_step(prm.time,prm.dt * prm.playback)?;
-    if state.object_motion.active() {
-        if prm.playback!=1.0 || kinematics_shortened.is_some() || prepared.is_some() || prm.fix_xz!=0.0 {
-            return Err(Fatal::invariant("PDRD_OBJECT_ANIMATION: playback, fix-xz or host-controlled clock conflicts with channel animation"));
+    let controlled = super::control_plan::driven(state);
+    let authored_root_plan = state.roots.plan_step(prm.time,prm.dt * prm.playback)?;
+    let root_plan = if controlled {
+        if state.object_motion.active() && (prm.playback != 1.0 || prm.fix_xz != 0.0) {
+            return Err(Fatal::invariant("PDRD_OBJECT_ANIMATION: playback or fix-xz conflicts with channel animation"));
         }
-        if let Some(bound)=state.object_motion.step_bound(authored_root_plan.start_s,authored_root_plan.end_s)? {
-            authored_root_plan=crate::joint_root_motion_state::native_step_before_boundary(
-                prm.time,authored_root_plan.integration_dt_s,Some(bound),true)
-                .map_err(|e| Fatal::invariant(e.to_string()))?;
+        // The typed host verified this exact plan against all live clocks
+        // after sampling. A direct entry may perform one unassisted trial;
+        // it may never internally retry a controlled body against stale input.
+        match prepared {
+            Some(plan) => plan,
+            None => super::control_plan::plan(state, prm.time, prm.dt, prm.playback, None)?,
         }
-    }
-    let root_plan = state.fem_roots.plan(prm.time,prm.dt*prm.playback,authored_root_plan)?;
-    let root_plan = if kinematics_shortened.is_some() {
+    } else if kinematics_shortened.is_some() {
         prepared.ok_or_else(|| Fatal::invariant("KINEMATICS_PLAN: missing prepared endpoint"))?
     } else {
-        if prepared.is_some_and(|expected| expected != root_plan) {
+        let plan = state.fem_roots.plan(prm.time,prm.dt*prm.playback,authored_root_plan)?;
+        if prepared.is_some_and(|expected| expected != plan) {
             return Err(Fatal::invariant("HOST_RETRY_PLAN: native endpoint changed after host sampling"));
         }
-        root_plan
+        plan
     };
     if state.fem_roots.runtime.is_some()&&prm.playback!=1. {return Err(Fatal::invariant("FEM event physical clock requires unit playback"));}
     let mut dt = root_plan.integration_dt_s;
     state.object_motion.set_interval(root_plan.start_s,root_plan.end_s);
-    state.object_motion.trial_ends_at_boundary=root_plan.lands_on_boundary;
-    let mut root_attempt=if state.fem_roots.runtime.is_some() || state.object_motion.active(){state.roots.begin_shared(device,root_plan)?}else{state.roots.begin(device,root_plan)?};
+    let mut root_attempt=if state.fem_roots.runtime.is_some() || controlled{state.roots.begin_shared(device,root_plan)?}else{state.roots.begin(device,root_plan)?};
     // Preserve an exact authored root boundary within the existing bounded
     // Newton loop. B3 otherwise shortens every accepted prefix and can leave
     // a geometric series of ever smaller trials before the same key.
@@ -1444,8 +1494,11 @@ unsafe fn advance_trial_impl<D: Device>(
         .field
         .evaluate(device, curr, state.prop_vertex.handle(), prm.time as f32)?;
     state.object_force.begin_trial();
+    let sampled_clock = controlled || kinematics_shortened.is_some() || root_attempt.is_some()
+        || state.fem_roots.attempt.is_some();
+    let mut force_end = if sampled_clock {root_plan.end_s} else {prm.time + f64::from(dt / prm.playback)};
     let object_field = state.object_force.evaluate(device, data, &mut state.positions, &mut state.positions_prev,
-        state.field.acceleration(), prm.time, f64::from(dt / prm.playback), f64::from(dt), f64::from(prm.prev_dt))?;
+        state.field.acceleration(), prm.time, force_end, f64::from(dt), f64::from(prm.prev_dt))?;
     compute_target(
         device,
         &prm,
@@ -1469,8 +1522,11 @@ unsafe fn advance_trial_impl<D: Device>(
         return Err(Fatal::invariant("JOINT_ANGULAR_EXTENSION_CLOCK_UNSUPPORTED: playback must be 1 for physical-time drive keys"));
     }
     state.joints.set_step_start_time(prm.time).map_err(Fatal::from)?;
-    if let Some(attempt)=root_attempt.as_ref(){state.joints.set_step_end_time(attempt.end_s,dt)?;}
-            else if let Some(attempt)=state.fem_roots.attempt.as_ref(){state.joints.set_step_end_time(attempt.end,dt)?;}
+    // A normal bone drive sharing a rigid key must receive its exact
+    // f64 endpoint even when there is no separate root transaction.
+    let joint_scene_clock = root_attempt.is_some() || state.fem_roots.attempt.is_some()
+        || (controlled && prm.playback == 1.0 && state.joints.has_control());
+    if joint_scene_clock { state.joints.set_step_end_time(force_end, dt)?; }
     super::joints::begin_step(device, data, state, dt).map_err(|error|{
         let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||eprintln!("FEM_PREPARE_CONTEXT source=substep_start parameter_time={:.17e} newton_step=unavailable adaptive_retry_token={} dt_bits={:08x} accepted_commit_clock=unavailable",prm.time,state.adaptive_retry_token,dt.to_bits())));error
     })?;
@@ -1602,6 +1658,24 @@ unsafe fn advance_trial_impl<D: Device>(
     if sand_offset_trace.enabled {sand_offset_trace.capture(device,"accepted-current",0,false,dt,0.0,1.0,1.0,state.positions.handle(),state.positions.handle(),None);}
     let mut toi_advanced: f64 = 0.0;
     let mut full_remaining_sweep_accepted = false;
+    // Only a plain, hard-pinned mesh whose input cannot be sampled on
+    // the device's shorter B3 prefix. Preserve affine-prefix handling,
+    // controlled/rigid transactions, and soft/plastic histories.
+    let preserve_host_pin_endpoint = kinematics_shortened.is_some()
+        && affine_pins.is_none() && !controlled && ordinary_mesh
+        && !prm.disable_contact && !prm.disable_pin_dof_removal
+        && !state.fix.is_empty() && state.pull.is_empty()
+        && !state.joints.soft.active() && !state.plastic.any();
+    let preserve_mixed_endpoint = mixed_host_replay(
+        kinematics_shortened.is_some(), evidence.terminal_replay,
+        pdrd_bodies, state.rigid.n_cloth, controlled,
+        locked_groups == 0 && grains == 0 && !state.hard.active()
+            && !state.joints.active() && !state.joints.curves.active()
+            && !state.joints.soft.active() && !state.plastic.any()
+            && state.fem_roots.runtime.is_none() && root_attempt.is_none(),
+        !prm.disable_contact && !prm.disable_pin_dof_removal,
+        !state.fix.is_empty(), !state.pull.is_empty(),
+    );
     let mut step: u32 = 1;
     let mut final_step = false;
     let mut shape_rotation = Vec::new();
@@ -1718,7 +1792,8 @@ unsafe fn advance_trial_impl<D: Device>(
             let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||analytic_assembly_ledger.cleanup(device)));
     let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||frozen_newton_witness.cleanup(device)));
             result.newton_progress = false;
-            *newton_candidate=Some(NewtonCap{dt,step,last_toi,mesh_contact:last_mesh_contact});
+            evidence.newton=Some(NewtonCap{dt,step,last_toi,mesh_contact:last_mesh_contact});
+            evidence.prescribed = Some((PrescribedCause::NewtonLimit, dt));
             if let Some(attempt)=root_attempt.as_ref(){state.roots.transaction.as_mut().unwrap().reject(attempt).map_err(|e| Fatal::invariant(e.to_string()))?;}
                     return Ok(result);
         }
@@ -1891,10 +1966,15 @@ unsafe fn advance_trial_impl<D: Device>(
             // attempt. Refresh damping dt without recapturing accepted history.
             super::restoring::begin_step(device,state,prm.time,dt)?;
             }
-            if let Some(attempt)=root_attempt.as_ref(){state.joints.set_step_end_time(attempt.end_s,dt)?;}
-            else if let Some(attempt)=state.fem_roots.attempt.as_ref(){state.joints.set_step_end_time(attempt.end,dt)?;}
+            force_end = root_attempt.as_ref().map(|a| a.end_s)
+                .or_else(||state.fem_roots.attempt.as_ref().map(|a|a.end))
+                .or_else(||affine_prefix_end.map(|(end,_)| end))
+                .unwrap_or_else(|| if sampled_clock {
+                    super::control_plan::endpoint(root_plan, dt, prm.playback)
+                } else {prm.time + f64::from(dt / prm.playback)});
+            if joint_scene_clock { state.joints.set_step_end_time(force_end, dt)?; }
             let object_field = state.object_force.evaluate(device, data, &mut state.positions, &mut state.positions_prev,
-                state.field.acceleration(), prm.time, f64::from(dt / prm.playback), f64::from(dt), f64::from(prm.prev_dt))?;
+                state.field.acceleration(), prm.time, force_end, f64::from(dt), f64::from(prm.prev_dt))?;
             compute_target(
                 device,
                 &prm,
@@ -1911,13 +1991,8 @@ unsafe fn advance_trial_impl<D: Device>(
         }
 
         if sand_offset_trace.enabled {sand_offset_trace.capture(device,"post-B3-pre-assembly",step,final_step,dt,toi_advanced,1.0,1.0,state.positions.handle(),state.eval_x.handle(),None);}
-        if state.object_motion.active() {
-            let end=root_attempt.as_ref().map(|a| a.end_s)
-                .or_else(||state.fem_roots.attempt.as_ref().map(|a|a.end))
-                .unwrap_or_else(|| if dt.to_bits()==root_plan.integration_dt_s.to_bits() {
-                    root_plan.end_s
-                } else {root_plan.start_s+f64::from(dt)});
-            state.object_motion.set_interval(root_plan.start_s,end);
+        if controlled {
+            state.object_motion.set_interval(root_plan.start_s, force_end);
         }
         if analytic_gap_trace.enabled() {analytic_gap_trace.capture(device,"post-B3-pre-assembly",step,final_step,dt,toi_advanced,1.0,1.0,state.positions.handle(),state.eval_x.handle(),None,state.floor.host(),root_attempt.as_ref());}
         if analytic_gap_trace.enabled() {
@@ -3344,6 +3419,9 @@ unsafe fn advance_trial_impl<D: Device>(
                             log::message!("CG_RETRY_UNSUPPORTED_STATE: capability=hard_joint_trial_restore");
                         } else {
                             result.retry_reason = crate::data::RETRY_REASON_PCG_MAX_ITERATIONS;
+                            evidence.pcg_h = Some(if sampled_clock {
+                                super::control_plan::scene_h(root_plan, dt, prm.playback)
+                            } else {dt / prm.playback});
                         }
                     }
                 }
@@ -3834,8 +3912,9 @@ unsafe fn advance_trial_impl<D: Device>(
             };
             let mesh_check:Option<&mut dyn FnMut(&mut D,ppf_cts_compute::Handle,u32,f32,Option<bool>,f64)->FatalResult<bool>>=
                 if certify_mesh {Some(&mut check_mesh)}else{None};
+            let mut numeric_refusal = false;
             let acceptance=analytic.as_mut().ok_or_else(||Fatal::invariant("ANALYTIC_ACCEPT_UNRESOLVED: no analytic layer"))?
-                .certified_plane_accept(device,mesh_refs,origin,proposed,vertices,toi,floor,controlled,compare,mesh_check);
+                .certified_plane_accept(device,mesh_refs,origin,proposed,vertices,toi,floor,controlled,compare,mesh_check, &mut numeric_refusal);
             match acceptance {
                 Ok(alpha)=>alpha,
                 Err(error)=>{
@@ -3845,7 +3924,9 @@ unsafe fn advance_trial_impl<D: Device>(
                         (*param).ccd_eps,prm.line_search_max_t,&error.detail);
                     // ACCEPT FAILURE OBSERVER: END B31 before original reject
                     analytic_gap_trace.flush(&error.detail,(*param).ccd_eps,prm.line_search_max_t);
-                    if let Some(a)=root_attempt.as_ref(){state.roots.transaction.as_mut().unwrap().reject(a).map_err(|e|Fatal::invariant(e.to_string()))?;}return Err(error);
+                    if let Some(a)=root_attempt.as_ref(){state.roots.transaction.as_mut().unwrap().reject(a).map_err(|e|Fatal::invariant(e.to_string()))?;}
+                    if numeric_refusal {evidence.prescribed = Some((PrescribedCause::RoundedSearch, dt));}
+                    return Err(error);
                 }
             }
         } else { toi }; // Preserve the original CCD refusal before any accept.
@@ -3870,6 +3951,9 @@ unsafe fn advance_trial_impl<D: Device>(
                 );
             }
             result.ccd_success = false;
+            if toi.is_finite() && toi >= 0.0 && sl_toi.is_finite() && sl_toi >= 0.0 {
+                evidence.prescribed = Some((PrescribedCause::CcdNoProgress, dt));
+            }
             if let Some(attempt)=root_attempt.as_ref(){state.roots.transaction.as_mut().unwrap().reject(attempt).map_err(|e| Fatal::invariant(e.to_string()))?;}
                     return Ok(result);
         }
@@ -4000,6 +4084,7 @@ unsafe fn advance_trial_impl<D: Device>(
         // penetrates whatever it crossed no matter how principled the pose it
         // moves toward. So the same sweep that bounds the Newton step bounds
         // this one, and the same two failures end the step naming what they hit.
+        let mut rigid_sweep_complete = false;
         if pdrd_bodies > 0 {
             {
                 let SolverState {
@@ -4249,8 +4334,9 @@ unsafe fn advance_trial_impl<D: Device>(
                 if reuse_receipt && !certify_mesh { eprintln!("B32_REUSE_RECEIPT used=false fallback=false reason=no_mesh_certification"); }
                 let mesh_check:Option<&mut dyn FnMut(&mut D,ppf_cts_compute::Handle,u32,f32,Option<bool>,f64)->FatalResult<bool>>=
                     if certify_mesh {Some(&mut check_mesh)}else{None};
+                let mut numeric_refusal = false;
                 let acceptance=analytic.as_mut().ok_or_else(||Fatal::invariant("ANALYTIC_ACCEPT_UNRESOLVED: no analytic layer"))?
-                    .certified_plane_accept(device,mesh_refs,accept.origin,accept.proposed,vertices,toi_rig,floor,controlled,compare,mesh_check);
+                    .certified_plane_accept(device,mesh_refs,accept.origin,accept.proposed,vertices,toi_rig,floor,controlled,compare,mesh_check, &mut numeric_refusal);
                 match acceptance {
                     Ok(alpha)=>alpha,
                     Err(error)=>{
@@ -4260,16 +4346,19 @@ unsafe fn advance_trial_impl<D: Device>(
                             (*param).ccd_eps,prm.line_search_max_t,&error.detail);
                         // ACCEPT FAILURE OBSERVER: END B32 before original reject
                         analytic_gap_trace.flush(&error.detail,(*param).ccd_eps,prm.line_search_max_t);
-                        if let Some(a)=root_attempt.as_ref(){state.roots.transaction.as_mut().unwrap().reject(a).map_err(|e|Fatal::invariant(e.to_string()))?;}return Err(error);
+                        if let Some(a)=root_attempt.as_ref(){state.roots.transaction.as_mut().unwrap().reject(a).map_err(|e|Fatal::invariant(e.to_string()))?;}
+                        if numeric_refusal {evidence.prescribed = Some((PrescribedCause::RoundedSearch, dt));}
+                        return Err(error);
                     }
                 }
             };
             log::mark("advance", "rigidify_toi", f64::from(toi_rig));
+            rigid_sweep_complete = toi_rig == 1.0;
             if state.object_motion.active() && toi_rig<1.0 && toi_recale*toi==1.0 {
                 if let Some(attempt)=root_attempt.as_ref() {
                     state.roots.transaction.as_mut().unwrap().reject(attempt).map_err(|e|Fatal::invariant(e.to_string()))?;
                 }
-                state.roots.request_curve_retry(dt);
+                evidence.prescribed = Some((PrescribedCause::RigidSweep, dt));
                 result.ccd_success=false;
                 return Ok(result);
             }
@@ -4391,13 +4480,32 @@ unsafe fn advance_trial_impl<D: Device>(
                 prm.max_newton_steps, toi_advanced, dt.to_bits(), final_integration_dt(dt, toi_advanced).to_bits(),
             );
         }
-        let final_ready = progress_ready && (original_boundary_ready || (exact_root_final && exact_boundary_ready));
+        // Returning to the host on the first clipped but sufficient
+        // fraction discards a legal contact iterate. Near a plane this can
+        // repeatedly shrink dt without ever solving the contact response.
+        // Rebuild against exactly the same sampled endpoint instead. B29,
+        // B31, the final correction and C2 still run; no pose is published
+        // here and no rejection or Newton allowance is increased.
+        // Repeated contact cuts can make the accumulated clock round
+        // to the original endpoint without any individual fraction being
+        // 1. Once neither the duration nor a pin row would rewind at B3,
+        // more iterations buy no additional time. Never round a cut up:
+        // this compares the *existing* f32 duration and rewind scalar.
+        let pending_contact = host_contact_pending(
+            preserve_host_pin_endpoint || mixed_contact_progress(
+                preserve_mixed_endpoint, rigid_sweep_complete, toi, prm.target_toi,
+            ),
+            full_remaining_sweep_accepted,
+            step, prm.max_newton_steps, toi, toi_recale, sl_toi,
+        ) && !final_clock_preserves_root_endpoint(dt, toi_advanced, Some(root_plan.integration_dt_s));
+        let final_ready = progress_ready && !pending_contact
+            && (original_boundary_ready || (exact_root_final && exact_boundary_ready));
         if final_ready {
             final_step = true;
         } else {
             step += 1;
             let object_field = state.object_force.evaluate(device, data, &mut state.positions, &mut state.positions_prev,
-                state.field.acceleration(), prm.time, f64::from(dt / prm.playback), f64::from(dt), f64::from(prm.prev_dt))?;
+                state.field.acceleration(), prm.time, force_end, f64::from(dt), f64::from(prm.prev_dt))?;
             compute_target(
                 device,
                 &prm,
@@ -4663,7 +4771,7 @@ unsafe fn advance_trial_impl<D: Device>(
             (attempt.end_s, (attempt.end_s - attempt.start_s) as f32)
         } else if let Some(attempt) = state.fem_roots.attempt.as_ref() {
             (attempt.end, (attempt.end - attempt.start) as f32)
-        } else if state.object_motion.active() && dt.to_bits()==root_plan.integration_dt_s.to_bits() {
+        } else if controlled && dt.to_bits()==root_plan.integration_dt_s.to_bits() {
             (root_plan.end_s, (root_plan.end_s-root_plan.start_s) as f32)
         } else {
             // Preserve the existing scene-clock increment and avoid cancellation
@@ -4679,16 +4787,25 @@ unsafe fn advance_trial_impl<D: Device>(
         }
         let object_certified=state.object_motion.certify(device,data,&mut state.positions,&mut state.eval_x,accepted_end,state.roots.transaction.as_ref())?;
         let object_endpoint_clear=!state.object_motion.active() || object_certified.is_some();
-        if !object_endpoint_clear || !super::roots::curve_gate(device,data,state,root_attempt.as_ref(),object_certified.as_ref(),mesh_refs,windows,param)? {
+        let sweep_clear = object_endpoint_clear && super::roots::curve_gate(
+            device, data, state, root_attempt.as_ref(), object_certified.as_ref(), mesh_refs, windows, param,
+        )?;
+        #[cfg(all(test, feature="cpu"))]
+        let sweep_clear = sweep_clear && !super::controlled_retry_test::reject_c2();
+        if !sweep_clear {
             if state.object_motion.active() {
-                state.object_motion.trial_curve_refused=true;
                 let stage=if object_endpoint_clear {"CURVE"} else {"ENDPOINT"};
                 log::message!("PDRD_OBJECT_ANIMATION_{stage}_REJECT start={:.17e} end={:.17e}",prm.time,accepted_end);
             }
             if let Some(attempt)=root_attempt.as_ref() {
                 state.roots.transaction.as_mut().unwrap().reject(attempt).map_err(|e|Fatal::invariant(e.to_string()))?;
             }
-            state.roots.request_curve_retry(dt);
+            if controlled {
+                let cause = if object_endpoint_clear {PrescribedCause::CurvedSweep} else {PrescribedCause::Endpoint};
+                evidence.prescribed = Some((cause, dt));
+            } else {
+                state.roots.request_curve_retry(dt);
+            }
             result.ccd_success=false;
             return Ok(result);
         }
@@ -4969,6 +5086,47 @@ unsafe fn compute_target<D: Device>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn controlled_retry_requires_a_matching_precommit_gate() {
+        use PrescribedCause::*;
+        let base = || StepResult { ccd_success: false, pcg_success: true,
+            intersection_free: true, newton_progress: true, pin_feasible: true,
+            contact_separated: true, ..Default::default() };
+        assert!(TrialEvidence::default().prescribed_refusal(&Ok(base()), true, 0).is_none());
+        for cause in [CcdNoProgress, RigidSweep, Endpoint, CurvedSweep] {
+            let evidence = TrialEvidence { prescribed: Some((cause, 0.003)), ..Default::default() };
+            let retry = evidence.prescribed_refusal(&Ok(base()), true, 2).unwrap();
+            assert_eq!((retry.cause, retry.failed_dt, retry.native_rejections), (cause, 0.003, 2));
+            assert_eq!(evidence.prescribed_refusal(&Ok(base()), false, 0).is_some(), cause == CurvedSweep);
+            for bad in [
+                StepResult { pin_feasible: false, ..base() },
+                StepResult { intersection_free: false, ..base() },
+                StepResult { contact_separated: false, ..base() },
+                StepResult { pcg_success: false, ..base() },
+                StepResult { ccd_success: true, ..base() },
+                StepResult { newton_progress: false, ..base() },
+                StepResult { retry_reason: crate::data::RETRY_REASON_PCG_MAX_ITERATIONS, ..base() },
+            ] {
+                assert!(evidence.prescribed_refusal(&Ok(bad), true, 0).is_none());
+            }
+            assert!(evidence.prescribed_refusal(&Err(Fatal::invariant("device error")), true, 0).is_none());
+        }
+        let rounded = TrialEvidence { prescribed: Some((RoundedSearch, 0.003)), ..Default::default() };
+        assert!(rounded.prescribed_refusal(&Ok(base()), true, 0).is_none());
+        assert!(rounded.prescribed_refusal(&Err(Fatal::invariant("numeric cut")), true, 0).is_some());
+        let cap = NewtonCap { dt: 0.003, step: 9, last_toi: 0.8, mesh_contact: false };
+        let capped = Ok(StepResult { ccd_success: true, newton_progress: false, ..base() });
+        for (candidate, valid) in [
+            (None, false), (Some(cap), true), (Some(NewtonCap { last_toi: f32::NAN, ..cap }), false),
+            (Some(NewtonCap { dt: 0.006, ..cap }), false),
+        ] {
+            let evidence = TrialEvidence { newton: candidate, prescribed: Some((NewtonLimit, 0.003)), ..Default::default() };
+            assert_eq!(evidence.prescribed_refusal(&capped, true, 0).is_some(), valid);
+            assert!(evidence.prescribed_refusal(&capped, false, 0).is_none());
+        }
+    }
+
     #[test]
     fn affine_clipped_endpoint_requires_exact_effective_fixed_rows() {
         let fixed = [
@@ -5069,6 +5227,86 @@ mod tests {
         assert!(!qualifies(1.0, f64::NAN, Some(1.0)));
         assert!(!qualifies(1.0, 1.0, None));
         assert!(!qualifies(1.0, 1.0, Some(0.5)));
+    }
+
+    #[test]
+    fn clipped_hard_pin_waits_for_contact_not_a_larger_retry_budget() {
+        use super::host_contact_pending as pending;
+        // Both the first ground hit and the nearly full final refusal
+        // exceeded target_toi. Neither had reached the prepared endpoint.
+        for cut in [0.33480555, 0.9824932, 1.0_f32.next_down()] {
+            assert!(pending(true, false, 1, 3, cut, 1.0, 1.0));
+            assert!(!pending(true, true, 1, 3, cut, 1.0, 1.0));
+            assert!(!pending(false, false, 1, 3, cut, 1.0, 1.0));
+            assert!(!pending(true, false, 2, 3, cut, 1.0, 1.0));
+            assert!(!pending(true, false, 1, 0, cut, 1.0, 1.0));
+        }
+        assert!(!pending(true, false, 1, 3, 1.0, 1.0, 1.0));
+        assert!(!pending(true, false, 1, 3, 0.5, 0.8, 1.0));
+        assert!(!pending(true, false, 1, 3, 0.5, 1.0, 0.5));
+        assert!(!pending(true, false, 1, 3, 0.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn mixed_waits_for_the_final_host_attempt() {
+        use super::terminal_host_retry as last;
+        assert!(last(Some(0), true));
+        assert!(!last(Some(1), true));
+        assert!(!last(None, true));
+        assert!(!last(Some(0), false));
+        assert!(!last(Some(16), false));
+    }
+
+    #[test]
+    fn mixed_host_scope_excludes_initial_driven_and_nonmesh_trials() {
+        use super::mixed_host_replay as in_scope;
+        assert!(in_scope(true, true, 2, 4, false, true, true, true, false));
+        assert!(!in_scope(true, true, 2, 4, false, true, true, false, false));
+        assert!(!in_scope(true, true, 2, 4, false, true, true, true, true));
+        assert!(!in_scope(true, true, 2, 4, false, true, true, false, true));
+        assert!(in_scope(true, true, 1, 4, false, true, true, true, false));
+        assert!(!in_scope(true, false, 2, 4, false, true, true, true, false));
+        assert!(!in_scope(false, true, 2, 4, false, true, true, true, false));
+        assert!(!in_scope(true, true, 0, 4, false, true, true, true, false));
+        assert!(!in_scope(true, true, 2, 0, false, true, true, true, false));
+        assert!(!in_scope(true, true, 2, 4, true, true, true, true, false));
+        assert!(!in_scope(true, true, 2, 4, false, false, true, true, false));
+        assert!(!in_scope(true, true, 2, 4, false, true, false, true, false));
+    }
+
+    #[test]
+    fn mixed_host_retry_retains_ccd_and_the_last_newton_slot() {
+        let pending = |toi, rigid, step, max, rescale, strain| {
+            let eligible = super::mixed_contact_progress(true, rigid, toi, 0.25);
+            super::host_contact_pending(eligible, false, step, max, toi, rescale, strain)
+        };
+        assert!(pending(0.993, true, 1, 2048, 1.0, 1.0));
+        assert!(!pending(0.993, false, 1, 2048, 1.0, 1.0));
+        assert!(!pending(0.1, true, 1, 2048, 1.0, 1.0));
+        assert!(!pending(0.993, true, 2, 3, 1.0, 1.0));
+        assert!(!pending(0.993, true, 1, 0, 1.0, 1.0));
+        assert!(!pending(0.993, true, 1, 2048, 0.9, 1.0));
+        assert!(!pending(0.993, true, 1, 2048, 1.0, 0.9));
+        assert!(!pending(1.0, true, 1, 2048, 1.0, 1.0));
+        assert!(!pending(f32::NAN, true, 1, 2048, 1.0, 1.0));
+    }
+
+    #[test]
+    fn persistent_contact_cuts_finish_once_b3_cannot_shorten_the_clock() {
+        let dt = 0.01_f32;
+        let mut advanced = 0.0;
+        for step in 1..=64 {
+            let cut = if step % 2 == 0 { 0.72_f32 } else { 0.37 };
+            advanced += (1.0 - advanced) * f64::from(cut);
+            assert!(super::host_contact_pending(true, false, step, 2048, cut, 1.0, 1.0));
+            if super::final_clock_preserves_root_endpoint(dt, advanced, Some(dt)) {
+                assert_eq!(super::final_integration_dt(dt, advanced).to_bits(), dt.to_bits());
+                assert_eq!(1.0 - advanced as f32, 0.0);
+                assert!(step > 1 && step < 64);
+                return;
+            }
+        }
+        panic!("waited for a unit fraction instead of the actual B3 clock");
     }
 
     #[test]

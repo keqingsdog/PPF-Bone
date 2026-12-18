@@ -745,12 +745,18 @@ fn checkpoint_pose_valid(p: RootPose)->bool {
         && (p.rotation_world_wxyz.iter().map(|x|x*x).sum::<f64>()-1.).abs()<=1e-6
 }
 impl RootState {
-    pub fn export_checkpoint(&self)->RootResult<RootSnapshot> {
+    /// A transaction receipt may be taken immediately after C5, before
+    /// controls due at the new start are applied. This is not a resumable
+    /// checkpoint: export still requires validation of all due control events.
+    pub(crate) fn accepted_boundary_history(&self)->RootResult<RootSnapshot> {
         if self.pending.is_some() {return Err(fail(CODE_COMMIT,"checkpoint requires no pending root attempt"));}
-        let s=RootSnapshot {source_generation:self.generation,
+        Ok(RootSnapshot {source_generation:self.generation,
             body_identities:self.roots.iter().map(|r|(r.scene_uuid.clone(),r.body_uuid.clone(),r.runtime_body_index)).collect(),
             epochs:self.epochs.clone(),modes:self.modes.clone(),held:self.held.clone(),control_cursor:self.control_cursor.clone(),active:self.active.clone(),
-            committed_time_s:self.committed_time_s,previous_time_s:self.previous_time_s,commit_sequence:self.commit_sequence};
+            committed_time_s:self.committed_time_s,previous_time_s:self.previous_time_s,commit_sequence:self.commit_sequence})
+    }
+    pub fn export_checkpoint(&self)->RootResult<RootSnapshot> {
+        let s=self.accepted_boundary_history()?;
         self.validate_checkpoint_history(&s,self.committed_time_s)?; Ok(s)
     }
     fn validate_checkpoint_history(&self,s:&RootSnapshot,accepted_time:f64)->RootResult<()> {

@@ -286,8 +286,8 @@ struct IntersectFaceEdgeVisitor {
         const EdgeProp eprop = edge_prop[edge_index];
         const VertexProp fanchor = vertex_prop[f[0]];
         const VertexProp eanchor = vertex_prop[e[0]];
-        const PairSide a = pair_side_of_face(fanchor, fprop, f);
-        const PairSide b = pair_side_of_edge(eanchor, eprop, e);
+        const PairSide a = pair_side_of_face(fanchor, fprop, f, vertex_prop);
+        const PairSide b = pair_side_of_edge(eanchor, eprop, e, vertex_prop);
         if (!intersect_pair_reported(a, b, start_link_index, start_link_offset,
                                      has_start_link)) {
             return false;
@@ -400,8 +400,8 @@ struct IntersectEdgeEdgeVisitor {
         const EdgeProp pb = edge_prop[index];
         const VertexProp anchor_a = vertex_prop[e0[0]];
         const VertexProp anchor_b = vertex_prop[e1[0]];
-        const PairSide a = pair_side_of_edge(anchor_a, pa, e0);
-        const PairSide b = pair_side_of_edge(anchor_b, pb, e1);
+        const PairSide a = pair_side_of_edge(anchor_a, pa, e0, vertex_prop);
+        const PairSide b = pair_side_of_edge(anchor_b, pb, e1, vertex_prop);
         if (!intersect_pair_reported(a, b, start_link_index, start_link_offset,
                                      has_start_link)) {
             return false;
@@ -720,7 +720,7 @@ struct IntersectCollisionMeshVisitor {
         return;
     }
     const VertexProp anchor = vertex_prop[e[0]];
-    const PairSide dynamic = pair_side_of_edge(anchor, eprop, e);
+    const PairSide dynamic = pair_side_of_edge(anchor, eprop, e, vertex_prop);
     if (collider_intersection_allowed(dynamic)) {
         return;
     }

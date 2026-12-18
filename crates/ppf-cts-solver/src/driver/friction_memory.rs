@@ -241,6 +241,9 @@ pub struct FrictionMemory {
     record_vertex: Buffer<u32>,
     record_float: Buffer<f32>,
     record_count: Buffer<u32>,
+    // The logical first-pass cap is observable: an overflow records a
+    // different set of contacts and re-freezes it on the next Newton pass.
+    initial_capacity: usize,
     capacity: usize,
     /// The vertices' lagged cone sums, [`CONE_FLOATS`] per vertex.
     cone: Buffer<f32>,
@@ -321,7 +324,7 @@ impl FrictionMemory {
     /// `vertices` sizes the cone sums, which open at zero: a vertex with no
     /// sum gives every pair its whole residual.
     pub fn allocate(device: &mut impl Device, floor: usize, vertices: usize) -> FatalResult<Self> {
-        let mut memory = Self { complete: true, vertices, ..Self::default() };
+        let mut memory = Self { complete: true, vertices, initial_capacity: floor, ..Self::default() };
         memory.record_count.size(device, 1, AllocLabel("friction_memory.record_count"))?;
         memory.fixed_only_claim.size(device, 1, AllocLabel("friction_memory.fixed_only_claim"))?;
         memory.fixed_only_index.size(device, 1, AllocLabel("friction_memory.fixed_only_index"))?;
@@ -373,6 +376,37 @@ impl FrictionMemory {
     /// slip takes them from here.
     pub fn set_frames(&mut self, frames: FrictionFrames) {
         self.frames = frames;
+    }
+
+    /// Keep the launch cap and the growth requested by the last *accepted*
+    /// step. None is the initial schedule, including lazy first allocation.
+    pub(super) fn record_schedule(&self) -> Option<(usize, usize)> {
+        let pair = (self.capacity, self.wanted);
+        (pair != (self.initial_capacity, self.initial_capacity)).then_some(pair)
+    }
+
+    /// A new process has only the allocation floor, unlike an in-process
+    /// withdrawal. Back the accepted cap before exposing it, and leave any
+    /// pending growth for the same next open as in uninterrupted execution.
+    pub(super) fn restore_record_schedule(
+        &mut self, device: &mut impl Device, schedule: (usize, usize),
+    ) -> FatalResult<()> {
+        if schedule.0 < self.initial_capacity || schedule.1 < schedule.0 {
+            return Err(Fatal::invariant("invalid restored friction record capacity"));
+        }
+        if self.capacity < schedule.0 { self.size_record(device, schedule.0)?; }
+        self.abandon_record(Some(schedule));
+        Ok(())
+    }
+
+    /// Device buffers can stay larger. The next first_iteration clears the
+    /// record and reads committed slip/cones, not the abandoned trial. Giving
+    /// that iteration the larger cap would change which pairs are frozen.
+    pub(super) fn abandon_record(&mut self, schedule: Option<(usize, usize)>) {
+        (self.capacity, self.wanted) = schedule.unwrap_or((self.initial_capacity, self.initial_capacity));
+        self.recorded = 0;
+        self.recording = false;
+        self.complete = true;
     }
 
     fn size_record(&mut self, device: &mut impl Device, capacity: usize) -> FatalResult<()> {
@@ -887,6 +921,26 @@ mod tests {
         device.fill_zero(residual.handle(), floats * std::mem::size_of::<f32>()).unwrap();
         // Safety: the residual holds three floats per vertex.
         unsafe { memory.open(device, residual.handle(), true) }
+    }
+
+    #[test]
+    fn controlled_retry_restores_first_pass_record_limit_after_overflow() {
+        let mut device = host_device();
+        let mut memory = FrictionMemory::allocate(&mut device, 20, 4).unwrap();
+        let logical = memory.record_schedule();
+        assert_eq!(open(&mut memory, &mut device).unwrap().record_capacity, 20);
+        // An abandoned long attempt exceeded the cap and re-recorded.
+        memory.wanted = 44;
+        assert_eq!(open(&mut memory, &mut device).unwrap().record_capacity, 44);
+        memory.abandon_record(logical);
+        assert_eq!(open(&mut memory, &mut device).unwrap().record_capacity, 20);
+        // An earlier *committed* pending growth must survive another failure.
+        memory.wanted = 36;
+        let accepted = memory.record_schedule();
+        memory.wanted = 88;
+        assert_eq!(open(&mut memory, &mut device).unwrap().record_capacity, 88);
+        memory.abandon_record(accepted);
+        assert_eq!(open(&mut memory, &mut device).unwrap().record_capacity, 36);
     }
 
     /// Close an iteration with nothing moved and a zero force and residual.

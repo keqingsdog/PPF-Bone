@@ -132,7 +132,10 @@ pub fn rod_tri_contact_offset_check(
         for &endpoint in &[rod[0], rod[1]] {
             let p = v(endpoint);
             for (ti, tri) in tris.iter().enumerate() {
-                if allowed(ri, ti) {
+                // A shared index is the actual welded degree of freedom,
+                // not a vertex lying inside its own face's contact layer.
+                // Keep the other endpoint and every distinct index in play.
+                if tri.contains(&endpoint) || allowed(ri, ti) {
                     continue;
                 }
                 let t_off = if ti < tri_offset.len() { tri_offset[ti] } else { 0.0 };

@@ -73,6 +73,23 @@ def _get_pin_indices(obj, vg_name):
     return []
 
 
+def pin_object_needs_deform_capture(obj):
+    from ..utils import static_mesh_deforms
+    return static_mesh_deforms(obj, None, allow_eval=False)
+
+
+def participation_weights(obj, vg_name):
+    """Read exact vertex group membership, including explicitly authored zero."""
+    vg = obj.vertex_groups.get(vg_name)
+    if vg is None:
+        raise ValueError(f"{obj.name}: 局部软体顶点组不存在")
+    weights = {v.index: float(g.weight) for v in obj.data.vertices
+               for g in v.groups if g.group == vg.index}
+    if not weights or any(not 0. <= w <= 1. for w in weights.values()):
+        raise ValueError(f"{obj.name}: 局部软体顶点组无成员或含非 0 到 1 的权重")
+    return weights
+
+
 def pin_vertex_indices(obj, vg_name, pin_label, group_name):
     """The vertices (control points, on a CURVE) the pin *vg_name* holds on
     *obj*, refused by name when it holds none.
@@ -238,6 +255,10 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
         # The objects the data encoder transfers, whose pins it reads.
         shipped = {a.uuid for a in group.assigned_objects if a.included}
         for pin_item in group.pin_vertex_groups:
+            if group.object_type == "MIXED" and pin_item.mixed_follow_owner:
+                # Already carried as Static transform keys in the Scene.
+                # Never add a per-vertex Param op to a PDRD anchor.
+                continue
             has_operations = len(pin_item.operations) > 0
             # EMBEDDED_MOVE (the fcurve-keyframed-pin sentinel) lives
             # in ``operations``, so ``has_operations`` already covers
@@ -252,7 +273,9 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
             # pin whose ONLY non-default setting is the allowance has to emit
             # one. Leaving it out of the test would drop that cfg here and the
             # checkbox would silently do nothing.
-            plain_pin = (group.object_type != "SOLID"
+            # MIXED also needs the ordinary group ID on plain holds:
+            # a later plain group may override a previous moving one.
+            plain_pin = (group.object_type not in ("SOLID", "MIXED")
                     and not pin_item.use_pin_duration and not pin_item.use_pull
                     and not has_operations
                     and not getattr(pin_item, "allow_intersection", False))
@@ -304,6 +327,10 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
                         f"Pin '{vg_name}' on '{obj_name}': keyframed pin "
                         "animation cannot be combined with Torque operations"
                     )
+            weighted = group.object_type == "MIXED" and pin_item.mixed_participation
+            weights = participation_weights(obj, vg_name) if weighted else {}
+            if weighted and not any(w < 1. for w in weights.values()):
+                continue
             cfg = {}
             if pin_item.use_pin_duration:
                 cfg["unpin_time"] = float(pin_item.pin_duration) / fps
@@ -508,6 +535,11 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
                         op.frame_end, fps, start_frame,
                     )
                     op_dict["transition"] = op.transition.lower()
+                    if group.object_type == "MIXED" and "center" in op_dict:
+                        # The worker materializes MIXED vertices in world
+                        # space. Unlike SHELL there is no displacement group
+                        # to add the object translation back at solve time.
+                        op_dict["center"] = list(Vector(op_dict["center"]) + disp)
                     ops_list.append(op_dict)
                 if ops_list:
                     cfg["operations"] = ops_list
@@ -569,6 +601,10 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
             if pin_cache is not None:
                 from ..capture_provenance import validate_capture
                 validate_capture(context.scene, obj, pin_cache, "PIN", vg_name, pin_item=pin_item)
+            if (weighted and pin_cache is None and not has_embedded_move and
+                    (obj.animation_data or obj.parent or obj.constraints
+                     or pin_object_needs_deform_capture(obj))):
+                raise ValueError(f"{obj.name}: 请先用 Pin 的「捕获形变」或「总捕获」采集局部软体动画")
             if pin_cache is not None and pin_cache.shape[0] >= 2:
                 live_pin_indices = _get_pin_indices(obj, vg_name)
                 if pin_cache.shape[1] != len(live_pin_indices):
@@ -691,13 +727,32 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
                 )
             else:
                 config_indices = _get_pin_indices(obj, vg_name)
+            strength = float(pin_item.pull_strength)
+            if weighted and any(0. < w < 1. for w in weights.values()):
+                if not np.isfinite(strength) or strength <= 0.:
+                    raise ValueError(f"{obj.name}: 局部软体 Pin 回拉强度须为正数")
             for vi in config_indices:
+                point_cfg = cfg
+                if weighted:
+                    w = weights[vi]
+                    if w >= 1.:
+                        continue
+                    point_cfg = dict(cfg)
+                    point_cfg.pop("pull_strength", None)
+                    point_cfg["participation_pin_v1"] = True
+                    point_cfg["pin_group_id"] += (":participation:hard" if w == 0. else ":participation:soft")
+                    if w > 0.:
+                        k = min(strength, strength * (1. - w))
+                        if not np.isfinite(np.float32(k)) or np.float32(k) <= 0.:
+                            raise ValueError(f"{obj.name}: 局部软体 Pin 回拉系数超出范围")
+                        point_cfg["pull_strength"] = strength
+                        point_cfg["participation_pull_v1"] = k
                 if vi in vert_tracks:
                     # Shared group fields + this vertex's own track.
                     pin_config[obj_uuid][vi] = {
-                        **cfg, "pin_anim": {vi: vert_tracks[vi]},
+                        **point_cfg, "pin_anim": {vi: vert_tracks[vi]},
                     }
                 else:
-                    pin_config[obj_uuid][vi] = cfg
+                    pin_config[obj_uuid][vi] = point_cfg
 
     return pin_config

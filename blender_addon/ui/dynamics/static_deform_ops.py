@@ -312,6 +312,14 @@ def _build_entries(scene, objects: list, error_collector: list) -> list:
                 iface_("'{name}' has no UUID (library-linked?); skipped").format(name=obj.name)
             )
             continue
+        from ...mixed_mesh.deformation import is_mixed_member, capture_guard
+        mix_topology = None
+        if is_mixed_member(scene, uuid):
+            try:
+                mix_topology = capture_guard(obj)
+            except ValueError as exc:
+                error_collector.append(str(exc))
+                return []
         n_verts = len(obj.data.vertices)
         if n_verts == 0:
             error_collector.append(iface_("'{name}' has no vertices; skipped").format(name=obj.name))
@@ -326,6 +334,7 @@ def _build_entries(scene, objects: list, error_collector: list) -> list:
             )
             continue
         entries.append({
+            "mixed_topology": mix_topology,
             "obj_uuid": uuid,
             "obj_name": obj.name,
             "n_verts": n_verts,
@@ -655,9 +664,10 @@ class OBJECT_OT_CaptureStaticDeformation(_ModalCaptureBase, Operator):
     def _build_entries_for(self, context) -> list:
         scene = context.scene
         group = get_group_from_index(scene, self.group_index)
-        if group is None or group.object_type != "STATIC":
+        if group is None or group.object_type not in {"STATIC", "MIXED"}:
             return []
-        idx = group.assigned_objects_index
+        from ...mixed_mesh.deformation import capture_index
+        idx = capture_index(context, group)
         if not (0 <= idx < len(group.assigned_objects)):
             return []
         from ...core.uuid_registry import resolve_assigned
@@ -665,6 +675,10 @@ class OBJECT_OT_CaptureStaticDeformation(_ModalCaptureBase, Operator):
         obj = resolve_assigned(assigned)
         if obj is None or obj.type != "MESH":
             return []
+        if group.object_type == "MIXED":
+            from ...mixed_mesh.deformation import has_static_faces
+            if not assigned.included or not has_static_faces(obj):
+                return []
         if not is_deforming_static_object(obj, context):
             return []
         return [obj]
@@ -695,7 +709,8 @@ class OBJECT_OT_ClearStaticDeformation(Operator):
         if group is None:
             self.report({"ERROR"}, iface_("Group not found"))
             return {"CANCELLED"}
-        idx = group.assigned_objects_index
+        from ...mixed_mesh.deformation import capture_index
+        idx = capture_index(context, group)
         if not (0 <= idx < len(group.assigned_objects)):
             self.report({"ERROR"}, iface_("No object selected"))
             return {"CANCELLED"}
@@ -828,7 +843,7 @@ def collect_capturable_static_objects(context, *, allow_eval: bool = False) -> l
     out: list = []
     seen: set = set()
     for group in iterate_active_object_groups(context.scene):
-        if group.object_type != "STATIC":
+        if group.object_type not in {"STATIC", "MIXED"}:
             continue
         for assigned in group.assigned_objects:
             try:
@@ -837,12 +852,18 @@ def collect_capturable_static_objects(context, *, allow_eval: bool = False) -> l
                 continue
             if obj is None or obj.type != "MESH" or id(obj) in seen:
                 continue
+            if group.object_type == "MIXED":
+                from ...mixed_mesh.deformation import has_static_faces, capture_guard
+                if not assigned.included or not has_static_faces(obj):
+                    continue
             needs = (
                 is_deforming_static_object(obj, context)
                 if allow_eval
                 else object_needs_deformation_capture(obj, context)
             )
             if needs:
+                if allow_eval and group.object_type == "MIXED":
+                    capture_guard(obj)
                 seen.add(id(obj))
                 out.append(obj)
     return out
@@ -872,15 +893,23 @@ def scene_has_capturable_static(context) -> bool:
         for assigned in group.assigned_objects
         if getattr(assigned, "uuid", "")
     }
-    if not static_uuids:
+    mixed_uuids = {a.uuid for g in iterate_active_object_groups(context.scene)
+                   if g.object_type == "MIXED" for a in g.assigned_objects
+                   if a.included and a.uuid}
+    if not static_uuids and not mixed_uuids:
         return False
     for obj in bpy.data.objects:
         if obj.type != "MESH":
             continue
         if not object_needs_deformation_capture(obj, context):
             continue
-        if get_object_uuid(obj) in static_uuids:
+        uid = get_object_uuid(obj)
+        if uid in static_uuids:
             return True
+        if uid in mixed_uuids:
+            from ...mixed_mesh.deformation import has_static_faces
+            if has_static_faces(obj):
+                return True
     return False
 
 
@@ -934,7 +963,7 @@ def collect_objects_with_deform_cache(context) -> list:
     out: list = []
     seen: set = set()
     for group in iterate_active_object_groups(context.scene):
-        if group.object_type != "STATIC":
+        if group.object_type not in {"STATIC", "MIXED"}:
             continue
         for assigned in group.assigned_objects:
             try:

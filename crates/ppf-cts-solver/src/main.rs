@@ -25,6 +25,7 @@ mod checkpoint_commit;
 mod checkpoint_history;
 mod checkpoint_state_marker;
 mod checkpoint_object_spring;
+mod checkpoint_object_drive;
 mod checkpoint_sand;
 mod checkpoint_plane_friction;
 mod checkpoint_values;
@@ -154,6 +155,23 @@ fn probe() -> i32 {
     match driver::probe_device() {
         Ok(name) => {
             println!("device: {name}");
+            // Only advertise this after the actual backend has passed the
+            // generated kernel-table and device probes.
+            #[cfg(any(cuda_backend, feature = "cpu"))]
+            println!("mixed-rigid-weld: 1");
+            println!("mixed-additive-goal: 1");
+            #[cfg(any(cuda_backend, feature = "cpu"))]
+            println!("mixed-static-anchors: 1");
+            #[cfg(feature = "cpu")]
+            println!("mixed-static-anchors-multi: 1");
+            #[cfg(feature = "cpu")]
+            println!("pdrd-object-drive-resume-v1: 1");
+            #[cfg(feature = "cpu")]
+            println!("pdrd-object-drive-record-version: {}", checkpoint_object_drive::RECORD_VERSION);
+            // Authored PDRD channels and time-varying hard pins must
+            // consume the same accepted endpoint and rollback transaction.
+            #[cfg(feature = "cpu")]
+            println!("pdrd-unified-clock: 1");
             0
         }
         Err(fault) => {
@@ -459,8 +477,8 @@ fn main() {
             program_args.require_pdrd_object_spring_v1,
             dataset.prop.pdrd_body.size as usize,
         ).unwrap_or_else(|e| { eprintln!("PDRD_OBJECT_DRIVE_INVALID: {e}"); std::process::exit(2) });
-        if !keyed_bodies.is_empty() {
-            eprintln!("PDRD_OBJECT_DRIVE_RESUME: the checkpoint does not store the continuous Euler state; run this keyed scene from its first frame");
+        if !keyed_bodies.is_empty() && !cfg!(feature = "cpu") {
+            eprintln!("PDRD_OBJECT_DRIVE_RESUME: this backend does not support drive checkpoints");
             std::process::exit(2);
         }
         // The dataset's rest shape (the `inv_rest*` matrices and rest angles)
@@ -525,6 +543,11 @@ fn main() {
             backend.resume_mesh_friction = Some(accepted);
         }
 
+        backend.resume_drive = checkpoint_object_drive::restore(
+            decoded_state.drive.as_deref(), &keyed_bodies,
+            std::path::Path::new(&program_args.path), &backend.state, &dataset,
+            sim_args.disable_contact, decoded_state.plane.is_some(),
+        ).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         backend.resume_spring = checkpoint_object_spring::restore(decoded_state.spring.as_deref(),
             &spring_bodies, program_args.load, backend.state.time)
             .unwrap_or_else(|e|{ eprintln!("{e}"); std::process::exit(2) });
@@ -603,6 +626,10 @@ fn main() {
         let owned=scene.joint_input.as_ref().map(|i|i.records());
         if owned.is_some_and(|o|!o.hard_records.is_empty()){eprintln!("CHECKPOINT_HARD_UNSUPPORTED: HARD is outside bone resume V1");std::process::exit(2);}
         if let Some(time)=request.requested_time {
+            if request.effective_frames > request.sealed_frames {
+                checkpoint_object_drive::validate_extension(&keyed_bodies, time)
+                    .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+            }
             scene.validate_resume_horizon(time).and_then(|_|resume_request::validate_control_coverage(owned.map_or(&[],|o|o.roots.as_slice()),soft_owned.as_ref().and_then(|s|s.control_events.as_ref()).map_or(&[],|p|p.bodies.as_slice()),time))
                 .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
             for wire in owned.into_iter().flat_map(|o|o.joints.iter().map(|j|&j.wire)).chain(soft_owned.iter().flat_map(|s|s.wires.iter().map(|j|&j.wire))){
@@ -611,7 +638,7 @@ fn main() {
         }
         // AUTO/initial frames are verified against fresh sealed authority, never
         // checkpoint deformation or plastic rest. No device is initialized here.
-        let authority = if required || history.is_some() || program_args.require_pdrd_object_force_v1
+        let authority = if required || history.is_some() || !keyed_bodies.is_empty() || program_args.require_pdrd_object_force_v1
             || program_args.require_pdrd_object_spring_v1 {
             Some(fresh_authority_dataset(&mut scene))
         } else {
@@ -624,6 +651,26 @@ fn main() {
         if let Some(original)=&authority {
             checkpoint_history::validate_mass_authority(original,&dataset).unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
             backend.sealed_initial=Some(original.vertex.curr.as_slice().iter().flat_map(|p|p.iter().copied()).collect());
+            if let Some((_, snapshot)) = &backend.resume_drive {
+                let validate = || -> Result<(), String> {
+                    if original.pdrd_vert_list.as_slice() != dataset.pdrd_vert_list.as_slice()
+                        || original.pdrd_rest_centered.as_slice() != dataset.pdrd_rest_centered.as_slice()
+                    {
+                        return Err("the original rigid chart or vertex order differs".into());
+                    }
+                    driver::preflight_mixed_anchors(&program_args, original, &scene)?;
+                    let bindings = soft_owned.as_ref().map(soft_pose_output::bindings_from_owned)
+                        .transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+                    driver::preflight_object_drive_resume(
+                        original, backend.sealed_initial.as_deref().expect("rest geometry"),
+                        &keyed_bodies, &bindings, &snapshot.rows, &backend.state,
+                    )
+                };
+                validate().unwrap_or_else(|e| {
+                    eprintln!("PDRD_OBJECT_DRIVE_RESUME: {e}");
+                    std::process::exit(2);
+                });
+            }
         }
         if let Some(h)=&history {
             let mut authored=builder::make_param(&sim_args);
@@ -713,19 +760,19 @@ fn main() {
             Some(twist_overlay::fresh_from_validated(scene.joint_input.as_ref().expect("continuous scene").records())
                 .unwrap_or_else(|e| {eprintln!("{e}"); std::process::exit(2)}))
         } else { None };
-        begin_output(&program_args);
-        // Bind fresh output to the mapping that produced this input. Resumes
-        // retain the output identity established by the original run.
-        let mapping_source = std::path::Path::new(&program_args.path).join("fetch_mapping_identity.json");
-        if mapping_source.exists() {
-            let output = std::path::Path::new(&program_args.output);
-            let temporary = output.join("fetch_mapping_identity.json.tmp");
-            let destination = output.join("fetch_mapping_identity.json");
-            std::fs::copy(&mapping_source, &temporary)
-                .expect("fetch mapping identity staging failed");
-            std::fs::rename(&temporary, &destination)
-                .expect("fetch mapping identity publication failed");
-        }
+        // Hold the ordinary launch lock throughout host preparation. A
+        // malformed animation or copied anchor session must not clear the
+        // previous run's frames, history, mapping, or completion record.
+        let lock = lock_output(&program_args);
+        let pending_output = if program_args.require_pdrd_object_animation_v1
+            || std::path::Path::new(&program_args.path).join("mixed-static-anchors.json")
+                .try_exists().unwrap_or(true)
+        {
+            Some(lock)
+        } else {
+            begin_fresh_output(&program_args, lock);
+            None
+        };
         info!("Initializing mesh...");
         let mut backend = backend::Backend::new(scene.make_mesh());
         backend.adaptive_cg_policy = Some(fresh_retry_policy);
@@ -770,6 +817,14 @@ fn main() {
         }
 
         let dataset=construct_fresh_dataset(&scene,mesh,&sim_args,&mut props,temp_constraint);
+        // Reject corrupt anchor sessions before Backend::run changes status,
+        // clears simulation results or commits a new checkpoint. The driver
+        // repeats the geometry seal on the real, installed body state.
+        #[cfg(neutral_driver)]
+        if let Err(e) = driver::preflight_mixed_anchors(&program_args, &dataset, &scene) {
+            eprintln!("PDRD_OBJECT_DRIVE_INVALID: {e}");
+            std::process::exit(2);
+        }
         let installed_curves=prepared_curves.as_ref().map(|p|restoring_native::verify_and_pack(p,&scene,&dataset,std::path::Path::new(&program_args.path)))
             .transpose().unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let installed_curves=cross_links::merge_curves(scene.joint_input.as_ref(),installed_curves,&scene,Some(&dataset))
@@ -785,6 +840,9 @@ fn main() {
             }
         }
         if prepared_curves.is_some(){scene.export_param_summary(&program_args, &props, &face_area, &tet_volumes);}
+        if let Some(lock) = pending_output {
+            begin_fresh_output(&program_args, lock);
+        }
         let mut mass_file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1126,16 +1184,40 @@ fn restored_mesh_pcg_policy(
     Ok(effective)
 }
 
-fn begin_output(program_args:&ProgramArgs) {
+fn begin_fresh_output(program_args: &ProgramArgs, lock: ppf_cts_formats::status::lock::Lock) {
+    begin_locked_output(program_args, lock);
+    // Bind fresh output to the mapping that produced this input. Resumes
+    // retain the output identity established by the original run.
+    let mapping_source = std::path::Path::new(&program_args.path).join("fetch_mapping_identity.json");
+    if mapping_source.exists() {
+        let output = std::path::Path::new(&program_args.output);
+        let temporary = output.join("fetch_mapping_identity.json.tmp");
+        let destination = output.join("fetch_mapping_identity.json");
+        std::fs::copy(&mapping_source, &temporary)
+            .expect("fetch mapping identity staging failed");
+        std::fs::rename(&temporary, &destination)
+            .expect("fetch mapping identity publication failed");
+    }
+}
+
+fn lock_output(program_args: &ProgramArgs) -> ppf_cts_formats::status::lock::Lock {
     let output = std::path::Path::new(&program_args.output);
     std::fs::create_dir_all(output).unwrap_or_else(|e| {
         eprintln!("OUTPUT_LOCK_ERROR: cannot create output directory: {e}");
         std::process::exit(2);
     });
-    let lock = ppf_cts_formats::status::lock::acquire(output).unwrap_or_else(|e| {
+    ppf_cts_formats::status::lock::acquire(output).unwrap_or_else(|e| {
         eprintln!("OUTPUT_LOCK_ERROR: cannot acquire output lock: {e}");
         std::process::exit(2);
-    });
+    })
+}
+
+fn begin_output(program_args: &ProgramArgs) {
+    begin_locked_output(program_args, lock_output(program_args));
+}
+
+fn begin_locked_output(program_args: &ProgramArgs, lock: ppf_cts_formats::status::lock::Lock) {
+    let output = std::path::Path::new(&program_args.output);
     let cleanup = if program_args.load == 0 {
         remove_files_in_dir(output)
     } else {

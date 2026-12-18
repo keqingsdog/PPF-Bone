@@ -356,6 +356,11 @@ impl TimelineStatistics {
 }
 
 fn validate_input(input: &StatisticsInput, mesh: &MeshInfo) {
+    // Only the optional split-range form needs ownership checks. The
+    // solver's face order and the original single-range path are unchanged.
+    if input.objects.iter().any(|obj| obj.mixed_skin_range.is_some()) {
+        validate_skin_ranges(input, mesh);
+    }
     for (position, object) in input.objects.iter().enumerate() {
         assert_eq!(
             object.object_index, position as u32,
@@ -382,6 +387,43 @@ fn validate_input(input: &StatisticsInput, mesh: &MeshInfo) {
                 radius.is_finite() && radius > 0.0,
                 "statistics object {position} has invalid grain radius {radius}"
             );
+        }
+    }
+}
+
+fn validate_skin_ranges(input: &StatisticsInput, mesh: &MeshInfo) {
+    let mut ranges = Vec::new();
+    for (position, obj) in input.objects.iter().enumerate() {
+        if let Some([first, count]) = obj.mixed_skin_range {
+            assert!(
+                !obj.static_object && obj.dynamics_type == "MIXED" && !obj.closed_surface
+                    && obj.face_range[1] > 0 && count > 0,
+                "invalid mixed skin statistics object {position}"
+            );
+            validate_range("mixed skin", position, [first, count], mesh.face.ncols());
+            let start = first as usize;
+            assert!(
+                start >= mesh.shell_face_count
+                    && obj.face_range[0] as usize + obj.face_range[1] as usize <= mesh.shell_face_count,
+                "mixed skin must follow the shell prefix"
+            );
+            ranges.push((start, start + count as usize, true));
+        }
+        if !obj.static_object && obj.face_range[1] > 0 {
+            let start = obj.face_range[0] as usize;
+            ranges.push((start, start + obj.face_range[1] as usize, false));
+        }
+    }
+    // The static pool has separate indices. Never claim a dynamic face
+    // from another UUID or count a second skin range twice.
+    ranges.sort_unstable();
+    let (mut any_end, mut skin_end) = (0, 0);
+    for (start, end, is_skin) in ranges {
+        assert!(start >= skin_end && (!is_skin || start >= any_end),
+                "mixed skin statistics ranges overlap");
+        any_end = any_end.max(end);
+        if is_skin {
+            skin_end = end;
         }
     }
 }
@@ -488,17 +530,19 @@ fn surface_area(
                 * radius as f64,
         );
     }
-    let [start, count] = object.face_range;
-    if count == 0 {
+    if object.face_range[1] == 0 {
         return None;
     }
     let mut area = 0.0;
-    for face_index in start as usize..(start + count) as usize {
-        let face = mesh.face.column(face_index);
-        let a = positions[face[0]];
-        let b = positions[face[1]];
-        let c = positions[face[2]];
-        area += 0.5 * norm(cross(sub(b, a), sub(c, a)));
+    for [first, count] in std::iter::once(object.face_range).chain(object.mixed_skin_range) {
+        let start = first as usize;
+        for face_index in start..start + count as usize {
+            let face = mesh.face.column(face_index);
+            let a = positions[face[0]];
+            let b = positions[face[1]];
+            let c = positions[face[2]];
+            area += 0.5 * norm(cross(sub(b, a), sub(c, a)));
+        }
     }
     Some(area)
 }
@@ -786,6 +830,70 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ranges_fixture() -> (StatisticsInput, MeshInfo, Vec<[f64; 3]>) {
+        use ppf_cts_formats::statistics::StatisticsInputObject;
+        let positions = vec![
+            [0., 0., 0.], [2., 0., 0.], [0., 1., 0.], [0., 0., 3.], [0., -5., 0.],
+            [10., 0., 0.], [30., 0., 0.], [10., 10., 0.],
+        ];
+        let mesh = MeshInfo {
+            face: na::Matrix3xX::from_column_slice(&[0, 1, 2, 5, 6, 7, 0, 1, 3, 0, 2, 3]),
+            tet: na::Matrix4xX::from_column_slice(&[0, 1, 2, 3]),
+            edge: na::Matrix2xX::from_column_slice(&[0, 4]),
+            hinge: na::Matrix4xX::zeros(0),
+            vertex_count: positions.len(), surface_vert_count: positions.len(),
+            shell_face_count: 2, rod_count: 1,
+        };
+        let mixed = StatisticsInputObject {
+            object_index: 0, object_uuid: "mixed".into(), object_name: "Mixed".into(),
+            dynamics_type: "MIXED".into(), static_object: false,
+            vertex_indices: vec![0, 1, 2, 3, 4], rod_range: [0, 1],
+            face_range: [0, 1], mixed_skin_range: Some([2, 2]), tet_range: [0, 1],
+            closed_surface: false, grain_radius: None,
+        };
+        let ordinary = StatisticsInputObject {
+            object_index: 1, object_uuid: "cloth".into(), object_name: "Cloth".into(),
+            dynamics_type: "SHELL".into(), static_object: false,
+            vertex_indices: vec![5, 6, 7], rod_range: [0, 0],
+            face_range: [1, 1], mixed_skin_range: None, tet_range: [0, 0],
+            closed_surface: false, grain_radius: None,
+        };
+        (StatisticsInput { objects: vec![mixed, ordinary] }, mesh, positions)
+    }
+
+    #[test]
+    fn mixed_skin_counts_only_its_two_ranges_and_keeps_tet_and_rod() {
+        let (input, mesh, pos) = ranges_fixture();
+        validate_input(&input, &mesh);
+        let obj = &input.objects[0];
+        let mut old = obj.clone();
+        old.mixed_skin_range = None;
+        assert_eq!(surface_area(&old, &pos, &mesh), Some(1.));
+        assert_eq!(surface_area(obj, &pos, &mesh), Some(5.5));
+        assert_eq!(surface_area(&input.objects[1], &pos, &mesh), Some(100.));
+        assert_eq!(rod_length(obj, &pos, &mesh), Some(5.));
+        assert_eq!(volume(obj, &pos, &mesh), Some(1.));
+        assert_eq!(volume(obj, &pos, &mesh), volume(&old, &pos, &mesh));
+        assert_eq!(rod_length(obj, &pos, &mesh), rod_length(&old, &pos, &mesh));
+        assert_eq!(supported_channels(obj), supported_channels(&old));
+    }
+
+    #[test]
+    fn mixed_skin_rejects_empty_overlapping_or_invalid_ranges() {
+        let (input, mesh, _) = ranges_fixture();
+        for range in [[0, 1], [1, 1], [2, 0], [3, 2], [u32::MAX, 1]] {
+            let mut bad = input.clone();
+            bad.objects[0].mixed_skin_range = Some(range);
+            assert!(std::panic::catch_unwind(|| validate_input(&bad, &mesh)).is_err());
+        }
+        let mut claimed = input.clone();
+        claimed.objects[1].face_range = [3, 1];
+        assert!(std::panic::catch_unwind(|| validate_input(&claimed, &mesh)).is_err());
+        let mut misplaced = input.clone();
+        misplaced.objects[0].static_object = true;
+        assert!(std::panic::catch_unwind(|| validate_input(&misplaced, &mesh)).is_err());
+    }
 
     #[test]
     fn angular_pseudoinverse_keeps_observable_rod_components() {

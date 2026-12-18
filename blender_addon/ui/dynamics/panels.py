@@ -1560,12 +1560,21 @@ class DYNAMICS_PT_Groups(Panel):
         internal_groups = _bone_internal_group_uuids(context.scene)
         if internal_groups:
             layout.label(text=f'骨骼代理材质：{len(internal_groups)} 组（在骨骼物理中编辑）', icon='BONE_DATA')
-        for display_index, (actual_index, group) in enumerate(
-            get_active_groups_with_indices(context.scene)
-        ):
-            if group.uuid in internal_groups:
-                continue
-            box = layout.box()
+        cards = [(number, slot, group)
+                 for number, (slot, group) in enumerate(get_active_groups_with_indices(context.scene))
+                 if group.uuid not in internal_groups]
+        right_column = getattr(self, "workbench_right_column", None)
+        right = {}
+        if right_column is not None:
+            from ..group_cards import placement, draw_move
+            right, movable = placement(context.scene, cards)
+            # Stable ordering of the left cards preserves canonical slot
+            # order, even after deleting/duplicating groups or returning one.
+            cards.sort(key=lambda card: right.get(card[2].uuid, -1))
+
+        for display_index, actual_index, group in cards:
+            on_right = group.uuid in right
+            box = (right_column if on_right else layout).box()
             # Group header with collapse toggle
             row = box.row()
             # Use custom name if provided, otherwise default to "Group N"
@@ -1584,22 +1593,26 @@ class DYNAMICS_PT_Groups(Panel):
                 icon_only=True,
             )
             row.label(text=group_label, icon=group_icon)
+            if right_column is not None:
+                draw_move(row, context.scene, group, on_right, group.uuid in movable)
             op = row.operator("object.duplicate_group", text="", icon="DUPLICATE")
             op.group_index = actual_index
 
             if group.show_group:
                 from ..group_collision import draw_group_collision
-                draw_group_collision(box, context, group, actual_index)
+                if group.object_type != "MIXED":
+                    draw_group_collision(box, context, group, actual_index)
 
                 # Group name field and type selection on same row
                 row = box.row(align=True)
                 row.prop(group, "name", text="Name")
                 row.prop(group, "object_type", text="")
 
-                row = box.row(align=True)
-                row.prop(group, "show_overlay_color")
-                if group.show_overlay_color:
-                    row.prop(group, "color", text="")
+                if group.object_type != "MIXED":
+                    row = box.row(align=True)
+                    row.prop(group, "show_overlay_color")
+                    if group.show_overlay_color:
+                        row.prop(group, "color", text="")
                 box.prop(group, "sync_viewport_selection")
                 box.template_list(
                     "OBJECT_UL_AssignedObjectsList",
@@ -1625,6 +1638,10 @@ class DYNAMICS_PT_Groups(Panel):
                 )
                 remove_op.group_index = actual_index
 
+                if group.object_type == "MIXED":
+                    from ...mixed_mesh.integration import draw_group
+                    draw_group(box, context, group)
+
                 if group.object_type == "PDRD" and 0 <= group.assigned_objects_index < len(group.assigned_objects):
                     motion_assigned = group.assigned_objects[group.assigned_objects_index]
                     motion = box.column()
@@ -1632,25 +1649,26 @@ class DYNAMICS_PT_Groups(Panel):
                     from .pdrd_force import draw_motion_mode
                     draw_motion_mode(motion, motion_assigned)
 
-                # Second row: Bake Animation + Bake Single Frame
-                row = box.row()
                 has_selection = 0 <= group.assigned_objects_index < len(group.assigned_objects)
-                has_anim = False
-                if has_selection:
-                    from ...core.uuid_registry import resolve_assigned as _resolve
-                    from ...core.pc2 import has_mesh_cache
-                    _sel_obj = _resolve(group.assigned_objects[group.assigned_objects_index])
-                    has_anim = _sel_obj is not None and has_mesh_cache(_sel_obj)
                 from .bake_ops import is_bake_running as _is_bake_running
                 _bake_active = _is_bake_running()
-                col = row.column()
-                col.enabled = has_anim and not _bake_active
-                bake_op = col.operator("object.bake_animation", icon="ACTION")
-                bake_op.group_index = actual_index
-                col = row.column()
-                col.enabled = has_anim and not _bake_active
-                bake_frame_op = col.operator("object.bake_single_frame", icon="KEYFRAME")
-                bake_frame_op.group_index = actual_index
+                if group.object_type != "MIXED":
+                    # Second row: Bake Animation + Bake Single Frame
+                    row = box.row()
+                    has_anim = False
+                    if has_selection:
+                        from ...core.uuid_registry import resolve_assigned as _resolve
+                        from ...core.pc2 import has_mesh_cache
+                        _sel_obj = _resolve(group.assigned_objects[group.assigned_objects_index])
+                        has_anim = _sel_obj is not None and has_mesh_cache(_sel_obj)
+                    col = row.column()
+                    col.enabled = has_anim and not _bake_active
+                    bake_op = col.operator("object.bake_animation", icon="ACTION")
+                    bake_op.group_index = actual_index
+                    col = row.column()
+                    col.enabled = has_anim and not _bake_active
+                    bake_frame_op = col.operator("object.bake_single_frame", icon="KEYFRAME")
+                    bake_frame_op.group_index = actual_index
 
                 # Capture Deformation row: only meaningful for STATIC
                 # groups whose selected assigned object deforms via
@@ -1660,7 +1678,18 @@ class DYNAMICS_PT_Groups(Panel):
                 # ``enabled`` flags grey them out when the preconditions
                 # aren't met (no selection, not deforming, no cache, or
                 # a job is already in flight).
-                if group.object_type == "STATIC":
+                from ...mixed_mesh.deformation import capture_index
+                _sd_index = capture_index(context, group)
+                _mixed_sd = False
+                if group.object_type == "MIXED" and 0 <= _sd_index < len(group.assigned_objects):
+                    from ...core.uuid_registry import resolve_assigned as _resolve_mixed
+                    from ...mixed_mesh.deformation import has_static_faces
+                    from .static_deform_ops import object_has_deformation_cache as _mixed_cache
+                    _member = group.assigned_objects[_sd_index]
+                    _source = _resolve_mixed(_member)
+                    _mixed_sd = bool(_member.included and _source and
+                                     (has_static_faces(_source) or _mixed_cache(_source)))
+                if group.object_type == "STATIC" or _mixed_sd:
                     from .static_deform_ops import (
                         is_capture_running as _is_capture_running,
                         object_deformation_frame_count as _df_count,
@@ -1673,8 +1702,8 @@ class DYNAMICS_PT_Groups(Panel):
                     )
                     from ...core.uuid_registry import resolve_assigned as _resolve_sd
                     _sd_obj = (
-                        _resolve_sd(group.assigned_objects[group.assigned_objects_index])
-                        if has_selection
+                        _resolve_sd(group.assigned_objects[_sd_index])
+                        if _mixed_sd or has_selection
                         else None
                     )
                     _capture_active = _is_capture_running()
@@ -1682,6 +1711,7 @@ class DYNAMICS_PT_Groups(Panel):
                     _deforms = (
                         _sd_obj is not None
                         and _needs_df(_sd_obj, context)
+                        and (not _mixed_sd or has_static_faces(_sd_obj))
                     )
                     _has_cache = _sd_obj is not None and _has_df(_sd_obj)
                     row = box.row()
@@ -1772,6 +1802,15 @@ class DYNAMICS_PT_Groups(Panel):
                     _draw_pdrd_pins(pin_box, group, actual_index, context)
                 if group.show_pin and group.object_type not in ("STATIC", "PDRD"):
                     col = pin_box.column()
+                    if group.object_type == "MIXED":
+                        from ...mixed_mesh.integration import owns
+                        from ...mixed_mesh.slot_data import POINT_GROUPS
+                        target = context.active_object
+                        if owns(group, target):
+                            for role, vg in POINT_GROUPS.items():
+                                if target.vertex_groups.get(vg):
+                                    label = "随动" if role == "STATIC" else "世界固定"
+                                    col.label(text=f"旧点组 {vg} · {label}（在顶点组中编辑）")
                     row = col.row()
                     row.prop(group, "pin_vertex_group_items", text="")
                     add_pin_op = row.operator(
@@ -1840,13 +1879,24 @@ class DYNAMICS_PT_Groups(Panel):
                             _pin_obj_uuid != ""
                             and get_object_uuid(context.edit_object) == _pin_obj_uuid
                         )
-                    if _editing_pin_obj:
+                    if _editing_pin_obj or group.object_type == "MIXED":
                         row = col.row(align=True)
+                        row.enabled = _editing_pin_obj
                         sel_op = row.operator("object.select_pin_vertices", icon="RESTRICT_SELECT_OFF")
                         sel_op.group_index = actual_index
                         desel_op = row.operator("object.deselect_pin_vertices", icon="RESTRICT_SELECT_ON")
                         desel_op.group_index = actual_index
+                        if group.object_type == "MIXED" and 0 <= _pin_idx < len(group.pin_vertex_groups):
+                            item = group.pin_vertex_groups[_pin_idx]
+                            switch = col.row()
+                            switch.enabled = item.mixed_follow_owner or not (
+                                item.mixed_participation or item.use_pull or item.use_pin_duration or item.operations
+                                or item.allow_intersection or item.has_captured_anim)
+                            switch.prop(item, "mixed_follow_owner")
+                            if item.mixed_follow_owner:
+                                continue
                         row = col.row(align=True)
+                        row.enabled = _editing_pin_obj
                         mk_op = row.operator("object.make_pin_keyframe", icon="KEYFRAME")
                         mk_op.group_index = actual_index
                         dk_op = row.operator("object.delete_pin_keyframes", icon="KEYFRAME_HLT")
@@ -1855,71 +1905,73 @@ class DYNAMICS_PT_Groups(Panel):
                     if 0 <= pin_idx < len(group.pin_vertex_groups):
                         pin_item = group.pin_vertex_groups[pin_idx]
 
-                        # Capture Deformation row for the selected pin.
-                        # Always drawn (just like the use_pin_duration /
-                        # use_pull rows below) so users discover the
-                        # feature exists; per-button ``enabled`` flags
-                        # gate actual use on the preconditions. Status
-                        # label below reports the live reason for the
-                        # current enabled state.
-                        from .pin_capture_ops import (
-                            is_pin_capture_running as _is_pin_capture_running,
-                            pin_captured_frame_count as _pin_cap_count,
-                            pin_has_captured_anim as _pin_has_cap,
-                            pin_object_supports_capture as _pin_supports_cap,
-                        )
-                        from ...core.uuid_registry import (
-                            resolve_pin as _resolve_pin,
-                        )
-                        try:
-                            _pin_obj = _resolve_pin(pin_item)
-                        except ValueError:
-                            _pin_obj = None
-                        _pin_can_capture = (
-                            _pin_obj is not None
-                            and _pin_obj.type == "MESH"
-                            and _pin_supports_cap(_pin_obj)
-                        )
-                        _pin_has_cache = _pin_has_cap(pin_item)
-                        _pin_capture_active = _is_pin_capture_running()
-                        row = col.row(align=True)
-                        sub = row.column()
-                        sub.enabled = (
-                            _pin_can_capture
-                            and not _pin_capture_active
-                        )
-                        cap_op = sub.operator(
-                            "object.capture_pin_deformation",
-                            icon="REC",
-                        )
-                        cap_op.group_index = actual_index
-                        cap_op.pin_index = pin_idx
-                        sub = row.column()
-                        sub.enabled = (
-                            _pin_has_cache and not _pin_capture_active
-                        )
-                        clr_op = sub.operator(
-                            "object.clear_pin_deformation",
-                            icon="X",
-                        )
-                        clr_op.group_index = actual_index
-                        clr_op.pin_index = pin_idx
-                        if _pin_has_cache:
-                            n = _pin_cap_count(pin_item)
-                            col.label(
-                                text=iface_("Pin cache: {count} frame(s)").format(count=n),
-                                icon="FILE_CACHE",
+                        # The ordinary Pin cache is independent of the Static cache.
+                        if group.object_type != "MIXED" or not pin_item.mixed_follow_owner:
+                            # Capture Deformation row for the selected pin.
+                            # Always drawn (just like the use_pin_duration /
+                            # use_pull rows below) so users discover the
+                            # feature exists; per-button ``enabled`` flags
+                            # gate actual use on the preconditions. Status
+                            # label below reports the live reason for the
+                            # current enabled state.
+                            from .pin_capture_ops import (
+                                is_pin_capture_running as _is_pin_capture_running,
+                                pin_captured_frame_count as _pin_cap_count,
+                                pin_has_captured_anim as _pin_has_cap,
+                                pin_object_supports_capture as _pin_supports_cap,
                             )
-                        elif _pin_can_capture:
-                            col.label(
-                                text="Deforming modifier detected; capture to encode",
-                                icon="INFO",
+                            from ...core.uuid_registry import (
+                                resolve_pin as _resolve_pin,
                             )
-                        else:
-                            col.label(
-                                text="No deforming modifier on this pin's object",
-                                icon="INFO",
+                            try:
+                                _pin_obj = _resolve_pin(pin_item)
+                            except ValueError:
+                                _pin_obj = None
+                            _pin_can_capture = (
+                                _pin_obj is not None
+                                and _pin_obj.type == "MESH"
+                                and _pin_supports_cap(_pin_obj, pin_item)
                             )
+                            _pin_has_cache = _pin_has_cap(pin_item)
+                            _pin_capture_active = _is_pin_capture_running()
+                            row = col.row(align=True)
+                            sub = row.column()
+                            sub.enabled = (
+                                _pin_can_capture
+                                and not _pin_capture_active
+                            )
+                            cap_op = sub.operator(
+                                "object.capture_pin_deformation",
+                                icon="REC",
+                            )
+                            cap_op.group_index = actual_index
+                            cap_op.pin_index = pin_idx
+                            sub = row.column()
+                            sub.enabled = (
+                                _pin_has_cache and not _pin_capture_active
+                            )
+                            clr_op = sub.operator(
+                                "object.clear_pin_deformation",
+                                icon="X",
+                            )
+                            clr_op.group_index = actual_index
+                            clr_op.pin_index = pin_idx
+                            if _pin_has_cache:
+                                n = _pin_cap_count(pin_item)
+                                col.label(
+                                    text=iface_("Pin cache: {count} frame(s)").format(count=n),
+                                    icon="FILE_CACHE",
+                                )
+                            elif _pin_can_capture:
+                                col.label(
+                                    text="Deforming modifier detected; capture to encode",
+                                    icon="INFO",
+                                )
+                            else:
+                                col.label(
+                                    text="No deforming modifier on this pin's object",
+                                    icon="INFO",
+                                )
 
                         # Opt-in: track the captured deformation as a
                         # time-varying rest pose. Drawn for SOLID; editable only
@@ -1992,9 +2044,13 @@ class DYNAMICS_PT_Groups(Panel):
                         sub.enabled = pin_item.use_pin_duration
                         sub.prop(pin_item, "pin_duration")
                         row = col.row(align=True)
-                        row.prop(pin_item, "use_pull")
+                        weighted = group.object_type == "MIXED" and pin_item.mixed_participation
+                        if group.object_type == "MIXED" and not pin_item.mixed_follow_owner:
+                            col.prop(pin_item, "mixed_participation")
+                        if not weighted:
+                            row.prop(pin_item, "use_pull")
                         sub = row.row()
-                        sub.enabled = pin_item.use_pull
+                        sub.enabled = weighted or pin_item.use_pull
                         sub.prop(pin_item, "pull_strength")
 
                         # Fix weight threshold (SOLID hard pins only). Tet
@@ -2168,6 +2224,11 @@ class DYNAMICS_PT_Groups(Panel):
                                 row = op_box.row(align=True)
                                 row.prop(op, "frame_start")
                                 row.prop(op, "frame_end")
+
+                if group.object_type == "MIXED":
+                    # Single material editor above; the existing Pin section
+                    # is shared, not a second whole-object material editor.
+                    continue
 
                 info_box = box.box()
                 row = info_box.row()

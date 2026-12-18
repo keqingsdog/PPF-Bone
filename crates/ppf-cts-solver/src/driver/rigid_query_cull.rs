@@ -121,8 +121,8 @@ fn element_owners<const WIDTH: usize>(
     output.clear();
     reserve_for(output, elements.len())?;
     for element in elements {
-        // Native PairSide reads the PDRD ownership from the first vertex.
-        // Limit space to elements that actually have one proven owner.
+        // Match the all-vertex ownership proof in native PairSide. A
+        // mixed primitive makes this optimization fall back to full queries.
         let owner = *vertices.get(element[0] as usize)?;
         if !element
             .iter()

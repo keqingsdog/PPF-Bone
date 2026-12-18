@@ -647,7 +647,7 @@ static LAUNCH: [Launch; id::COUNT] = [
     launch_face_convert_hessian,
     launch_face_damping,
     launch_face_deformation_gradient,
-    launch_shell_stretch_terms,
+    launch_shell_mixed_stretch_terms,
     launch_face_atomic_embed_hessian_slots,
     launch_face_atomic_embed_force,
     launch_face_live_embed_force,

@@ -502,7 +502,8 @@ def report_build_outcome(op) -> None:
     """
     status = com.info.status
     if status == RemoteStatus.SIMULATION_FAILED:
-        headline = com.server_error.partition("\n")[0]
+        from ..core.status import build_error_headline
+        headline = build_error_headline(com.server_error)
         op.report(
             {"ERROR"},
             iface_("Build failed: {error}").format(error=iface_(headline)),
@@ -620,6 +621,8 @@ class SOLVER_PT_SolverPanel(Panel):
         row.operator(SOLVER_OT_ResumeFrom.bl_idname, icon="PREV_KEYFRAME", text=iface_("续算 / 延长动画"))
         if com.info.response.get("resume_block_reason") == "CHECKPOINTS_FROM_PREVIOUS_BUILD":
             box.label(text=iface_("参数已更新，旧断点只保留供查看。请重新运行。"), icon="INFO")
+        elif com.info.response.get("resume_block_reason") == "PDRD_OBJECT_DRIVE_RESUME":
+            box.label(text=iface_("刚体关键帧或锚点的连续状态与当前断点不兼容，请从头运行。"), icon="INFO")
         elif com.is_connected() and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE, RemoteStatus.SIMULATION_FAILED) and not any(f > 0 for f in com.saved_state_frames()):
             box.label(text=iface_("无可续算状态：启用完成时保存状态后重新运行"), icon="INFO")
 
@@ -638,6 +641,7 @@ class SOLVER_PT_SolverPanel(Panel):
         row.operator(SOLVER_OT_DiscardSingleBakeRecovery.bl_idname, icon="CHECKMARK", text=iface_("保留烘焙并结束恢复"))
 
         box.label(text=iface_("延长动画：增加总帧数后点击续算；不要修改起始帧。"), icon="INFO")
+        box.label(text=iface_("初始面含有四边面时，可能出现显示上的穿模"), icon="INFO")
 
         from ..core.live_timeline import is_paused
         from ..core.facade import runner
@@ -1422,6 +1426,7 @@ class SOLVER_OT_Resume(AsyncOperator):
             and not _staged_encode_active()
             and status in (RemoteStatus.RESUMABLE, RemoteStatus.SIMULATION_FAILED)
             and not response.get("resume_block_reason")
+            and not response.get("resume_latest_block_reason")
             and com.is_connected()
             and com.is_server_running()
             and com.info.status.ready()
@@ -2230,10 +2235,10 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         try:
             pin_specs = collect_capturable_pins(context)
             validate_pin_capture_specs(context, pin_specs)
+            static_objs = collect_capturable_static_objects(context, allow_eval=True)
         except (ReferenceError, RuntimeError, ValueError) as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
-        static_objs = collect_capturable_static_objects(context, allow_eval=True)
         try:
             require_origin(self._capture_origin, context)
         except RuntimeError as exc:

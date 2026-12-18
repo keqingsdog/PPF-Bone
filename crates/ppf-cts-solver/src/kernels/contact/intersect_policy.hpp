@@ -112,8 +112,8 @@ enum : unsigned char {
 namespace isect {
 
 // Four allowances, and each side is described by its element's FIRST vertex
-// (object and group identity and the material policy are per object, the
-// convention `pdrd_body_index` and `collider` already use) plus the element's
+// (object and group identity and material policy are per object; rigid
+// ownership is a separate all-vertex test) plus the element's
 // own precomputed "all N of my vertices are pinned by an allowing pin" bit.
 //
 // EITHER side is enough for the pin, inter-object and inter-group allowances,

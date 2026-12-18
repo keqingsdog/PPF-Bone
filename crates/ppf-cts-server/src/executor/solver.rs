@@ -245,6 +245,9 @@ async fn launch_solver_inner(engine: &ServerEngine, state: ppf_cts_core::state::
         if resume_from.is_some_and(|frame| frame != 0) && super::retained_checkpoints(&root_path) {
             return Err("CHECKPOINTS_FROM_PREVIOUS_BUILD: run a fresh simulation for updated parameters".into());
         }
+        if crate::response::drive_resume::reject(&root_path, resume_from.unwrap_or(0), engine.config()) {
+            return Err("PDRD_OBJECT_DRIVE_RESUME: incompatible checkpoint; start a fresh Run".into());
+        }
         if contract.is_some() {args.push("--twist-resume-mode=continuous_from_current".into());}
         std::fs::create_dir_all(&session_dir).map_err(|e|format!("session dir create failed: {e}"))?;
         #[cfg(windows)]
