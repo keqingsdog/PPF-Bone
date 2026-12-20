@@ -1,3 +1,7 @@
+
+
+
+
 # PPF-Bone
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
@@ -6,11 +10,11 @@
 
 ### 骨骼链 · Skeletal chains
 
-24 条骨骼链共含 768 个刚体和 744 个球铰。画面来自 11 月 24 日版本的 CPU 与 CUDA 实算。
+24 条骨骼链共含 768 个刚体和 744 个球铰。
 
-The November 24 build simulates 24 articulated chains on CPU and CUDA, with 768 rigid bodies connected by 744 ball joints.
+768 rigid bodies connected by 744 ball joints.
 
-<https://github.com/user-attachments/assets/9c51263d-8b3a-4505-9f6c-ac686f36304e>
+https://github.com/user-attachments/assets/6ff0f4b6-5ce9-4477-97aa-34cf6faca2d1
 
 ### 机械传动 · Torque-driven puzzle car
 
