@@ -1,0 +1,19 @@
+{
+  "schema": "ppf_integrated_candidate_profiles_v1",
+  "official_baseline": "aa102d500ad22dccdb5c03a0fdbe04ab23dddc25",
+  "default": "unchanged",
+  "profiles": {
+    "cuda-pure-bone": {
+      "backend": "cuda", "domain": "native pure-bone Newton, no projection or hard constraint; native rejection falls back",
+      "set": {"PPF_BODY_FULL_NATIVE": "1", "PPF_SPARSE_CAPTURE_COMPACT": "1"}
+    },
+    "host-schwarz-2": {
+      "backend": "cpu", "domain": "ordinary pure mesh, two-level Schwarz, ordered-key cache; native 131072-block cap",
+      "set": {"PPF_OPT_SCHWARZ_HOST_SYMBOLIC": "1"}
+    },
+    "host-bj-x-rank3": {
+      "backend": "cpu", "domain": "ordinary pure mesh Native BJ; source integrated; post-merge binaries and regression still pending",
+      "set": {"PPF_6E_XCOMP": "1", "PPF_OPT_MESH_RANK3": "1", "PPF_OPT_MESH_RANK3_FUSE_APPLY": "1", "PPF_6GX_TRUE_RESTART": "1"}
+    }
+  }
+}

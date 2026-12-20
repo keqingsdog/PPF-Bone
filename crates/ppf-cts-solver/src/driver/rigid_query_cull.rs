@@ -15,6 +15,13 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("PPF_CPU_RIGID_QUERY_CULL").is_some_and(|v| v == "1"))
 }
 
+fn cull_opt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("PPF_CPU_RIGID_CULL_OPT").is_some_and(|v| v == "0")
+    })
+}
+
 fn mixed_shell_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PPF_CPU_MIXED_QUERY_CULL")
@@ -55,6 +62,9 @@ pub(super) struct Scratch {
     envelopes: Vec<Aabb>,
     order: Vec<usize>,
     neighbors: Neighbors,
+    cached_topology_key: Option<(usize, usize, usize, usize, bool, Handle, Handle, Handle)>,
+    cached_nonrigid_owner: Option<usize>,
+    cached_props_digest: u64,
 }
 
 // Includes both reusable host storage and the two private output buffers.
@@ -251,6 +261,32 @@ fn query_comparisons(
     Some(work)
 }
 
+#[inline]
+fn filter_one(
+    bounds: &[Aabb],
+    neighbors: &Neighbors,
+    body: usize,
+    input: &Aabb,
+    output: &mut Aabb,
+    nonrigid: Option<(usize, &Aabb)>,
+) -> bool {
+    *output = *input;
+    // Mesh queries retain their original direction. A rigid query
+    // intersecting any nonrigid leaf's enclosing box also remains.
+    if nonrigid.is_some_and(|(owner, union)| body == owner || intersects(union, input)) {
+        return false;
+    }
+    if !neighbors
+        .of(body)
+        .iter()
+        .any(|&(_, other)| intersects(&bounds[other], input))
+    {
+        output.active = false;
+        return true;
+    }
+    false
+}
+
 fn copy_filtered(
     bounds: &[Aabb],
     neighbors: &Neighbors,
@@ -259,20 +295,30 @@ fn copy_filtered(
     scratch: &mut [Aabb],
     nonrigid: Option<(usize, &Aabb)>,
 ) -> usize {
+    if cull_opt_enabled() && queries.len() >= 4096 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return owners
+            .par_chunks(512)
+            .zip(queries.par_chunks(512))
+            .zip(scratch.par_chunks_mut(512))
+            .map(|((owners_chunk, queries_chunk), output_chunk)| {
+                let mut skipped = 0;
+                for ((&body, input), output) in owners_chunk
+                    .iter()
+                    .zip(queries_chunk)
+                    .zip(output_chunk.iter_mut())
+                {
+                    if filter_one(bounds, neighbors, body, input, output, nonrigid) {
+                        skipped += 1;
+                    }
+                }
+                skipped
+            })
+            .sum();
+    }
     let mut skipped = 0;
     for ((&body, input), output) in owners.iter().zip(queries).zip(scratch) {
-        *output = *input;
-        // Mesh queries retain their original direction. A rigid query
-        // intersecting any nonrigid leaf's enclosing box also remains.
-        if nonrigid.is_some_and(|(owner, union)| body == owner || intersects(union, input)) {
-            continue;
-        }
-        if !neighbors
-            .of(body)
-            .iter()
-            .any(|&(_, other)| intersects(&bounds[other], input))
-        {
-            output.active = false;
+        if filter_one(bounds, neighbors, body, input, output, nonrigid) {
             skipped += 1;
         }
     }
@@ -379,10 +425,28 @@ impl Scratch {
         let props = eligible!(unsafe {
             View::<VertexProp>::read_or_copy(device, mesh.vertex_prop, verts, &mut self.host_props)?
         });
+        let topology_key = (
+            verts,
+            faces,
+            edges_count,
+            bodies,
+            mixed_shell,
+            mesh.vertex_prop,
+            mesh.face,
+            mesh.edge,
+        );
+        let same_handles = cull_opt_enabled() && self.cached_topology_key == Some(topology_key);
+        let cached_owners = if same_handles && self.point_owners.len() == verts {
+            Some(std::mem::take(&mut self.point_owners))
+        } else {
+            None
+        };
+        let mut owners_match = cached_owners.is_some();
         self.point_owners.clear();
         eligible!(reserve_for(&mut self.point_owners, verts));
         let mut nonrigid_owner = None;
-        for p in unsafe { props.read() } {
+        let mut props_digest = 0u64;
+        for (index, p) in unsafe { props.read() }.iter().enumerate() {
             if p.collider || p.collision_filter != 0 || p.intersect_policy != 0 || p.pin_allow_intersection {
                 return Ok(None);
             }
@@ -394,24 +458,42 @@ impl Scratch {
                 }
                 _ => return Ok(None),
             };
+            if let Some(old) = &cached_owners {
+                if old.get(index) != Some(&owner) {
+                    owners_match = false;
+                }
+            }
             self.point_owners.push(owner);
+            props_digest = props_digest
+                .wrapping_mul(1099511628211)
+                .wrapping_add(owner as u64 + 1);
         }
-        let face_elements = eligible!(unsafe {
-            View::<[u32; 3]>::read_or_copy(device, mesh.face, faces, &mut self.host_faces)?
-        });
-        let edge_elements = eligible!(unsafe {
-            View::<[u32; 2]>::read_or_copy(device, mesh.edge, edges_count, &mut self.host_edges)?
-        });
-        eligible!(element_owners(
-            &self.point_owners,
-            unsafe { face_elements.read() },
-            &mut self.face_owners
-        ));
-        eligible!(element_owners(
-            &self.point_owners,
-            unsafe { edge_elements.read() },
-            &mut self.edge_owners
-        ));
+        if owners_match && self.cached_props_digest != props_digest {
+            owners_match = false;
+        }
+        if owners_match {
+            debug_assert_eq!(self.cached_nonrigid_owner, nonrigid_owner);
+        } else {
+            let face_elements = eligible!(unsafe {
+                View::<[u32; 3]>::read_or_copy(device, mesh.face, faces, &mut self.host_faces)?
+            });
+            let edge_elements = eligible!(unsafe {
+                View::<[u32; 2]>::read_or_copy(device, mesh.edge, edges_count, &mut self.host_edges)?
+            });
+            eligible!(element_owners(
+                &self.point_owners,
+                unsafe { face_elements.read() },
+                &mut self.face_owners
+            ));
+            eligible!(element_owners(
+                &self.point_owners,
+                unsafe { edge_elements.read() },
+                &mut self.edge_owners
+            ));
+            self.cached_topology_key = Some(topology_key);
+            self.cached_nonrigid_owner = nonrigid_owner;
+            self.cached_props_digest = props_digest;
+        }
 
         self.leaf_bounds.clear();
         eligible!(resize_scratch(
@@ -512,16 +594,20 @@ impl Scratch {
             edges_count,
             AllocLabel("contact.rigid_cull.edge")
         ))?);
-        eligible!(resize_scratch(
-            &mut self.host_filtered_points,
-            point.len(),
-            Aabb::default()
-        ));
-        eligible!(resize_scratch(
-            &mut self.host_filtered_edges,
-            edges_count,
-            Aabb::default()
-        ));
+        if self.host_filtered_points.len() != point.len() {
+            eligible!(resize_scratch(
+                &mut self.host_filtered_points,
+                point.len(),
+                Aabb::default()
+            ));
+        }
+        if self.host_filtered_edges.len() != edges_count {
+            eligible!(resize_scratch(
+                &mut self.host_filtered_edges,
+                edges_count,
+                Aabb::default()
+            ));
+        }
         let skip_point = copy_filtered(
             &self.leaf_bounds,
             &self.neighbors,

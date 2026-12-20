@@ -571,6 +571,17 @@ pub struct GalerkinScratch {
     /// Per coarse entry: where its run of sorted slots starts, plus a final
     /// slot holding the source entry count so the last run has an end.
     edge_start: Buffer<u32>,
+    /// The work-in-progress identity permutation belongs to the current keys,
+    /// not to the last successful sort. It must never overwrite the live one.
+    symbolic_seed_permutation: Buffer<u32>,
+    symbolic_memo: Option<HostSymbolicMemo>,
+}
+
+struct HostSymbolicMemo {
+    source_rows: u32,
+    coarse_rows: u32,
+    coarse_entries: usize,
+    ordered_keys: Vec<u32>,
 }
 
 /// `dst = C src C^T`, the Galerkin coarsening.
@@ -615,6 +626,9 @@ pub unsafe fn galerkin<D: Device>(
     dst: &mut CoarseMat,
     scan_scratch: &mut super::scan::ScanScratch,
 ) -> Result<(), Fault> {
+    // The ordinary route writes the live symbolic buffers. Any memo that
+    // survives a different depth, a refused setup or an ordinary call is stale.
+    scratch.symbolic_memo = None;
     dst.rows = coarse_rows;
     if coarse_rows == 0 || src.rows == 0 {
         dst.blocks = 0;
@@ -746,6 +760,79 @@ pub unsafe fn galerkin<D: Device>(
         &sums,
         coarse_entries as u32,
     )?;
+    Ok(())
+}
+
+/// Experimental Host-only first-coarse-layer cache. Only the canonical
+/// symbolic arrays are retained. Every solve uses the CURRENT matrix values,
+/// the original stable source-index order, and a fresh coarse factorization.
+/// No hash, near-equality, contact count, or equal CSR shape grants reuse.
+unsafe fn galerkin_host_symbolic<D: Device>(
+    device: &mut D,
+    scratch: &mut GalerkinScratch,
+    src: &mut CoarseMat,
+    coarse_rows: u32,
+    aggregate: Handle,
+    dst: &mut CoarseMat,
+    scan_scratch: &mut super::scan::ScanScratch,
+) -> Result<(), Fault> {
+    let began = std::time::Instant::now();
+    let trace = std::env::var_os("PPF_OPT_SCHWARZ_SYMBOLIC_TRACE").is_some_and(|x| x == "1");
+    let prior = scratch.symbolic_memo.take();
+    let entries = src.blocks as usize;
+    const CAP: usize = 131_072;
+    if entries == 0 || entries > CAP || src.rows == 0 || coarse_rows == 0 {
+        if trace { eprintln!("PPF_5B_HOST_SYMBOLIC active=false reason=domain_bound entries={entries}"); }
+        return galerkin(device, scratch, src, aggregate, coarse_rows, dst, scan_scratch);
+    }
+    // Only the key and a distinct work permutation are touched. Reading
+    // current exact keys is deliberate: this experiment is not a GPU transfer.
+    scratch.key.size(device, entries, AllocLabel("schwarz.5b.key"))?;
+    scratch.symbolic_seed_permutation.size(device, entries, AllocLabel("schwarz.5b.key_seed"))?;
+    let args = SchwarzGalerkinKeyArgs {
+        aggregate,
+        offset: src.offset.handle(),
+        column: src.column.handle(),
+        key: scratch.key.handle(),
+        permutation: scratch.symbolic_seed_permutation.handle(),
+        coarse_rows,
+        count: src.rows,
+        seam_arena_count: 0,
+    };
+    device.launch("schwarz.5b.key", &args, src.rows)?;
+    scratch.key.download(device)?;
+    let hit = prior.as_ref().is_some_and(|prev| {
+        prev.source_rows == src.rows && prev.coarse_rows == coarse_rows
+            && dst.rows == coarse_rows && dst.blocks as usize == prev.coarse_entries
+            && dst.offset.len() == coarse_rows as usize + 1
+            && dst.column.len() >= prev.coarse_entries
+            && dst.value.len() >= 9 * prev.coarse_entries
+            && scratch.edge_start.len() == prev.coarse_entries + 1
+            && scratch.permutation.len() == entries
+            && prev.ordered_keys.as_slice() == &scratch.key.host()[..entries]
+    });
+    if hit {
+        let sum = SchwarzGalerkinSegmentSumArgs {
+            edge_start: scratch.edge_start.handle(),
+            permutation: scratch.permutation.handle(),
+            source_value: src.value.handle(),
+            value: dst.value.handle(),
+            count: dst.blocks,
+            seam_arena_count: 0,
+        };
+        device.launch("schwarz.galerkin_segment_sum", &sum, dst.blocks)?;
+        // Valid only after all numeric coefficients were successfully written.
+        scratch.symbolic_memo = prior;
+    } else {
+        let words = scratch.key.host()[..entries].to_vec();
+        galerkin(device, scratch, src, aggregate, coarse_rows, dst, scan_scratch)?;
+        scratch.symbolic_memo = Some(HostSymbolicMemo {
+            source_rows: src.rows, coarse_rows, coarse_entries: dst.blocks as usize,
+            ordered_keys: words,
+        });
+    }
+    if trace { eprintln!("PPF_5B_HOST_SYMBOLIC active=true hit={hit} fine_rows={} entries={entries} coarse_rows={coarse_rows} coarse_entries={} us={:.3}",
+        src.rows, dst.blocks, began.elapsed().as_secs_f64() * 1e6); }
     Ok(())
 }
 
@@ -1008,6 +1095,21 @@ pub unsafe fn build_hierarchy<D: Device>(
     vertices: u32,
     levels: u32,
 ) -> Result<(), Fault> {
+    build_hierarchy_mesh_symbolic(device, state, rows, vertices, levels, false)
+}
+
+pub unsafe fn build_hierarchy_mesh_symbolic<D: Device>(
+    device: &mut D,
+    state: &mut State,
+    rows: OperatorRows,
+    vertices: u32,
+    levels: u32,
+    admitted_mesh: bool,
+) -> Result<(), Fault> {
+    let symbolic = admitted_mesh && levels == 2 && vertices > 16 && state.aggregates != 0
+        && env!("PPF_BACKEND") == "cpu"
+        && std::env::var_os("PPF_OPT_SCHWARZ_HOST_SYMBOLIC").is_some_and(|x| x == "1");
+    if !symbolic { state.galerkin.symbolic_memo = None; }
     // RETIRED, NOT CLEARED: the allocations stay and the counts go to zero, so
     // a build that stops short leaves nothing a consumer would act on.
     for level in state.levels.iter_mut() {
@@ -1034,15 +1136,17 @@ pub unsafe fn build_hierarchy<D: Device>(
             // `partition` uploaded; the host copy beside it is what the level's
             // map from a fine vertex is written from, further down.
             let aggregate = state.assignment.handle();
-            galerkin(
-                device,
-                &mut state.galerkin,
-                &mut state.level0,
-                aggregate,
-                state.aggregates,
-                &mut state.levels[slot].matrix,
-                &mut state.scan,
-            )?;
+            if symbolic {
+                galerkin_host_symbolic(
+                    device, &mut state.galerkin, &mut state.level0, state.aggregates,
+                    aggregate, &mut state.levels[slot].matrix, &mut state.scan,
+                )?;
+            } else {
+                galerkin(
+                    device, &mut state.galerkin, &mut state.level0, aggregate,
+                    state.aggregates, &mut state.levels[slot].matrix, &mut state.scan,
+                )?;
+            }
         } else {
             // The level below is the SOURCE, and both are slots of one vector,
             // so the split is what hands out the two borrows at once.

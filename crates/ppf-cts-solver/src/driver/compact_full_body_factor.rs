@@ -47,6 +47,49 @@ fn push<T>(out: &mut Vec<T>, value: T) -> Result<()> {
     Ok(())
 }
 
+fn slots_flat(
+    bodies: usize,
+    directed: &[(Key, [[f32; 6]; 6])],
+) -> Result<(Vec<(Key, Block)>, f64)> {
+    let mut temp = reserve(directed.len())?;
+    for &((a, b), block) in directed {
+        if a >= bodies || b >= bodies || block.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("invalid directed block");
+        }
+        let key = (a.min(b), a.max(b));
+        temp.push((key, a > b, block));
+    }
+    temp.sort_unstable_by_key(|&(key, is_lower, _)| (key, is_lower));
+    let mut source = reserve(temp.len())?;
+    let mut skew = 0.0_f64;
+    let zero = [[0.0_f32; 6]; 6];
+    let mut idx = 0;
+    while idx < temp.len() {
+        let (key, is_lower, first) = temp[idx];
+        let (upper, lower) = if key.0 == key.1 {
+            idx += 1;
+            (&first, &first)
+        } else if idx + 1 < temp.len() && temp[idx + 1].0 == key {
+            let second = &temp[idx + 1].2;
+            idx += 2;
+            (&first, second)
+        } else {
+            idx += 1;
+            if is_lower { (&zero, &first) } else { (&first, &zero) }
+        };
+        let symmetric = std::array::from_fn(|i| std::array::from_fn(|j| {
+            let x = f64::from(upper[i][j]);
+            let y = f64::from(lower[j][i]);
+            skew = skew.max((x - y).abs());
+            0.5 * (x + y)
+        }));
+        if key.0 == key.1 || symmetric.iter().flatten().any(|&value| value != 0.0) {
+            source.push((key, symmetric));
+        }
+    }
+    Ok((source, skew))
+}
+
 fn slots(
     bodies: usize,
     directed: &BTreeMap<Key, [[f32; 6]; 6]>,
@@ -212,6 +255,21 @@ fn dot(a: &BodyVector, b: &BodyVector) -> f64 {
 }
 
 impl Compact {
+    pub(super) fn build_flat(
+        bodies: usize,
+        directed: &[(Key, [[f32; 6]; 6])],
+        budget: Budget,
+        work: usize,
+        cache: &mut Cache,
+    ) -> Result<(Self, Stats, bool)> {
+        if bodies == 0 {
+            return Err("empty domain");
+        }
+        charge(bodies, directed.len(), budget)?;
+        let (source, max_asymmetry) = slots_flat(bodies, directed)?;
+        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache)
+    }
+
     pub(super) fn build(
         bodies: usize, directed: &BTreeMap<Key, [[f32; 6]; 6]>, budget: Budget,
         work: usize, cache: &mut Cache,
@@ -221,15 +279,27 @@ impl Compact {
         }
         charge(bodies, directed.len(), budget)?;
         let (source, max_asymmetry) = slots(bodies, directed)?;
+        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache)
+    }
+
+    fn build_from_slots(
+        bodies: usize,
+        directed_len: usize,
+        source: Vec<(Key, Block)>,
+        max_asymmetry: f64,
+        budget: Budget,
+        work: usize,
+        cache: &mut Cache,
+    ) -> Result<(Self, Stats, bool)> {
         let cached = cache.plan.as_ref().filter(|plan| plan.matches(&source, bodies, budget, work));
         let hit = cached.is_some();
         let plan = if let Some(plan) = cached {
             Arc::clone(plan)
         } else {
             cache.plan = None;
-            Arc::new(Plan::build(bodies, &source, directed.len(), budget, work)?)
+            Arc::new(Plan::build(bodies, &source, directed_len, budget, work)?)
         };
-        let charged_bytes = charge(bodies, directed.len().checked_add(plan.fill_edges)
+        let charged_bytes = charge(bodies, directed_len.checked_add(plan.fill_edges)
             .ok_or("fill extent")?, budget)?;
         let mut values = reserve(plan.blocks)?;
         values.extend(source.into_iter().map(|(_, block)| block));

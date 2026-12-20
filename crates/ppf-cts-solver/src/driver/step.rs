@@ -374,6 +374,7 @@ unsafe fn install_schwarz<D: Device>(
     operator: &Operator,
     vertices: usize,
     param: *const ParamSet,
+    unlocked_mesh: bool,
 ) -> FatalResult<()> {
     // THE STAND-IN OFFSETS COME FIRST, because the operator view names them for
     // every span this scene does not have.
@@ -388,7 +389,10 @@ unsafe fn install_schwarz<D: Device>(
     } else {
         2
     };
-    super::schwarz::build_hierarchy(device, schwarz, rows_view, vertices as u32, levels)?;
+    super::schwarz::build_hierarchy_mesh_symbolic(
+        device, schwarz, rows_view, vertices as u32, levels,
+        unlocked_mesh && !operator.has_tet_factor(),
+    )?;
     Ok(())
 }
 
@@ -1104,6 +1108,62 @@ unsafe fn advance_trial<D: Device>(
     result
 }
 
+fn lazy_direct_precond_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("PPF_BODY_FULL_LAZY_PRECOND").is_some_and(|v| v == "0")
+    })
+}
+
+unsafe fn build_nodal_precond<D: Device>(
+    device: &mut D,
+    operator: &Operator<'_>,
+    soft_view: Option<super::soft_joints::View>,
+    precond_diagonal: &ppf_cts_compute::Buffer<f32>,
+    inverse: &ppf_cts_compute::Buffer<f32>,
+    vertices: usize,
+) -> FatalResult<()> {
+    operator.precond_diagonal(device, precond_diagonal.span(0, 9 * vertices))?;
+    if let Some(soft) = soft_view {
+        soft.add(device, 5, soft.dummy, precond_diagonal.span(0, 9 * vertices))?;
+    }
+    // THE INVERSION IS A DISPATCH, not a host walk. The loop over the rows
+    // is the kernel's, and so is the verdict, which comes back through the
+    // diagnostic lane rather than as a returned row. The payload the entry
+    // raises is the largest eigenvalue, the two extremes of the spectrum
+    // and the row, which is everything a per-row message would otherwise
+    // read out of the block itself.
+    let invert_args = BlockJacobiInvertRowArgs {
+        diagonal: precond_diagonal.span(0, 9 * vertices),
+        inverse: inverse.span(0, 9 * vertices),
+        count: vertices as u32,
+        seam_arena_count: 0,
+    };
+    let inverted = device.run("step.block_jacobi_invert", |encoder| {
+        // Safety: both arrays are borrowed for the whole call and hold one
+        // 3x3 block per vertex.
+        unsafe { encoder.elements(&invert_args, vertices as u32) }
+    });
+    if let Err(fault) = inverted {
+        return Err(match fault {
+            Fault::Device { diag, .. } => Fatal::invariant(format!(
+                "solver driver: {} block-Jacobi diagonal block(s) are not positive \
+                 definite. Every block is inverted through a floored symmetric \
+                 eigendecomposition, so this means the assembled block is NaN, \
+                 infinite, or has a non-positive largest eigenvalue, which is an \
+                 assembly defect upstream rather than a tolerance. The first, by row, \
+                 reports [lambda_max, lambda_min, lambda_max_again, row] as {}",
+                diag.failures,
+                diag.first
+                    .as_ref()
+                    .map_or(String::new(), |first| format!("{first}"))
+            )),
+            other => Fatal::from(other),
+        });
+    }
+    Ok(())
+}
+
 unsafe fn advance_trial_impl<D: Device>(
     device: &mut D,
     data: &DataSet,
@@ -1712,6 +1772,23 @@ unsafe fn advance_trial_impl<D: Device>(
         log::Marked::quiet(_pre_newton.elapsed().as_secs_f64() * 1000.0),
     );
     let measure_animation_work = crate::backend::animation_work::measuring();
+    // The verified candidate is limited to Host Native BJ ordinary shell.
+    // Neither the CUDA table nor a bare environment toggle grants entry.
+    let mesh_rank3_domain = ordinary_mesh
+        && matches!(mesh_residual_policy, crate::args::MeshResidualPolicy::Native)
+        && (*param).precond == crate::data::PrecondMode::BlockJacobi
+        && state.sizes.faces > 0 && state.sizes.tets == 0 && state.sizes.rods == 0
+        && state.sizes.stitches == 0 && device.info().backend == "host"
+        && !std::env::var_os("PPF_PCG_CPU_REFINE").is_some_and(|value| value == "1");
+    let xcomp = mesh_rank3_domain &&
+        std::env::var_os("PPF_6E_XCOMP").is_some_and(|value| value == "1");
+    let mesh_rank3 = xcomp
+        && std::env::var_os("PPF_OPT_MESH_RANK3").is_some_and(|value| value == "1")
+        && std::env::var_os("PPF_OPT_MESH_RANK3_FUSE_APPLY").is_some_and(|value| value == "1")
+        && std::env::var_os("PPF_6GX_TRUE_RESTART").is_some_and(|value| value == "1");
+    let mesh_rank3_trace = mesh_rank3_domain &&
+        std::env::var_os("PPF_OPT_MESH_RANK3_TRACE").is_some_and(|value| value == "1");
+    if mesh_rank3 || mesh_rank3_trace { state.pcg.clear_mesh_rank3_attempt(); }
     loop {
         certified_final_fit_step = None;
         let _nt_head = std::time::Instant::now();
@@ -2199,7 +2276,7 @@ unsafe fn advance_trial_impl<D: Device>(
                 static_object_index_size: state.statistics_static_object_index.len() as u32,
                 static_object_index: state.statistics_static_object_index.handle(),
             };
-            // Slip prediction uses m/h² and grain contact uses h*omega; both
+            // Slip prediction uses m/h虏 and grain contact uses h*omega; both
             // must use the same integration duration h as momentum and grain
             // integration, including playback and trial shortening. This is
             // not the scene-clock increment h/playback.
@@ -2704,43 +2781,27 @@ unsafe fn advance_trial_impl<D: Device>(
             fixed_pattern: Some(fixed.pattern()),
             diagonal: diagonal.span(0, 9 * vertices),
         };
-        operator.precond_diagonal(device, precond_diagonal.span(0, 9 * vertices))?;
-        if let Some(soft)=soft_view {
-            soft.add(device,5,soft.dummy,precond_diagonal.span(0,9*vertices))?;
-        }
-        // THE INVERSION IS A DISPATCH, not a host walk. The loop over the rows
-        // is the kernel's, and so is the verdict, which comes back through the
-        // diagnostic lane rather than as a returned row. The payload the entry
-        // raises is the largest eigenvalue, the two extremes of the spectrum
-        // and the row, which is everything a per-row message would otherwise
-        // read out of the block itself.
-        let invert_args = BlockJacobiInvertRowArgs {
-            diagonal: precond_diagonal.span(0, 9 * vertices),
-            inverse: inverse.span(0, 9 * vertices),
-            count: vertices as u32,
-            seam_arena_count: 0,
-        };
-        let inverted = device.run("step.block_jacobi_invert", |encoder| {
-            // Safety: both arrays are borrowed for the whole call and hold one
-            // 3x3 block per vertex.
-            unsafe { encoder.elements(&invert_args, vertices as u32) }
-        });
-        if let Err(fault) = inverted {
-            return Err(match fault {
-                Fault::Device { diag, .. } => Fatal::invariant(format!(
-                    "solver driver: {} block-Jacobi diagonal block(s) are not positive \
-                     definite. Every block is inverted through a floored symmetric \
-                     eigendecomposition, so this means the assembled block is NaN, \
-                     infinite, or has a non-positive largest eigenvalue, which is an \
-                     assembly defect upstream rather than a tolerance. The first, by row, \
-                     reports [lambda_max, lambda_min, lambda_max_again, row] as {}",
-                    diag.failures,
-                    diag.first
-                        .as_ref()
-                        .map_or(String::new(), |first| format!("{first}"))
-                )),
-                other => Fatal::from(other),
-            });
+        let can_defer_nodal_precond = lazy_direct_precond_enabled()
+            && pdrd_bodies > 0
+            && soft_view.is_none()
+            && !operator.has_tet_factor()
+            && locked_groups == 0
+            && (*param).precond != crate::data::PrecondMode::Schwarz
+            && !state.hard.active()
+            && state.rigid.n_cloth == 0
+            && !state.rigid.needs_projection()
+            && std::env::var_os("PPF_BODY_FULL_NATIVE").is_some_and(|v| v == "1")
+            && !pcg::runtime_auto_policy::explicit_controls()
+            && std::env::var_os("PPF_RIGID_PCG_FAILURE_CAPTURE_DIR").is_none()
+            && std::env::var_os("PPF_LEGACY_ROWS_SELF_CHECK").is_none()
+            && std::env::var_os("PPF_FACTOR_BATCH8_PACKET_SELF_CHECK").is_none()
+            && std::env::var_os("PPF_BODY_FACTOR_PACKET_SELF_CHECK").is_none()
+            && std::env::var_os("PPF_BODY_FULL_NATIVE_AUDIT_REJECT").is_none()
+            && std::env::var_os("PPF_BODY_FULL_FACTOR_PROBE").is_none();
+        let mut nodal_precond_built = false;
+        if !can_defer_nodal_precond {
+            build_nodal_precond(device, &operator, soft_view, precond_diagonal, inverse, vertices)?;
+            nodal_precond_built = true;
         }
         // THE LOCKED SOLVE IS A DIFFERENT SYSTEM, not the same one with extra
         // steps, so it is a branch of its own:
@@ -2945,14 +3006,6 @@ unsafe fn advance_trial_impl<D: Device>(
             if (*param).precond==crate::data::PrecondMode::Schwarz && locked_groups>0 {
                 eprintln!("REDUCED_SCHWARZ_CONSTRAINT_FALLBACK {{\"reason\":\"nonlocal_aggregate_projector\",\"preconditioner\":\"original_block_jacobi_with_original_outer_Q\",\"groups\":{}}}",locked_groups);
             }
-            reduction.build_precond(
-                device,
-                &precond_inputs,
-                rigid_blocks,
-                rigid_factor,
-                dt,
-                Some(joint_view),
-            )?;
             let requests_arithmetic = reduction.staged.pcg_precision
                 == crate::args::PcgPrecision::MixedFp16Arithmetic;
             let arithmetic_eligible = requests_arithmetic
@@ -2971,8 +3024,70 @@ unsafe fn advance_trial_impl<D: Device>(
                     reduction.staged.reduced_schwarz.active(), prm.cg_max_iter,
                 );
             }
-            reduction.prepare_mixed_precond(device, inverse.span(0, 9 * vertices), arithmetic_eligible)?;
             let prescribed_bodies = roots.constraint_enabled_bodies();
+            let full_body_admission = if has_assembled_contact {
+                pcg::FullBodyAdmission::ExistingContact
+            } else if cfg!(cuda_backend) && no_assembled_contact && !prm.disable_contact && !hard.active()
+                && reduction.map.n_cloth == 0 && !operator.has_tet_factor()
+                && joint_view.soft.is_none() && joint_view.curves.is_none()
+                && root_view.is_some_and(|root| root.constraint_domain.is_cacheable())
+                && joints.anchored_flight_covers(&prescribed_bodies)
+            {
+                pcg::FullBodyAdmission::AnchoredFreeFlight
+            } else {
+                pcg::FullBodyAdmission::Unqualified
+            };
+            let contact_only = std::env::var_os("PPF_BODY_FULL_NATIVE_CONTACT_ONLY")
+                .is_some_and(|v| v == "1");
+            let warm_enabled = matches!(
+                std::env::var_os("PPF_PCG_WARM_START").as_deref(),
+                Some(v) if v == "1" || v == "2"
+            );
+            let lazy_direct_precond = can_defer_nodal_precond
+                && !reduction.staged.reduced_schwarz.active()
+                && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32
+                && reduction.map.body_base == 0
+                && reduction.map.n_bodies > 0
+                && reduction.map.n_bodies.checked_mul(6) == Some(reduction.map.dim)
+                && prm.cg_max_iter > 0
+                && !warm_enabled
+                && motion_view.is_none()
+                && !(prm.max_newton_steps == 2048
+                    && analytic_assembly_ledger.selected(step, prm.max_newton_steps)
+                    && analytic_assembly_ledger.post_complete)
+                && joint_view.count != 0
+                && !(contact_only && full_body_admission == pcg::FullBodyAdmission::Unqualified);
+            let mut precond_built = false;
+            let mut ensure_precond = |device: &mut D, reduction: &mut super::pdrd::Reduction<'_>|
+                -> FatalResult<(ppf_cts_compute::Handle, Option<ppf_cts_compute::Handle>)>
+            {
+                if !precond_built {
+                    if !nodal_precond_built {
+                        build_nodal_precond(device, &operator, soft_view, precond_diagonal, inverse, vertices)?;
+                        nodal_precond_built = true;
+                    }
+                    reduction.build_precond(
+                        device,
+                        &precond_inputs,
+                        rigid_blocks,
+                        rigid_factor,
+                        dt,
+                        Some(joint_view),
+                    )?;
+                    reduction.prepare_mixed_precond(device, inverse.span(0, 9 * vertices), arithmetic_eligible)?;
+                    precond_built = true;
+                }
+                Ok((rigid_factor.handle(), Some(rigid_blocks.handle())))
+            };
+            let initial_factor = if lazy_direct_precond {
+                ppf_cts_compute::Handle::NONE
+            } else {
+                let (initial_factor, initial_blocks) = ensure_precond(device, &mut reduction)?;
+                if let Some(blocks) = initial_blocks {
+                    pcg_rigid.failure_precond_blocks = Some(blocks);
+                }
+                initial_factor
+            };
             reduction.staged.reduced_schwarz.rebuild(device,reduction.map,&operator,
                 reduction.staged.empty_dyn_offset.handle(),joint_view,
                 reduction.staged.vbody.handle(),reduction.staged.prot.handle(),
@@ -3025,26 +3140,11 @@ unsafe fn advance_trial_impl<D: Device>(
                 None
             };
             if root_context.is_some(){hard.capture_affine_force(device,&mut reduction,force.handle(),joint_view)?;}
-            // Borrow the already assembled block handle; optional capture only
-            // reads it after the same frozen solve reports failure.
-            pcg_rigid.failure_precond_blocks = Some(rigid_blocks.handle());
-            let full_body_admission = if has_assembled_contact {
-                pcg::FullBodyAdmission::ExistingContact
-            } else if cfg!(cuda_backend) && no_assembled_contact && !prm.disable_contact && !hard.active()
-                && reduction.map.n_cloth == 0 && !operator.has_tet_factor()
-                && joint_view.soft.is_none() && joint_view.curves.is_none()
-                && root_view.is_some_and(|root| root.constraint_domain.is_cacheable())
-                && joints.anchored_flight_covers(&prescribed_bodies)
-            {
-                pcg::FullBodyAdmission::AnchoredFreeFlight
-            } else {
-                pcg::FullBodyAdmission::Unqualified
-            };
             let solved = pcg::solve_rigid(
                 device,
                 &operator,
                 &mut reduction,
-                rigid_factor.handle(),
+                initial_factor,
                 inverse.span(0, 9 * vertices),
                 force.handle(),
                 dx.handle(),
@@ -3075,6 +3175,7 @@ unsafe fn advance_trial_impl<D: Device>(
                     pull_count: pull.len(),
                 }) },
                 full_body_admission,
+                if lazy_direct_precond { Some(&mut ensure_precond) } else { None },
             )?;
             // Optional selected-iteration D2D freeze; no read/probe before B0 cap.
             if prm.max_newton_steps==2048 && analytic_assembly_ledger.selected(step,prm.max_newton_steps) && analytic_assembly_ledger.post_complete {
@@ -3189,7 +3290,7 @@ unsafe fn advance_trial_impl<D: Device>(
             // locked scene that set `precond = schwarz` gets Schwarz rather
             // than block-Jacobi under a Schwarz label.
             let sweep = if (*param).precond == crate::data::PrecondMode::Schwarz {
-                install_schwarz(device, schwarz, &operator, vertices, param)?;
+                install_schwarz(device, schwarz, &operator, vertices, param, false)?;
                 Some(&mut *schwarz)
             } else {
                 None
@@ -3261,13 +3362,20 @@ unsafe fn advance_trial_impl<D: Device>(
             // sequential host sweep, so paying either per Newton step would
             // cost more than the preconditioner saves.
             let sweep = if (*param).precond == crate::data::PrecondMode::Schwarz {
-                install_schwarz(device, &mut state.schwarz, &operator, vertices, param)?;
+                install_schwarz(device, &mut state.schwarz, &operator, vertices, param, ordinary_mesh && state.sizes.tets == 0 && state.sizes.rods == 0 && state.sizes.stitches == 0)?;
                 Some(&mut state.schwarz)
             } else {
                 None
             };
             super::dump_linsys::maybe_dump(device, &operator, force.handle(), eval_x.handle(), vertices)?;
-            pcg::solve_with_mesh_residual_policy(
+            let sweep_is_bj = sweep.is_none() && !operator.has_tet_factor();
+            let scope = if (mesh_rank3 || mesh_rank3_trace) && sweep_is_bj {
+                Some(pcg::MeshRank3Scope {
+                    time_bits: prm.time.to_bits(), newton_step: step, dt_bits: dt.to_bits(), final_step,
+                    dof_mask: state.dof_mask.handle(), enabled: mesh_rank3, trace: mesh_rank3_trace,
+                })
+            } else { None };
+            pcg::solve_with_mesh_rank3(
                 device,
                 &operator,
                 inverse.span(0, 9 * vertices),
@@ -3278,6 +3386,8 @@ unsafe fn advance_trial_impl<D: Device>(
                 prm.cg_tol,
                 prm.cg_max_iter,
                 mesh_residual_policy,
+                scope,
+                xcomp && sweep_is_bj,
             )?
         };
         #[cfg(all(test,feature="cpu"))]
@@ -5882,10 +5992,3 @@ impl AnalyticGapTrace {
         eprintln!("ANALYTIC_GAP_CAPTURE {}: {:?}",dir.display(),result);
     }
 }
-
-
-
-
-
-
-

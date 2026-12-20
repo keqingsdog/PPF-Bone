@@ -797,6 +797,12 @@ static LAUNCH: [Launch; id::COUNT] = [
     launch_friction_load_settle,
     launch_friction_frame_apply,
     launch_friction_frozen_embed,
+    launch_mesh_rank3_project,
+    launch_mesh_rank3_coefficients,
+    launch_mesh_rank3_apply,
+    launch_mesh_rank3_apply_fused,
+    launch_pcg_xcomp_row_folded,
+    launch_mesh_rank3_xcomp_project,
 ];
 
 // ===========================================================================

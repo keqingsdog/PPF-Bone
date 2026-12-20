@@ -78,6 +78,9 @@
 mod no_progress;
 #[path = "pcg_refinement.rs"]
 mod pcg_refinement;
+#[path = "mesh_rank3.rs"]
+mod mesh_rank3;
+pub(super) use mesh_rank3::Scope as MeshRank3Scope;
 
 #[path = "runtime_auto_policy.rs"]
 pub(super) mod runtime_auto_policy;
@@ -90,7 +93,7 @@ use super::kernels::{
     Mat3MulArgs, PcgAlphaTermsArgs, PcgBetaResidentArgs,
     PcgBetaTermsArgs, PcgDotTermsArgs, VecAddScaledArgs, VecAddScaledIndirectArgs,
     PcgFoldAlphaArgs, PcgFoldBetaArgs, PcgRigidGroupL1Args,
-    PcgUpdateRowFoldedArgs,
+    PcgUpdateRowFoldedArgs, PcgXcompRowFoldedArgs,
     VecBlockSumAbsCooperativeArgs, VecBlockSumCooperativeArgs,
     VecBlockSumDualCooperativeArgs, VecBlockSumPairCooperativeArgs,
     VecCombineArgs,
@@ -1058,6 +1061,8 @@ pub fn block_jacobi_failure(
 /// `initialize()`.
 #[derive(Default)]
 pub struct Workspace {
+    x_comp: Buffer<f32>,
+    mesh_rank3: mesh_rank3::History,
     pub(super) residual_policy: crate::args::MeshResidualPolicy,
     ap: Buffer<f32>,
     /// THE RESIDUAL CARRIES A MIRROR, because the convergence test reads its
@@ -1112,6 +1117,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    // One call per outer trial, before any possible Newton solve/retry.
+    pub(super) fn clear_mesh_rank3_attempt(&mut self) {
+        self.mesh_rank3.clear_attempt();
+    }
+
     /// Size every vector for a scene of `rows` vertices.
     pub fn size_for(&mut self, device: &mut impl Device, rows: u32) -> Result<(), Fault> {
         let n = 3 * rows as usize;
@@ -1294,6 +1304,12 @@ fn accepts_iterative_candidate(
     }
 }
 
+// Experimental CPU combo only. This never turns an original rejection into a pass.
+fn combo_veto_recursive_only(armed: bool, native_would_accept: bool,
+                             measured: f32, tolerance: f32) -> bool {
+    armed && native_would_accept && measured >= tolerance
+}
+
 fn accept_projected_pcg_candidate(
     marker: &str,
     iteration: u32,
@@ -1350,16 +1366,44 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
     // additive Schwarz sweep, three dispatches over the domains the caller
     // built. Both are pushed onto the same encoder, so an iteration still
     // costs one submission either way.
+    schwarz: Option<&mut super::schwarz::State>,
+    tolerance: f32,
+    max_iterations: u32,
+    policy: crate::args::MeshResidualPolicy,
+) -> Result<Report, Fault> {
+    solve_with_mesh_rank3(device, op, inverse_diagonal, b, x, work, schwarz,
+        tolerance, max_iterations, policy, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_with_mesh_rank3<D: Device>(
+    device: &mut D,
+    op: &Operator,
+    inverse_diagonal: ppf_cts_compute::Handle,
+    b: ppf_cts_compute::Handle,
+    x: ppf_cts_compute::Handle,
+    work: &mut Workspace,
+    // THE PRECONDITIONER, when it is not the block-diagonal one.
+    //
+    // `None` is block-Jacobi, the default, and stays the fast path: one
+    // dispatch of `mat3_mul` per row IS the block-diagonal apply. `Some` is an
+    // additive Schwarz sweep, three dispatches over the domains the caller
+    // built. Both are pushed onto the same encoder, so an iteration still
+    // costs one submission either way.
     mut schwarz: Option<&mut super::schwarz::State>,
     tolerance: f32,
     max_iterations: u32,
     policy: crate::args::MeshResidualPolicy,
+    rank_scope: Option<MeshRank3Scope>,
+    request_x_comp: bool,
 ) -> Result<Report, Fault> {
     let rows = op.rows();
     let n = 3 * rows as usize;
     assert_eq!(work.ap.len(), n, "the workspace was sized for a different scene");
 
     let Workspace {
+        x_comp,
+        mesh_rank3,
         ap,
         r,
         z,
@@ -1387,6 +1431,26 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
         });
     }
     let term_rows = terms.rows();
+    // The new state belongs to one physical Newton linear solve only.
+    // Original thresholds, guards, recurrence, preconditioner, and x0 are unchanged.
+    let comp_handle = if request_x_comp && schwarz.is_none() && !op.has_tet_factor()
+        && matches!(device.info().backend,"host"|"cuda")
+        && matches!(policy,crate::args::MeshResidualPolicy::Native|crate::args::MeshResidualPolicy::Strict) {
+        x_comp.size(device,n,AllocLabel("pcg.6e.xcomp"))?;
+        device.fill_zero(x_comp.handle(),n*4)?;
+        if std::env::var_os("PPF_6E_XCOMP_STATS").as_deref()==Some(std::ffi::OsStr::new("1")){
+            eprintln!("PPF_6E_XCOMP status=active rows={} len={}",rows,n);
+        }
+        Some(x_comp.handle())
+    } else { None };
+
+    let mut rank = rank_scope.filter(|_| schwarz.is_none() && !op.has_tet_factor()
+            && matches!(device.info().backend, "host" | "cuda"))
+        .map(|scope| (mesh_rank3, scope));
+    if let Some((state, scope)) = rank.as_mut() {
+        state.prepare(device, op, inverse_diagonal, x, row_absolute.handle(),
+            row_curvature.handle(), *scope, max_iterations)?;
+    }
 
     // r = b - A x0, the preconditioner, the first search direction and BOTH
     // opening scalars, in ONE boundary. Consecutive entries of a region are
@@ -1401,6 +1465,7 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
         let product_h = terms.product_handle();
         let err_out = scalar.span(slot::ERR, 1);
         let rz0_out = scalar.span(slot::RZ0, 1);
+        let unused_alpha = scalar.span(slot::ALPHA, 1);
         // CLEAR THE SCALAR BUFFER BEFORE THE PHASE THAT FILLS IT, which the
         // announcement flag needs and nothing else here minds: every other slot
         // is written by a dispatch below or by the loop before anything reads
@@ -1429,8 +1494,14 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
                     // one submission whichever preconditioner runs.
                     Some(state) => super::schwarz::encode_whole_sweep(
                         encoder, state, r_h, z_h, rows)?,
-                    None => encode_preconditioner(
-                        encoder, inverse_diagonal, r_h, z_h, rows)?,
+                    None => {
+                        if let Some((state, _)) = rank.as_ref().filter(|(state, _)| state.active) {
+                            state.encode(encoder, p_h, ap_h, unused_alpha, inverse_diagonal,
+                                x, r_h, z_h, product_h, terms.magnitude_handle(), rows, false, None)?;
+                        } else {
+                            encode_preconditioner(encoder, inverse_diagonal, r_h, z_h, rows)?;
+                        }
+                    },
                 }
                 // p = z, which is the beta-free case of the combine the loop
                 // uses below.
@@ -1446,11 +1517,15 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
     scalar.download(device)?;
     let err0 = scalar.host()[slot::ERR];
     if err0 == 0.0 {
-        return Ok(Report {
+        let report = Report {
             outcome: Outcome::Converged,
             iterations: 0,
             relative_residual: 0.0,
-        });
+        };
+        if let Some((state, scope)) = rank.as_mut() {
+            state.finish(device, x, *scope, &report, tolerance, n)?;
+        }
+        return Ok(report);
     }
     let rz0 = scalar.host()[slot::RZ0];
     // The negation is deliberate and clippy's suggestion would break it: NaN
@@ -1460,11 +1535,15 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
     if !(rz0 > 0.0) {
         // The preconditioner is SPD by construction, so a non-positive r.z
         // means the residual or the preconditioner is broken upstream.
-        return Ok(Report {
+        let report = Report {
             outcome: Outcome::NonSpdPreconditioner,
             iterations: 0,
             relative_residual: 1.0,
-        });
+        };
+        if let Some((state, scope)) = rank.as_mut() {
+            state.finish(device, x, *scope, &report, tolerance, n)?;
+        }
+        return Ok(report);
     }
 
     // The last residual the loop measured, which the iteration-cap exit reports.
@@ -1493,6 +1572,12 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
         && matches!(backend, "host" | "cuda");
     let native = matches!(policy,
         crate::args::MeshResidualPolicy::Native | crate::args::MeshResidualPolicy::NativeGrouped);
+    // Only an explicitly enabled real rank3+X CPU experiment. A first-Newton
+    // rank miss still sees the outer path established by earlier rank hits.
+    // No class changes to reducers, residual measurement, cap, or curvature.
+    let combo_guard = native && comp_handle.is_some() && device.info().backend == "host"
+        && rank_scope.is_some_and(|scope| scope.enabled)
+        && std::env::var_os("PPF_6GX_TRUE_RESTART").as_deref() == Some(std::ffi::OsStr::new("1"));
     let refine_enabled = !native && !upstream && schwarz.is_none() && !op.has_tet_factor()
         && device.info().backend == "host"
         && std::env::var_os("PPF_PCG_CPU_REFINE").is_some_and(|value| value == "1");
@@ -1664,6 +1749,28 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
                         // what followed was an abs level plus a three-level
                         // dual chain. Both sums are per group here, so they
                         // share one length and one dispatch folds them.
+                        if let Some((state, _)) = rank.as_ref().filter(|(state, _)| state.active) {
+                            state.encode(encoder, p_h, ap_h, alpha_slot, inverse_diagonal,
+                                x, r_h, z_h, product_h, terms.magnitude_handle(), rows, true, comp_handle)?;
+                        } else {
+                        if let Some(ch)=comp_handle {
+                        let update_args = PcgXcompRowFoldedArgs {
+                            direction: p_h,
+                            product_direction: ap_h,
+                            alpha: alpha_slot,
+                            inverse_diagonal,
+                            iterate: x,
+                            compensation: ch,
+                            residual: r_h,
+                            preconditioned: z_h,
+                            product_total: terms.product_handle(),
+                            residual_total: terms.magnitude_handle(),
+                            rows,
+                            count: update_groups,
+                            seam_arena_count: 0,
+                        };
+                        encoder.groups(&update_args, update_groups, super::operator::APPLY_GROUP)?;
+                        } else {
                         let update_args = PcgUpdateRowFoldedArgs {
                             direction: p_h,
                             product_direction: ap_h,
@@ -1679,6 +1786,8 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
                             seam_arena_count: 0,
                         };
                         encoder.groups(&update_args, update_groups, super::operator::APPLY_GROUP)?;
+                        }
+                        }
                     }
                 }
                 // ||r||_1 at the new iterate. Folding it BEFORE the
@@ -1779,10 +1888,29 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
         // THE ONE SUBMIT THE BATCH PAYS, whatever its size. The region is
         // replayed back to back with no host round trip inside it, and the
         // diagnostic channel is collected once for the whole batch.
-        device.replay(
-            region.as_ref().expect("the region was recorded on this pass"),
-            batch,
-        )?;
+        let replayed = (|| -> Result<(), Fault> {
+            let recorded = region.as_ref().expect("the region was recorded on this pass");
+            let mut cursor = target - batch;
+            if let Some((state, _)) = rank.as_mut() {
+                while let Some(capture) = state.checkpoint().filter(|&k| k <= target) {
+                    // Stop the *submission* at an exact checkpoint, without
+                    // inserting a convergence check or changing a single
+                    // arithmetic kernel, then keep the original batch probe.
+                    debug_assert!(capture > cursor);
+                    device.replay(recorded, capture - cursor)?;
+                    state.capture(device, x, capture, n)?;
+                    cursor = capture;
+                }
+            }
+            if target > cursor {
+                device.replay(recorded, target - cursor)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = replayed {
+            if let Some(recorded) = region.take() { device.release(recorded); }
+            return Err(error);
+        }
 
         // THE PROBE, once per BATCH. The batch is sized so it ends on the
         // scheduled check, so the submit's own synchronize is the only one the
@@ -1790,6 +1918,11 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
         // second.
         scalar.download(device)?;
         residual = scalar.host()[slot::ERR] / err0;
+        if let Some((state, scope)) = rank.as_mut() {
+            if scope.trace {
+                state.probe(scalar.host()[slot::P_AP], scalar.host()[slot::ALPHA_NOISE]);
+            }
+        }
         // THE INT LATCH IS READ ONLY WHEN IT HOLDS SOMETHING. Both guards
         // announce a breakdown by writing `BREAK_FIRED` into the scalar buffer
         // this probe already downloads, so a healthy batch costs ONE
@@ -1846,7 +1979,13 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
             // Upstream accepts a converged recurrence before inspecting the
             // sticky breakdown latch. Older checkpoints used a different order.
             let accepted = if native {
-                accepts_iterative_candidate(recursive_residual, residual, tolerance, true)
+                let ok = accepts_iterative_candidate(recursive_residual, residual, tolerance, true);
+                let veto = combo_veto_recursive_only(combo_guard, ok, residual, tolerance);
+                if veto {
+                    ::log::info!("PPF_6GX_TRUE_RESTART trigger=original_reprobe iter={} recursive={:.9e} true={:.9e} tolerance={:.9e}",
+                        iteration,recursive_residual,residual,tolerance);
+                }
+                ok && !veto
             } else {
                 residual < tolerance || (upstream && mesh_recursive_only_accept(
                     recursive_residual, residual, err0, tolerance, alpha_cause))
@@ -1988,13 +2127,20 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
             // true r and the SAME preconditioner, preserving the resident
             // iteration counter, original err0 and recorded graph handles.
             let restart = (|| -> Result<f32, Fault> {
+                if let Some(ch)=comp_handle { device.fill_zero(ch,n*4)?; }
                 device.run("pcg.true_residual_restart", |encoder| {
                     unsafe {
                         match schwarz.as_deref_mut() {
                             Some(state) => super::schwarz::encode_whole_sweep(
                                 encoder, state, r_h, z_h, rows)?,
-                            None => encode_preconditioner(
-                                encoder, inverse_diagonal, r_h, z_h, rows)?,
+                            None => {
+                                if let Some((state, _)) = rank.as_ref().filter(|(state, _)| state.active) {
+                                    state.encode(encoder, p_h, ap_h, alpha_slot, inverse_diagonal,
+                                        x, r_h, z_h, product_h, terms.magnitude_handle(), rows, false, None)?;
+                                } else {
+                                    encode_preconditioner(encoder, inverse_diagonal, r_h, z_h, rows)?;
+                                }
+                            },
                         }
                         encode_combine_raw(encoder, z_h, p_h, p_h, 1.0, 0.0, n)?;
                         terms.encode_fill(encoder, r_h, z_h, n)?;
@@ -2020,6 +2166,7 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
                 });
                 break;
             }
+            if let Some((state, _)) = rank.as_mut() { state.restart(); }
             stride = 1;
             next_check = iteration + 1;
             continue;
@@ -2036,11 +2183,15 @@ pub(super) fn solve_with_mesh_residual_policy<D: Device>(
     if let Some(region) = region {
         device.release(region);
     }
-    Ok(finished.unwrap_or(Report {
+    let report = finished.unwrap_or(Report {
         outcome: Outcome::MaxIterations,
         iterations: max_iterations,
         relative_residual: residual,
-    }))
+    });
+    if let Some((state, scope)) = rank.as_mut() {
+        state.finish(device, x, *scope, &report, tolerance, n)?;
+    }
+    Ok(report)
 }
 
 /// One scalar from `pcg_alpha` / `pcg_beta`, with the body's own
@@ -5311,6 +5462,11 @@ pub struct InertialGuessContext { pub eval_x: ppf_cts_compute::Handle, pub targe
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FullBodyAdmission { Unqualified, ExistingContact, AnchoredFreeFlight }
 
+pub type LazyPrecond<'a, D> = &'a mut dyn FnMut(
+    &mut D,
+    &mut super::pdrd::Reduction<'_>,
+) -> super::scene::FatalResult<(ppf_cts_compute::Handle, Option<ppf_cts_compute::Handle>)>;
+
 pub unsafe fn solve_rigid<D: Device>(
     device: &mut D, op: &Operator, reduction: &mut super::pdrd::Reduction<'_>,
     factor: ppf_cts_compute::Handle, inverse_diagonal: ppf_cts_compute::Handle,
@@ -5323,10 +5479,11 @@ pub unsafe fn solve_rigid<D: Device>(
     arithmetic_eligible: bool, resident_without_hard: bool, dof_mask: ppf_cts_compute::Handle,
     inertial_context: Option<InertialGuessContext>,
     full_body_admission: FullBodyAdmission,
+    ensure_precond: Option<LazyPrecond<'_, D>>,
 ) -> super::scene::FatalResult<Report> {
-    solve_rigid_impl(device, op, reduction, factor, inverse_diagonal, b, x,
+    solve_rigid_impl_with_precond(device, op, reduction, factor, inverse_diagonal, b, x,
                      work, rigid, rotation_out, lock, joints, roots, locks,
-                     tolerance, max_iterations, RigidSolveInput::NewtonForce, arithmetic_eligible, resident_without_hard, Some(dof_mask), inertial_context, full_body_admission)
+                     tolerance, max_iterations, RigidSolveInput::NewtonForce, arithmetic_eligible, resident_without_hard, Some(dof_mask), inertial_context, full_body_admission, ensure_precond)
 }
 
 /// Pure inverse action for a hard-constraint Schur column on the SAME frozen
@@ -5443,6 +5600,36 @@ unsafe fn solve_rigid_impl<D: Device>(
     inertial_context: Option<InertialGuessContext>,
     full_body_admission: FullBodyAdmission,
 ) -> super::scene::FatalResult<Report> {
+    solve_rigid_impl_with_precond(device, op, reduction, factor, inverse_diagonal, b, x,
+        work, rigid, rotation_out, lock, joints, roots, locks, tolerance, max_iterations,
+        input, arithmetic_eligible, resident_without_hard, warm_mask, inertial_context,
+        full_body_admission, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn solve_rigid_impl_with_precond<D: Device>(
+    device: &mut D,
+    op: &Operator,
+    reduction: &mut super::pdrd::Reduction<'_>,
+    factor: ppf_cts_compute::Handle,
+    inverse_diagonal: ppf_cts_compute::Handle,
+    b: ppf_cts_compute::Handle,
+    x: ppf_cts_compute::Handle,
+    work: &mut Workspace,
+    rigid: &mut RigidWorkspace,
+    rotation_out: Option<ppf_cts_compute::Handle>,
+    lock: Option<&mut super::lock::Projector<'_>>,
+    joints: super::joints::View,
+    roots: Option<super::roots::View>,
+    locks: ppf_cts_compute::Handle,
+    tolerance: f32,
+    max_iterations: u32,
+    input: RigidSolveInput,
+    arithmetic_eligible: bool, resident_without_hard: bool, warm_mask: Option<ppf_cts_compute::Handle>,
+    inertial_context: Option<InertialGuessContext>,
+    full_body_admission: FullBodyAdmission,
+    ensure_precond: Option<LazyPrecond<'_, D>>,
+) -> super::scene::FatalResult<Report> {
     rigid.body_host_tree=None;
     rigid.active_factor_key=None;
     rigid.active_factor_borrowed=false;
@@ -5453,7 +5640,7 @@ unsafe fn solve_rigid_impl<D: Device>(
     let old_factor=if let Some(mut owner)=rigid.body_factor.take(){owner.free(device)}else{Ok(())};
     let old_x=rigid.body_seed_x.free(device);let old_r=rigid.body_seed_r.free(device);
     old?;old_factor?;old_x?;old_r?;
-    let result=solve_rigid_inner(device,op,reduction,factor,inverse_diagonal,b,x,work,rigid,rotation_out,lock,joints,roots,locks,tolerance,max_iterations,input,arithmetic_eligible,resident_without_hard,warm_mask,inertial_context,full_body_admission);
+    let result=solve_rigid_inner(device,op,reduction,factor,inverse_diagonal,b,x,work,rigid,rotation_out,lock,joints,roots,locks,tolerance,max_iterations,input,arithmetic_eligible,resident_without_hard,warm_mask,inertial_context,full_body_admission,ensure_precond);
     rigid.body_inverse_debug=None;rigid.body_group_reference=None;
     if let Some(host)=rigid.body_host_tree.take(){host.receipt();}
     let mut cleanup_error = None;
@@ -5502,7 +5689,7 @@ unsafe fn solve_rigid_inner<D: Device>(
     device: &mut D,
     op: &Operator,
     reduction: &mut super::pdrd::Reduction<'_>,
-    factor: ppf_cts_compute::Handle,
+    mut factor: ppf_cts_compute::Handle,
     inverse_diagonal: ppf_cts_compute::Handle,
     b: ppf_cts_compute::Handle,
     x: ppf_cts_compute::Handle,
@@ -5529,6 +5716,7 @@ unsafe fn solve_rigid_inner<D: Device>(
     arithmetic_eligible: bool, resident_without_hard: bool, warm_mask: Option<ppf_cts_compute::Handle>,
     inertial_context: Option<InertialGuessContext>,
     full_body_admission: FullBodyAdmission,
+    mut ensure_precond: Option<LazyPrecond<'_, D>>,
 ) -> super::scene::FatalResult<Report> {
     let lanczos_solve_id = lanczos_trace::solve_id();
     let dim = reduction.map.dim;
@@ -5722,7 +5910,7 @@ unsafe fn solve_rigid_inner<D: Device>(
     let inertial_probe_active = matches!(inertial_probe_mode.as_str(), "1" | "2" | "3");
     let animation_request = std::env::var("PPF_PCG_ANIMATION_MOTION_TOL").ok()
         .and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0);
-    let failure_handles = RigidFailureHandles {
+    let mut failure_handles = RigidFailureHandles {
         r: rigid.r.handle(), z: rigid.z.handle(), p: rigid.p.handle(),
         ap: rigid.rp.handle(), rhs: rigid.f.handle(), x: rigid.xr.handle(),
         blocks: rigid.failure_precond_blocks,
@@ -6171,7 +6359,7 @@ unsafe fn solve_rigid_inner<D: Device>(
             };
             static RETAIN_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let retain_scratch = !audit && *RETAIN_SCRATCH.get_or_init(||
-                (std::env::var_os("PPF_BODY_FULL_SCRATCH_REUSE").map_or(cfg!(cuda_backend), |value| value == "1")));
+                std::env::var_os("PPF_BODY_FULL_SCRATCH_REUSE").map_or(true, |value| value == "1"));
             let mut scratch = std::mem::take(&mut rigid.full_body_scratch);
             let result = full_body_native::try_solve(
                 device, op, reduction, joints, roots, rigid, seed_residual, work, err0, tolerance,
@@ -6214,6 +6402,13 @@ unsafe fn solve_rigid_inner<D: Device>(
         } else if trace {
             eprintln!("PPF_BODY_FULL_NATIVE active=false reason=incompatible");
         }
+    }
+
+    if let Some(ensure) = ensure_precond.take() {
+        let (built_factor, built_blocks) = ensure(device, reduction)?;
+        factor = built_factor;
+        rigid.failure_precond_blocks = built_blocks;
+        failure_handles.blocks = built_blocks;
     }
 
     // The direct route was declined or bypassed. Never carry an unverified

@@ -23,6 +23,13 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
+fn host_io_opt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("PPF_HOST_IO_OPT").is_some_and(|v| v == "0")
+    })
+}
+
 #[path = "animation_work.rs"]
 pub(crate) mod animation_work;
 
@@ -1183,6 +1190,9 @@ impl Backend {
         self.state.curr_frame = frame;
         writeln!(time_per_frame, "{} {}", frame, elapsed.as_millis()).unwrap();
         writeln!(frame_to_time, "{} {}", frame, t_frame).unwrap();
+        let _vert_phase = crate::driver::phase::start("solver.write_frame.vert");
+        let io_opt = host_io_opt_enabled();
+        let mut published_bytes: Vec<u8> = Vec::new();
         let path = format!(
             "{}/{}.tmp",
             program_args.output,
@@ -1317,20 +1327,28 @@ impl Backend {
             }
             output_positions.push(analysis_output);
             if v < surface_vert_count {
-                chunk_buf.extend_from_slice(&output);
-            }
-            if chunk_buf.len() >= CHUNK_SIZE {
-                let buff = unsafe {
-                    std::slice::from_raw_parts(
-                        chunk_buf.as_ptr() as *const u8,
-                        chunk_buf.len() * std::mem::size_of::<f32>(),
-                    )
-                };
-                writer.write_all(buff).unwrap();
-                chunk_buf.clear();
+                if io_opt {
+                    for value in output {
+                        published_bytes.extend_from_slice(&value.to_ne_bytes());
+                    }
+                } else {
+                    chunk_buf.extend_from_slice(&output);
+                    if chunk_buf.len() >= CHUNK_SIZE {
+                        let buff = unsafe {
+                            std::slice::from_raw_parts(
+                                chunk_buf.as_ptr() as *const u8,
+                                chunk_buf.len() * std::mem::size_of::<f32>(),
+                            )
+                        };
+                        writer.write_all(buff).unwrap();
+                        chunk_buf.clear();
+                    }
+                }
             }
         }
-        if !chunk_buf.is_empty() {
+        if io_opt {
+            writer.write_all(&published_bytes).unwrap();
+        } else if !chunk_buf.is_empty() {
             let buff = unsafe {
                 std::slice::from_raw_parts(
                     chunk_buf.as_ptr() as *const u8,
@@ -1340,6 +1358,8 @@ impl Backend {
             writer.write_all(buff).unwrap();
         }
         writer.flush().unwrap();
+        drop(_vert_phase);
+        let _stats_phase = crate::driver::phase::start("solver.write_frame.stats");
         if let Some(statistics) = statistics {
             statistics.analyze_and_write(
                 frame as u32,
@@ -1350,6 +1370,7 @@ impl Backend {
                 inv_world as f64,
             );
         }
+        drop(_stats_phase);
         // Build the final path explicitly rather than stripping ".tmp" with
         // String::replace, which would also rewrite any ".tmp" inside the
         // output directory path. This mirrors the temp-path construction above
@@ -1363,13 +1384,14 @@ impl Backend {
         // Insert after the atomic rename of vert_<frame>.bin and before remove_old_files.
         // `pose_accepted_steps` is an extra write_frame_outputs argument: 0 at frame 0,
         // joint_accepted after successful advance at the ordinary saved-frame call.
+        let _pose_phase = crate::driver::phase::start("solver.write_frame.pose");
         #[cfg(neutral_driver)]
         {
         // A material-only carrier has no rigid pose to measure or publish.
         // Its independent FEM block below still runs for every saved frame.
         if let Some(input)=scene.joint_input.as_ref().filter(|input| !input.records().bodies.is_empty()) {
             let owned=input.records();
-            let vertices=std::fs::read(&final_path).expect("read exact published pose vertex frame");
+            let vertices=if io_opt { published_bytes.clone() } else { std::fs::read(&final_path).expect("read exact published pose vertex frame") };
             assert_eq!(vertices.len()%12,0,"pose frame is not f32 xyz");
             let positions:Vec<f32>=vertices.chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect();
             let native=crate::driver::pose_output::measure_frame_positions(&positions,sim_args.world_scaling)
@@ -1386,7 +1408,7 @@ impl Backend {
         #[cfg(neutral_driver)]
         if let Some(publication) = fem_publication.for_frame(scene) {
             // Measure the exact atomically published generation in authored meters.
-            let vertices = std::fs::read(&final_path).expect("exact published FEM vertex generation");
+            let vertices = if io_opt { published_bytes.clone() } else { std::fs::read(&final_path).expect("exact published FEM vertex generation") };
             let pose = publication.frame(
                 &vertices, frame, t_frame, t_prev, t_curr, pose_accepted_steps,
                 fem_control_output.as_ref(),
@@ -1394,6 +1416,7 @@ impl Backend {
             crate::soft_pose_output::publish(std::path::Path::new(&program_args.output), &pose, &vertices)
                 .expect("accepted FEM material pose publication");
         }
+        drop(_pose_phase);
 
         super::remove_old_files(
             &program_args.output,
@@ -2501,6 +2524,10 @@ impl Backend {
         }
         let mut frame_publisher = if program_args.async_output { Some(crate::frame_output::Publisher::new(&program_args.output)) } else { None };
         let mut last_time = Instant::now();
+        #[cfg(cuda_backend)]
+        let mut clock_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+        let mut running_receipt_written = false;
+        let mut last_running_receipt = Instant::now();
 
         // Frame 0 is the rest pose at sim time 0. It is written once
         // before the loop so the loop body has a single concern: each
@@ -2684,7 +2711,20 @@ impl Backend {
                 // nvidia-smi at most once per wall second. No cached samples
                 // are emitted with a later simulation timestamp.
                 /*== push "clock" ==*/
-                if let Ok(mut clock_log) = OpenOptions::new()
+                if host_io_opt_enabled() {
+                    if clock_writer.is_none() {
+                        if let Ok(file) = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(format!("{}/data/clock.out", program_args.output).as_str())
+                        {
+                            clock_writer = Some(std::io::BufWriter::with_capacity(64 * 1024, file));
+                        }
+                    }
+                    if let Some(writer) = clock_writer.as_mut() {
+                        let _ = writeln!(writer, "{} {}", self.state.time, clock);
+                    }
+                } else if let Ok(mut clock_log) = OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(format!("{}/data/clock.out", program_args.output).as_str())
@@ -2749,6 +2789,8 @@ impl Backend {
                 std::fs::remove_file(save_and_quit_path).unwrap_or_else(|err| {
                     println!("Failed to delete 'save_and_quit' file: {err}");
                 });
+                #[cfg(cuda_backend)]
+                if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
                 crate::status_writer::terminal(Outcome::SavedAndQuit);
                 break;
             }
@@ -2763,6 +2805,8 @@ impl Backend {
                 }
                 if let Some(owned)=joint_owned.as_ref() { crate::native_joint::write_receipt(&program_args.output,owned,joint_accepted,self.state.time,"FINISHED",filtered); }
                 if let Some(owned)=soft_owned.as_ref() { crate::soft_joint::write_receipt(std::path::Path::new(&program_args.output),owned,joint_accepted,self.state.time,"FINISHED").expect("FEM joint receipt"); }
+                #[cfg(cuda_backend)]
+                if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
                 crate::status_writer::terminal(Outcome::Finished);
                 break;
             }
@@ -3127,22 +3171,33 @@ impl Backend {
             self.checkpoint_adaptive=Some(adaptive_controller.clone());
             self.checkpoint_intervals.clone_from(&adaptive_intervals);
             self.checkpoint_adaptive_start=logical_start_time;
+            let t_curr = self.state.time;
+            let new_frame = (self.state.time * sim_args.fps).floor() as i32;
+            let write_running_receipt = if host_io_opt_enabled() {
+                !running_receipt_written
+                    || new_frame > self.state.curr_frame
+                    || last_running_receipt.elapsed() >= std::time::Duration::from_millis(250)
+            } else {
+                true
+            };
             if let Some(owned)=joint_owned.as_ref() {
-                let _receipt_phase = crate::driver::phase::start("solver.host_native_step_receipt");
                 joint_accepted+=1;
                 self.checkpoint_accepted=joint_accepted;
-                crate::native_joint::write_receipt(&program_args.output,owned,joint_accepted,self.state.time,"RUNNING",filtered);
+                if write_running_receipt {
+                    let _receipt_phase = crate::driver::phase::start("solver.host_native_step_receipt");
+                    crate::native_joint::write_receipt(&program_args.output,owned,joint_accepted,self.state.time,"RUNNING",filtered);
+                }
             }
             if let Some(owned)=soft_owned.as_ref() {
-                let _receipt_phase = crate::driver::phase::start("solver.host_fem_step_receipt");
-                crate::soft_joint::write_receipt(std::path::Path::new(&program_args.output),owned,joint_accepted,self.state.time,"RUNNING").expect("FEM joint receipt");
+                if write_running_receipt {
+                    let _receipt_phase = crate::driver::phase::start("solver.host_fem_step_receipt");
+                    crate::soft_joint::write_receipt(std::path::Path::new(&program_args.output),owned,joint_accepted,self.state.time,"RUNNING").expect("FEM joint receipt");
+                }
             }
-            let t_curr = self.state.time;
-
-            // Frame detection now happens AFTER advance: the post-step
-            // state is what gets recorded, with pin and free verts
-            // both at sim time = self.state.time.
-            let new_frame = (self.state.time * sim_args.fps).floor() as i32;
+            if write_running_receipt {
+                running_receipt_written = true;
+                last_running_receipt = Instant::now();
+            }
             if new_frame > self.state.curr_frame {
                 // A single advance can cross more than one frame boundary when
                 // the timestep spans several frame periods (dt * fps >= 2).
@@ -3171,6 +3226,8 @@ let _wphase = crate::driver::phase::start("solver.write_frame");
                         f == new_frame,
                     );
 drop(_wphase);
+                    #[cfg(cuda_backend)]
+                    if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
                 }
                 self.state.curr_frame = new_frame;
                 // A FIELD GRID IS ZERO OUTSIDE ITS BOX, so a cloth blown out of
@@ -3195,6 +3252,8 @@ drop(_wphase);
                 }
             }
         }
+        #[cfg(cuda_backend)]
+        if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
         if let Some(p)=frame_publisher.as_mut() { p.finish().expect("final frame publisher drain"); }
         if restoring.is_some() {
             let runtime=crate::driver::restoring_runtime_receipt().unwrap_or_else(|fatal|panic!("restoring receipt: {}",fatal.detail));

@@ -289,7 +289,7 @@ struct IntersectFaceEdgeVisitor {
         const PairSide a = pair_side_of_face(fanchor, fprop, f, vertex_prop);
         const PairSide b = pair_side_of_edge(eanchor, eprop, e, vertex_prop);
         if (!intersect_pair_reported(a, b, start_link_index, start_link_offset,
-                                     has_start_link)) {
+                                     has_start_link, vertex_prop)) {
             return false;
         }
         // A face and an edge that share a vertex meet by construction, and
@@ -403,7 +403,7 @@ struct IntersectEdgeEdgeVisitor {
         const PairSide a = pair_side_of_edge(anchor_a, pa, e0, vertex_prop);
         const PairSide b = pair_side_of_edge(anchor_b, pb, e1, vertex_prop);
         if (!intersect_pair_reported(a, b, start_link_index, start_link_offset,
-                                     has_start_link)) {
+                                     has_start_link, vertex_prop)) {
             return false;
         }
         const EdgeParam param_a = edge_param[pa.param_index];
@@ -462,7 +462,7 @@ struct IntersectPointPointVisitor {
         const PairSide a = pair_side_of_vertex(pa, vertex_index);
         const PairSide b = pair_side_of_vertex(pb, index);
         if (!intersect_pair_reported(a, b, start_link_index, start_link_offset,
-                                     has_start_link)) {
+                                     has_start_link, vertex_prop)) {
             return false;
         }
         const VertexParam param_a = vertex_param[pa.param_index];

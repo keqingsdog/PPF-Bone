@@ -1658,44 +1658,6 @@ impl Contact {
             seam_arena_count: 0,
         };
         #[cfg(feature = "cpu")]
-        let args = {
-            let mut args = args;
-            // The ordinary shell query may also use the read-only witness on CPU.
-            static SHELL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let ordinary_shell = query == self.point_query.handle()
-                && *SHELL_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_SHELL_POINT_QUERY_PROBE").is_some_and(|v| v == "1"));
-            let dedicated_rigid = query != self.point_query.handle()
-                && self.rigid_query_cull.prepared_pure_rigid()
-                && cpu_point_query_probe_enabled();
-            if (ordinary_shell || dedicated_rigid) && self.grains == 0
-                && device.supports_empty_claim_probe()
-            {
-                if let Some(bounds) = PointProbeBounds::new(
-                    args.count, args.x, args.vertex_prop,
-                    args.face, 3, args.face_prop,
-                    args.vertex_param, args.face_param,
-                ) {
-                    if let Some(masked) = unsafe { self.point_query_probe.prepare_point(
-                        device, "assembly.contact.point_face.query_probe", "contact.point_face.witness",
-                        args.count, query, |assembled| ContactPointFaceTraverseArgs {
-                            // The original fused capacity is 16 * count.
-                            // Only the scratch launch sets this sentinel.
-                            dyn_capacity: u32::MAX,
-                            statistics_contact_count_size: bounds.primitives,
-                            statistics_object_index_size: bounds.vertices,
-                            barrier_id: bounds.vertex_params,
-                            row_count: bounds.primitive_params,
-                            assembled,
-                            ..args
-                        },
-                    )? } {
-                        args.query = masked;
-                    }
-                }
-            }
-            args
-        };
-        #[cfg(feature = "cpu")]
         let mode = super::ordered_geom_cache::options().pf;
         #[cfg(feature = "cpu")]
         let ran_ordered = if matches!(mode.mode, super::ordered_geom_cache::PointMode::Cache
@@ -1704,7 +1666,7 @@ impl Contact {
             let linked = args.has_start_link == 0 || (matches!(args.has_start_link, 1..=3)
                 && args.start_link_offset.size > vertices);
             if linked && args.count <= vertices && args.query.size == args.count
-                && query == self.point_query.handle() && args.query == query
+                && args.query == query
                 && self.grains == 0 && device.supports_empty_claim_probe()
                 && generated_ccd_tree_layout(&self.face_tree, args.face_prop.size as usize)
             {
@@ -1753,6 +1715,46 @@ impl Contact {
         } else { false };
         #[cfg(not(feature = "cpu"))]
         let ran_ordered = false;
+        #[cfg(feature = "cpu")]
+        let args = {
+            let mut args = args;
+            if !ran_ordered {
+                // The ordinary shell query may also use the read-only witness on CPU.
+                static SHELL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let ordinary_shell = query == self.point_query.handle()
+                    && *SHELL_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_SHELL_POINT_QUERY_PROBE").is_some_and(|v| v == "1"));
+                let dedicated_rigid = query != self.point_query.handle()
+                    && self.rigid_query_cull.prepared_pure_rigid()
+                    && cpu_point_query_probe_enabled();
+                if (ordinary_shell || dedicated_rigid) && self.grains == 0
+                    && device.supports_empty_claim_probe()
+                {
+                    if let Some(bounds) = PointProbeBounds::new(
+                        args.count, args.x, args.vertex_prop,
+                        args.face, 3, args.face_prop,
+                        args.vertex_param, args.face_param,
+                    ) {
+                        if let Some(masked) = unsafe { self.point_query_probe.prepare_point(
+                            device, "assembly.contact.point_face.query_probe", "contact.point_face.witness",
+                            args.count, query, |assembled| ContactPointFaceTraverseArgs {
+                                // The original fused capacity is 16 * count.
+                                // Only the scratch launch sets this sentinel.
+                                dyn_capacity: u32::MAX,
+                                statistics_contact_count_size: bounds.primitives,
+                                statistics_object_index_size: bounds.vertices,
+                                barrier_id: bounds.vertex_params,
+                                row_count: bounds.primitive_params,
+                                assembled,
+                                ..args
+                            },
+                        )? } {
+                            args.query = masked;
+                        }
+                    }
+                }
+            }
+            args
+        };
         // Safety: every buffer the record names is borrowed for the whole call.
         if !ran_ordered {
             let _phase = crate::driver::phase::start("assembly.contact.point_face.traverse");
@@ -1866,44 +1868,6 @@ impl Contact {
             seam_arena_count: 0,
         };
         #[cfg(feature = "cpu")]
-        let record = {
-            let mut record = record;
-            // The ordinary shell query may also use the read-only witness on CPU.
-            static SHELL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let ordinary_shell = query == self.point_query.handle()
-                && *SHELL_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_SHELL_POINT_QUERY_PROBE").is_some_and(|v| v == "1"));
-            let dedicated_rigid = query != self.point_query.handle()
-                && self.rigid_query_cull.prepared_pure_rigid()
-                && cpu_point_query_probe_enabled();
-            if (ordinary_shell || dedicated_rigid) && self.grains == 0
-                && device.supports_empty_claim_probe()
-            {
-                if let Some(bounds) = PointProbeBounds::new(
-                    record.count, record.x, record.vertex_prop,
-                    record.edge, 2, record.edge_prop,
-                    record.vertex_param, record.edge_param,
-                ) {
-                    if let Some(masked) = unsafe { self.point_query_probe.prepare_point(
-                        device, "assembly.contact.point_edge.query_probe", "contact.point_edge.witness",
-                        record.count, query, |assembled| ContactPointEdgeTraverseArgs {
-                            // The original fused capacity is 16 * count.
-                            // Only the scratch launch sets this sentinel.
-                            dyn_capacity: u32::MAX,
-                            statistics_contact_count_size: bounds.primitives,
-                            statistics_object_index_size: bounds.vertices,
-                            barrier_id: bounds.vertex_params,
-                            row_count: bounds.primitive_params,
-                            assembled,
-                            ..record
-                        },
-                    )? } {
-                        record.query = masked;
-                    }
-                }
-            }
-            record
-        };
-        #[cfg(feature = "cpu")]
         let mode = super::ordered_geom_cache::options().pe;
         #[cfg(feature = "cpu")]
         let ran_ordered = if matches!(mode.mode, super::ordered_geom_cache::PointMode::Cache
@@ -1912,7 +1876,7 @@ impl Contact {
             let linked = record.has_start_link == 0 || (matches!(record.has_start_link, 1..=3)
                 && record.start_link_offset.size > vertices);
             if linked && record.count <= vertices && record.query.size == record.count
-                && query == self.point_query.handle() && record.query == query
+                && record.query == query
                 && self.grains == 0 && device.supports_empty_claim_probe()
                 && generated_ccd_tree_layout(&self.edge_tree, record.edge_prop.size as usize)
             {
@@ -1961,6 +1925,46 @@ impl Contact {
         } else { false };
         #[cfg(not(feature = "cpu"))]
         let ran_ordered = false;
+        #[cfg(feature = "cpu")]
+        let record = {
+            let mut record = record;
+            if !ran_ordered {
+                // The ordinary shell query may also use the read-only witness on CPU.
+                static SHELL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let ordinary_shell = query == self.point_query.handle()
+                    && *SHELL_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_SHELL_POINT_QUERY_PROBE").is_some_and(|v| v == "1"));
+                let dedicated_rigid = query != self.point_query.handle()
+                    && self.rigid_query_cull.prepared_pure_rigid()
+                    && cpu_point_query_probe_enabled();
+                if (ordinary_shell || dedicated_rigid) && self.grains == 0
+                    && device.supports_empty_claim_probe()
+                {
+                    if let Some(bounds) = PointProbeBounds::new(
+                        record.count, record.x, record.vertex_prop,
+                        record.edge, 2, record.edge_prop,
+                        record.vertex_param, record.edge_param,
+                    ) {
+                        if let Some(masked) = unsafe { self.point_query_probe.prepare_point(
+                            device, "assembly.contact.point_edge.query_probe", "contact.point_edge.witness",
+                            record.count, query, |assembled| ContactPointEdgeTraverseArgs {
+                                // The original fused capacity is 16 * count.
+                                // Only the scratch launch sets this sentinel.
+                                dyn_capacity: u32::MAX,
+                                statistics_contact_count_size: bounds.primitives,
+                                statistics_object_index_size: bounds.vertices,
+                                barrier_id: bounds.vertex_params,
+                                row_count: bounds.primitive_params,
+                                assembled,
+                                ..record
+                            },
+                        )? } {
+                            record.query = masked;
+                        }
+                    }
+                }
+            }
+            record
+        };
         // Safety: every buffer the record names is borrowed for the whole call.
         if !ran_ordered {
             let _phase = crate::driver::phase::start("assembly.contact.point_edge.traverse");
@@ -2074,14 +2078,15 @@ impl Contact {
         #[cfg(feature = "cpu")]
         let ran_fused = fused_enabled && unsafe {
             self.ee_pair_cache.launch_fused(device, &record,
-                self.grains == 0 && query == self.edge_query.handle()
+                self.grains == 0 && record.query.size == record.count
                     && generated_ccd_tree_layout(&self.edge_tree, queries))?
         };
         #[cfg(not(feature = "cpu"))]
         let ran_fused = false;
         #[cfg(feature = "cpu")]
         let ran_ordered_probe = {
-            ee_mode == super::ordered_geom_cache::EdgeMode::Nowait
+            !ran_fused
+                && ee_mode == super::ordered_geom_cache::EdgeMode::Nowait
                 && query == self.edge_query.handle()
                 && a.start_link.present == 0 && self.grains == 0
                 && device.supports_empty_claim_probe()
@@ -2089,13 +2094,13 @@ impl Contact {
         };
         #[cfg(not(feature = "cpu"))]
         let ran_ordered_probe = false;
-        // The pair-cache experiment has its own mode. Its fallback is the
-        // original fused launch, never a second experimental witness pass.
+        // When fused pair-cache declines (e.g. small query count or budget),
+        // still allow the proven pure-rigid EE witness probe instead of
+        // silently falling all the way back to unprobed serial traversal.
         #[cfg(feature = "cpu")]
-        if fused_enabled {
-            // A fused-mode failure returns to native, not another experiment.
+        if ran_fused || ran_ordered_probe {
         } else if ee_mode == super::ordered_geom_cache::EdgeMode::Pairs {
-            let shell_layout = self.grains == 0 && query == self.edge_query.handle()
+            let shell_layout = self.grains == 0 && record.query.size == record.count
                 && generated_ccd_tree_layout(&self.edge_tree, queries);
             if let Some(replay) = unsafe {
                 self.ee_pair_cache.prepare(device, &record, shell_layout, EdgePairCache::configured_limit())?
@@ -2105,11 +2110,14 @@ impl Contact {
         } else {
             static EE_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let existing_probe = *EE_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_EE_QUERY_PROBE").is_some_and(|v| v == "1"))
-                && query != self.edge_query.handle() && self.rigid_query_cull.prepared_pure_rigid();
+                && query != self.edge_query.handle()
+                && self.rigid_query_cull.prepared_pure_rigid()
+                && a.start_link.present == 0;
             static SHELL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let shell_probe = *SHELL_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_SHELL_EE_QUERY_PROBE").is_some_and(|v| v == "1"))
+            let shell_probe = !fused_enabled
+                && *SHELL_PROBE.get_or_init(|| std::env::var_os("PPF_CPU_SHELL_EE_QUERY_PROBE").is_some_and(|v| v == "1"))
                 && query == self.edge_query.handle() && a.start_link.present == 0;
-            if !ran_ordered_probe && (existing_probe || shell_probe) && self.grains == 0
+            if (existing_probe || shell_probe) && self.grains == 0
                 && device.supports_empty_claim_probe()
             {
                 if let Some(masked) = unsafe { self.ee_query_probe.prepare(device, &record)? } {

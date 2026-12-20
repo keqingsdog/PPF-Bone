@@ -1,7 +1,3 @@
-
-
-
-
 # PPF-Bone
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
@@ -34,9 +30,9 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 安装和使用
 
-**当前下载**　Blender 插件 **1.0.76**，Windows x64 求解器 **2026.12.18**。插件和求解器分别发版。
+**当前下载**　Blender 插件 **1.0.76**，Windows x64 求解器 **2026.12.20**。插件和求解器分别发版。
 
-1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.18/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.18.zip)，其中包含便携 Python。
+1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.20/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.20.zip)，其中包含便携 Python。
 2. 下载 [Blender 插件 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向解压得到的 `Runtime` 文件夹。
 3. 配置骨骼代理和连接，传输场景并运行模拟，再获取结果和烘焙动画。
 
@@ -44,11 +40,10 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 本次更新
 
-- 同一网格支持随心配混合动力学材质分区、局部参与权重和跨材质槽处理，改进分区颜色预览并新增未分配材质面的一键选择。[Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)
-- 改进 Solid / PDRD 的多开口自动封底与曲面共享接口，保留合法通孔和原网格；恢复硬 Pin 修复并改进刚体运动学缩步重试。[Windows 求解器 2026.12.18](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.18)
-- 硬 D6 关节的内层逆算默认按递推残差判停；原容差、逐列与最终关节精度检查及碰撞检查不变。
+- **性能回归修复与通用无损加速（CPU / CUDA）**：修复 Windows 默认接触查询回退、延迟刚体焊接全顶点归属判定、紧凑刚体块直解与按需预条件器、`legacy_schwarz` 12×12 栈紧凑化、宿主机日志/进度 I/O 优化及 CPU 刚体裁剪缓存；保持原生物理公式、0.001/0.01 容差、CCD 安全校验与旋转限幅不变。768 刚体 / 744 球铰深压堆（严格 `0.001`，240 帧）CPU 提速至 2.78×（325.70 s）、CUDA 提速至 3.09×（114.94 s）。[Windows 求解器 2026.12.20](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.20)
+- 沿用支持混合网格材质分区与局部软体参与权重的 [Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)。
 
-[下载 2026.12.18 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.18.zip)。
+[下载 2026.12.20 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.20.zip)。
 
 ## English
 
@@ -58,9 +53,9 @@ In Blender, create rigid or soft proxies for individual bones, connect bone chai
 
 ### Installation and use
 
-**Current downloads:** Blender add-on **1.0.76** and Windows x64 solver **2026.12.18**. The add-on and solver have separate releases.
+**Current downloads:** Blender add-on **1.0.76** and Windows x64 solver **2026.12.20**. The add-on and solver have separate releases.
 
-1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.18/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.18.zip), which includes portable Python.
+1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.20/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.20.zip), which includes portable Python.
 2. Download the [Blender add-on 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the extracted `Runtime` folder.
 3. Configure bone proxies and connections, transfer the scene and run the simulation, then fetch the results and bake animation.
 
@@ -68,11 +63,10 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ### What's new
 
-- Mixed dynamics material regions and local participation weights on a single mesh, improved region color previews, and one-click selection of unassigned faces. [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)
-- Improved multi-opening automatic closure and curved shared interfaces for Solid and PDRD, preserving valid through-holes and the original mesh; restored hard-pin and improved rigid-body kinematic retries. [Windows solver 2026.12.18](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.18)
-- Hard D6 inner inverse solves now stop on the recursive residual by default. The tolerances, column and final joint checks, and collision checks are unchanged.
+- **Performance regression fixes & lossless CPU/CUDA optimizations**: Fixed the Windows contact edge-query fallback, deferred rigid-weld ownership checks, streamed compact full-body direct assembly with lazy preconditioner construction, compactified `legacy_schwarz` to 12×12 stack storage, buffered host I/O receipts, and cached CPU rigid query culling. Physics formulas, 0.001/0.01 tolerances, CCD safety checks, and rotation bounds remain unchanged. On the 768-rigid / 744-ball-joint deep pile benchmark (strict `0.001`, 240 frames), runtime reaches 325.70 s on CPU (2.78× vs first build) and 114.94 s on CUDA (3.09× vs first build). [Windows solver 2026.12.20](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.20)
+- Uses the existing [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76) with mixed-mesh material regions and local participation weights.
 
-[Download the 2026.12.18 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.18.zip).
+[Download the 2026.12.20 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.20.zip).
 
 ## License and attribution / 许可与署名
 

@@ -973,7 +973,13 @@ pub mod id {
     pub const FRICTION_LOAD_SETTLE: KernelId = KernelId(406);
     pub const FRICTION_FRAME_APPLY: KernelId = KernelId(407);
     pub const FRICTION_FROZEN_EMBED: KernelId = KernelId(408);
-    pub const COUNT: usize = 409;
+    pub const MESH_RANK3_PROJECT: KernelId = KernelId(409);
+    pub const MESH_RANK3_COEFFICIENTS: KernelId = KernelId(410);
+    pub const MESH_RANK3_APPLY: KernelId = KernelId(411);
+    pub const MESH_RANK3_APPLY_FUSED: KernelId = KernelId(412);
+    pub const PCG_XCOMP_ROW_FOLDED: KernelId = KernelId(413);
+    pub const MESH_RANK3_XCOMP_PROJECT: KernelId = KernelId(414);
+    pub const COUNT: usize = 415;
 }
 
 // ===========================================================================
@@ -4876,6 +4882,36 @@ pub static TABLE: [KernelDecl; id::COUNT] = [
         size_of::<FrictionFrozenEmbedArgs>(),
         FRICTION_FROZEN_EMBED_HOST_REF_OFFSETS,
     ),
+    decl_generated(
+        id::MESH_RANK3_PROJECT, MESH_RANK3_PROJECT_NAME, Scatter::Disjoint,
+        8.0 * super::operator::APPLY_GROUP as f64,
+        size_of::<MeshRank3ProjectArgs>(), MESH_RANK3_PROJECT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::MESH_RANK3_COEFFICIENTS, MESH_RANK3_COEFFICIENTS_NAME, Scatter::Disjoint,
+        8.0 * super::operator::APPLY_GROUP as f64,
+        size_of::<MeshRank3CoefficientsArgs>(), MESH_RANK3_COEFFICIENTS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::MESH_RANK3_APPLY, MESH_RANK3_APPLY_NAME, Scatter::Disjoint,
+        8.0 * super::operator::APPLY_GROUP as f64,
+        size_of::<MeshRank3ApplyArgs>(), MESH_RANK3_APPLY_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::MESH_RANK3_APPLY_FUSED, MESH_RANK3_APPLY_FUSED_NAME, Scatter::Disjoint,
+        8.0 * super::operator::APPLY_GROUP as f64,
+        size_of::<MeshRank3ApplyFusedArgs>(), MESH_RANK3_APPLY_FUSED_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::PCG_XCOMP_ROW_FOLDED, PCG_XCOMP_ROW_FOLDED_NAME, Scatter::Disjoint,
+        8.0 * super::operator::APPLY_GROUP as f64,
+        size_of::<PcgXcompRowFoldedArgs>(), PCG_XCOMP_ROW_FOLDED_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::MESH_RANK3_XCOMP_PROJECT, MESH_RANK3_XCOMP_PROJECT_NAME, Scatter::Disjoint,
+        8.0 * super::operator::APPLY_GROUP as f64,
+        size_of::<MeshRank3XcompProjectArgs>(), MESH_RANK3_XCOMP_PROJECT_HOST_REF_OFFSETS,
+    ),
 ];
 
 #[cfg(test)]
@@ -5181,3 +5217,7 @@ include!(concat!(env!("OUT_DIR"), "/kernelgen/contact/aabb_refit_siblings.entry.
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_coarse_contributions/coarse_contributions.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_pcg_warm_mask_history/pcg_warm_mask_history.entry.rs"));
 
+
+include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_mesh_rank3/mesh_rank3.entry.rs"));
+include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_xcomp/pcg_xcomp.entry.rs"));
+include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_xcomp/mesh_rank3_xcomp.entry.rs"));

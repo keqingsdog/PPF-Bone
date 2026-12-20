@@ -16,10 +16,18 @@ const VALUE_LABEL: AllocLabel = AllocLabel("body_capture.joint_h_compact");
 pub(super) struct Scratch {
     indices: Buffer<u32>,
     values: Buffer<f32>,
+    cached_counts: Vec<u32>,
+    cached_padded: usize,
+    cached_triples: usize,
+    host_values: Vec<f32>,
 }
 
 impl Scratch {
     pub(super) fn free(&mut self, device: &mut impl Device) -> Result<(), Fault> {
+        self.cached_counts.clear();
+        self.cached_padded = 0;
+        self.cached_triples = 0;
+        self.host_values.clear();
         let values = self.values.free(device);
         let indices = self.indices.free(device);
         values.and(indices)
@@ -157,7 +165,7 @@ fn gather(
     if input.iter().any(|&index| index as usize >= source_triples) {
         return Err(bad("joint gather index"));
     }
-    let Scratch { indices, values: output } = &mut *scratch;
+    let Scratch { indices, values: output, .. } = &mut *scratch;
     let result: Result<bool, Fault> = (|| {
         // Allocation refusal is optional. Failed fill, transfer, launch or free
         // is still a device fault and must never be retried as a padded read.
@@ -195,6 +203,69 @@ fn gather(
     Ok(copied)
 }
 
+fn gather_cached(
+    d: &mut impl Device,
+    h: Handle,
+    padded: usize,
+    counts: &[u32],
+    triples: usize,
+    values: &mut [f32],
+    scratch: &mut Scratch,
+    retain: bool,
+) -> Result<bool, Fault> {
+    let source_triples = padded / LANES;
+    let cache_hit = retain
+        && scratch.indices.len() == triples
+        && scratch.cached_padded == padded
+        && scratch.cached_triples == triples
+        && scratch.cached_counts.as_slice() == counts;
+    let Scratch { indices: dev_indices, values: output, cached_counts, cached_padded, cached_triples, .. } = &mut *scratch;
+    let result: Result<bool, Fault> = (|| {
+        if !cache_hit {
+            let Some(input) = indices(counts, triples) else {
+                return Ok(false);
+            };
+            if input.iter().any(|&index| index as usize >= source_triples) {
+                return Err(bad("joint gather index"));
+            }
+            match dev_indices.size(d, input.len(), INDEX_LABEL) {
+                Err(Fault::Alloc { .. }) => return Ok(false),
+                other => other?,
+            }
+            dev_indices.write(d, 0, &input)?;
+            if retain {
+                cached_counts.clear();
+                cached_counts.extend_from_slice(counts);
+                *cached_padded = padded;
+                *cached_triples = triples;
+            }
+        }
+        match output.size(d, values.len(), VALUE_LABEL) {
+            Err(Fault::Alloc { .. }) => return Ok(false),
+            other => other?,
+        }
+        let args = GatherPositionAbsoluteArgs {
+            curr: h,
+            indices: dev_indices.handle(),
+            vertex_count: source_triples as u32,
+            out: output.handle(),
+            count: triples as u32,
+            seam_arena_count: 0,
+        };
+        unsafe { d.launch(GATHER_REGION, &args, args.count)? };
+        output.read(d, 0, values)?;
+        Ok(true)
+    })();
+    let cleanup = if retain && matches!(result, Ok(true)) {
+        Ok(())
+    } else {
+        scratch.free(d)
+    };
+    let copied = result?;
+    cleanup?;
+    Ok(copied)
+}
+
 pub(super) fn read_hessian(
     d: &mut impl Device,
     h: Handle,
@@ -203,6 +274,44 @@ pub(super) fn read_hessian(
     retain: bool,
 ) -> Result<Option<Vec<f32>>, Fault> {
     let start = trace_enabled().then(Instant::now);
+    let padded = counts.len().checked_mul(PADDED_RECORD).ok_or_else(|| bad("extent"))?;
+    if padded > h.size as usize {
+        return Err(bad("read extent"));
+    }
+    // Host-backend fast path: pack active sub-blocks directly from the arena
+    // without allocating gather indices or launching a gather kernel.
+    if let Ok(Some(raw)) = unsafe { d.host_view(h, 0, padded * size_of::<f32>()) } {
+        let ptr = raw.cast::<f32>();
+        if ptr.as_ptr() as usize % std::mem::align_of::<f32>() == 0 {
+            let mut active = 0usize;
+            for &count in counts {
+                let c = count as usize;
+                if c > WIDTH {
+                    return Err(bad("joint count"));
+                }
+                active = active.checked_add(c * c).ok_or_else(|| bad("extent"))?;
+            }
+            let src = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), padded) };
+            let mut values = Vec::new();
+            if values.try_reserve_exact(active).is_ok() {
+                for (record, &count) in counts.iter().enumerate() {
+                    let c = count as usize;
+                    let base = record * PADDED_RECORD;
+                    for row in 0..c {
+                        let first = base + row * WIDTH;
+                        values.extend_from_slice(&src[first..first + c]);
+                    }
+                }
+                if let Some(start) = start {
+                    eprintln!(
+                        "PPF_JOINT_H_EXPORT route=host_view records={} original_bytes={} read_bytes=0 index_bytes=0 active_values={} elapsed_us={}",
+                        counts.len(), padded * size_of::<f32>(), values.len(), start.elapsed().as_micros(),
+                    );
+                }
+                return Ok(Some(values));
+            }
+        }
+    }
     match mode() {
         Mode::Disabled => return Ok(None),
         Mode::Slab => {
@@ -218,10 +327,6 @@ pub(super) fn read_hessian(
         }
         Mode::Gather => (),
     }
-    let padded = counts.len().checked_mul(PADDED_RECORD).ok_or_else(|| bad("extent"))?;
-    if padded > h.size as usize {
-        return Err(bad("read extent"));
-    }
     let Some(triples) = shape(counts, padded, MAX_SCRATCH_BYTES)? else {
         return Ok(None);
     };
@@ -231,15 +336,13 @@ pub(super) fn read_hessian(
     if d.missing().contains(&id::GATHER_POSITION_ABSOLUTE) {
         return Ok(None);
     }
-    let Some(input) = indices(counts, triples) else {
-        return Ok(None);
-    };
-    let mut values = Vec::new();
-    if values.try_reserve_exact(triples * LANES).is_err() {
+    let mut values = std::mem::take(&mut scratch.host_values);
+    values.clear();
+    if values.try_reserve(triples * LANES).is_err() {
         return Ok(None);
     }
     values.resize(triples * LANES, 0.0);
-    if !gather(d, h, padded, &input, &mut values, scratch, retain)? {
+    if !gather_cached(d, h, padded, counts, triples, &mut values, scratch, retain)? {
         return Ok(None);
     }
     let read_bytes = values.len() * size_of::<f32>();
@@ -247,7 +350,7 @@ pub(super) fn read_hessian(
     if let Some(start) = start {
         eprintln!(
             "PPF_JOINT_H_EXPORT route=compact records={} original_bytes={} read_bytes={read_bytes} index_bytes={} active_values={} elapsed_us={}",
-            counts.len(), padded * size_of::<f32>(), input.len() * size_of::<u32>(), values.len(),
+            counts.len(), padded * size_of::<f32>(), triples * size_of::<u32>(), values.len(),
             start.elapsed().as_micros(),
         );
     }

@@ -110,9 +110,11 @@ struct PairSide {
 
 // Object/material policy is homogeneous, PDRD ownership is not. An edge
 // or face touching a weld can deform; it is internal to one rigid body
-// only when ALL its vertices have the same nonzero owner. The first
-// owner is already in a thread-space copy; ordinary FEM-only primitives
-// take the zero-owner fast path without reading the other vertices.
+// only when ALL its vertices have the same nonzero owner. Storing the first
+// vertex's body id on `PairSide` and verifying the remaining vertices ONLY
+// when both sides share the same nonzero first body id avoids extra random
+// `vertex_prop` loads for all cross-body pairs while keeping the exact
+// all-vertex ownership verdict for welded primitives.
 [[seam::device_fn]] inline unsigned primitive_face_body(
     unsigned first, const Vec3u &face, const VertexProp *vertex_prop) {
     return first != 0u &&
@@ -125,11 +127,27 @@ struct PairSide {
     return first != 0u &&
            vertex_prop[edge[1]].pdrd_body_index == first ? first : 0u;
 }
+
+[[seam::device_fn]] inline bool side_owns_all_vertices(
+    const PairSide &side, const VertexProp *vertex_prop) {
+    if (side.vert_count <= 1u) {
+        return true;
+    }
+    if (vertex_prop[side.vert[1]].pdrd_body_index != side.pdrd_body_index) {
+        return false;
+    }
+    if (side.vert_count == 3u &&
+        vertex_prop[side.vert[2]].pdrd_body_index != side.pdrd_body_index) {
+        return false;
+    }
+    return true;
+}
+
 [[seam::device_fn]] inline PairSide pair_side_of_face(
     const VertexProp &anchor,
     const FaceProp &prop,
     const Vec3u &face,
-    const VertexProp *vertex_prop) {
+    const VertexProp * /*vertex_prop*/) {
     PairSide side;
     side.vert[0] = face[0];
     side.vert[1] = face[1];
@@ -139,8 +157,7 @@ struct PairSide {
     side.group_index = anchor.group_index;
     side.intersect_policy = anchor.intersect_policy;
     side.collision_filter = anchor.collision_filter;
-    side.pdrd_body_index = primitive_face_body(
-        anchor.pdrd_body_index, face, vertex_prop);
+    side.pdrd_body_index = anchor.pdrd_body_index;
     side.mass = prop.mass;
     side.fixed = prop.fixed;
     side.collider = anchor.collider;
@@ -152,7 +169,7 @@ struct PairSide {
     const VertexProp &anchor,
     const EdgeProp &prop,
     const Vec2u &edge,
-    const VertexProp *vertex_prop) {
+    const VertexProp * /*vertex_prop*/) {
     PairSide side;
     side.vert[0] = edge[0];
     side.vert[1] = edge[1];
@@ -162,8 +179,7 @@ struct PairSide {
     side.group_index = anchor.group_index;
     side.intersect_policy = anchor.intersect_policy;
     side.collision_filter = anchor.collision_filter;
-    side.pdrd_body_index = primitive_edge_body(
-        anchor.pdrd_body_index, edge, vertex_prop);
+    side.pdrd_body_index = anchor.pdrd_body_index;
     side.mass = prop.mass;
     side.fixed = prop.fixed;
     side.collider = anchor.collider;
@@ -372,11 +388,14 @@ collider_intersection_allowed(const PairSide &dynamic) {
     const PairSide &b,
     const unsigned *start_link_index,
     const unsigned *start_link_offset,
-    unsigned has_start_link) {
+    unsigned has_start_link,
+    const VertexProp *vertex_prop) {
     if (!collision_filter_admitted(a.collision_filter, b.collision_filter)) { return false; }
     const bool either_dyn = a.fixed == false || b.fixed == false;
     const bool same_pdrd_body =
-        a.pdrd_body_index != 0 && a.pdrd_body_index == b.pdrd_body_index;
+        a.pdrd_body_index != 0u && a.pdrd_body_index == b.pdrd_body_index &&
+        side_owns_all_vertices(a, vertex_prop) &&
+        side_owns_all_vertices(b, vertex_prop);
     const bool both_collider = a.collider && b.collider;
     const bool allowed = pair_intersection_allowed(a, b);
     if (!either_dyn || same_pdrd_body || both_collider || allowed) {
@@ -429,11 +448,12 @@ intersect_pair_reported(const PairSide &a,
                         const PairSide &b,
                         const unsigned *start_link_index,
                         const unsigned *start_link_offset,
-                        unsigned has_start_link) {
+                        unsigned has_start_link,
+                        const VertexProp *vertex_prop) {
     const bool either_nonzero = a.mass > 0.0f || b.mass > 0.0f;
     return either_nonzero &&
            contact_pair_admitted(a, b, start_link_index, start_link_offset,
-                                 has_start_link);
+                                 has_start_link, vertex_prop);
 }
 
 // Whether two edges name a vertex in common. Four integer comparisons, so the

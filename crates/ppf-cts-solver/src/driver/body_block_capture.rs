@@ -155,13 +155,22 @@ pub unsafe fn capture_sparse(d:&mut impl Device,op:&Operator,reduction:&mut Redu
     capture_sparse_inner(d, op, reduction, joints, free, plan, true, None)
 }
 
-/// Keeps the export allocations only. All records and fault outputs are
-/// regenerated from the current frozen joint view on every capture.
+/// Keeps the export allocations and host scratch only. All records and fault
+/// outputs are regenerated from the current frozen joint view on every capture.
 #[derive(Default)]
 pub(super) struct CaptureScratch {
     material: super::reduced_schwarz::FrozenJointBlocks,
     legacy: super::legacy_schwarz::LegacyJointBlocks,
     compact: compact_joint_export::Scratch,
+    stream: body_block_projection::compact::StreamScratch,
+    prot_host: Vec<f32>,
+    fixed_host: Vec<f32>,
+    dyn_off_host: Vec<u32>,
+    dyn_idx_host: Vec<u32>,
+    dyn_val_host: Vec<f32>,
+    diag_host: Vec<f32>,
+    counts_host: Vec<u32>,
+    ids_host: Vec<u32>,
 }
 
 impl CaptureScratch {
@@ -171,6 +180,217 @@ impl CaptureScratch {
         let compact = self.compact.free(device);
         legacy.and(material).and(compact)
     }
+}
+
+struct SliceView<T> {
+    ptr: std::ptr::NonNull<T>,
+    count: usize,
+}
+
+impl<T: Copy + Default> SliceView<T> {
+    unsafe fn as_slice(&self) -> &[T] {
+        if self.count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.count) }
+        }
+    }
+
+    unsafe fn view_or_read(
+        d: &mut impl Device,
+        h: Handle,
+        n: usize,
+        scratch: &mut Vec<T>,
+    ) -> Result<Self, Fault> {
+        if n == 0 {
+            return Ok(Self {
+                ptr: std::ptr::NonNull::dangling(),
+                count: 0,
+            });
+        }
+        if n > h.size as usize {
+            return Err(bad("read extent"));
+        }
+        let bytes = n
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| bad("extent"))?;
+        if let Some(raw) = unsafe { d.host_view(h, 0, bytes)? } {
+            let ptr = raw.cast::<T>();
+            if ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 {
+                return Ok(Self { ptr, count: n });
+            }
+        }
+        scratch.clear();
+        scratch
+            .try_reserve(n)
+            .map_err(|_| bad("host scratch allocation"))?;
+        scratch.resize(n, T::default());
+        let b = unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), bytes) };
+        d.read(h, 0, b)?;
+        Ok(Self {
+            ptr: std::ptr::NonNull::new(scratch.as_mut_ptr()).ok_or_else(|| bad("host scratch"))?,
+            count: n,
+        })
+    }
+}
+
+pub(super) unsafe fn capture_flat_quiet(
+    d: &mut impl Device,
+    op: &Operator,
+    reduction: &mut Reduction<'_>,
+    joints: joints::View,
+    free: &[usize],
+    plan: HostSparsePlan,
+    scratch: Option<&mut CaptureScratch>,
+) -> Result<body_block_projection::FlatBodyMatrix, Fault> {
+    let map = &*reduction.map;
+    let rows = map.nrow;
+    if op.rows() as usize != rows || free.len() % 6 != 0 {
+        return Err(bad("layout"));
+    }
+    let mut fb = try_vec(free.len() / 6)?;
+    for c in free.chunks_exact(6) {
+        let b = c[0] / 6;
+        if c.iter().enumerate().any(|(i, &x)| x != 6 * b + i) {
+            return Err(bad("partial root"));
+        }
+        fb.push(b);
+    }
+    let val = if let Some(t) = op.tet_factor {
+        let s = t.capture_snapshot();
+        let verts = read::<u32>(d, s.tet, 4 * s.tets as usize)?;
+        if verts
+            .iter()
+            .any(|&v| v as usize >= rows || map.vbody[v as usize] != u32::MAX)
+        {
+            return Err(bad("rigid tet unsupported"));
+        }
+        s.non_tet
+    } else {
+        op.fixed.value
+    };
+    let retain = scratch.is_some();
+    let mut local_scratch = CaptureScratch::default();
+    let scratch = scratch.unwrap_or(&mut local_scratch);
+    let result = (|| -> Result<body_block_projection::FlatBodyMatrix, Fault> {
+        let CaptureScratch {
+            material,
+            legacy,
+            compact,
+            stream,
+            prot_host,
+            fixed_host,
+            dyn_off_host,
+            dyn_idx_host,
+            dyn_val_host,
+            diag_host,
+            counts_host,
+            ids_host,
+        } = &mut *scratch;
+        let pair_limit = Some(plan.pairs);
+        let prot = unsafe { SliceView::<f32>::view_or_read(d, reduction.staged.prot.handle(), 3 * rows, prot_host)? };
+        stream
+            .reset(&map.vbody, unsafe { prot.as_slice() }, map.n_bodies, &fb)
+            .map_err(bad)?;
+        // Fixed CSR upper triangle + mirror transposes (zero blocks skipped in-place).
+        if let Some(p) = op.fixed_pattern {
+            if p.rows as usize != rows || p.offset.len() != rows + 1 {
+                return Err(bad("CSR extent"));
+            }
+            if p.offset.windows(2).any(|w| w[0] > w[1]) {
+                return Err(bad("CSR offsets"));
+            }
+            let n = p.offset[rows] as usize;
+            if p.index.len() < n {
+                return Err(bad("CSR extent"));
+            }
+            let n_vals = n.checked_mul(9).ok_or_else(|| bad("extent"))?;
+            let fval = unsafe { SliceView::<f32>::view_or_read(d, val, n_vals, fixed_host)? };
+            stream
+                .add_symmetric_csr_upper(rows, p.offset, p.index, unsafe { fval.as_slice() }, pair_limit)
+                .map_err(bad)?;
+        } else {
+            let off = unsafe { SliceView::<u32>::view_or_read(d, op.fixed.offset, rows + 1, dyn_off_host)? };
+            let off_s = unsafe { off.as_slice() };
+            if off_s.windows(2).any(|w| w[0] > w[1]) {
+                return Err(bad("CSR offsets"));
+            }
+            let n = off_s[rows] as usize;
+            let idx = unsafe { SliceView::<u32>::view_or_read(d, op.fixed.index, n, dyn_idx_host)? };
+            let n_vals = n.checked_mul(9).ok_or_else(|| bad("extent"))?;
+            let fval = unsafe { SliceView::<f32>::view_or_read(d, val, n_vals, fixed_host)? };
+            stream
+                .add_symmetric_csr_upper(rows, off_s, unsafe { idx.as_slice() }, unsafe { fval.as_slice() }, pair_limit)
+                .map_err(bad)?;
+        }
+        // Dynamic CSR upper triangle + mirror transposes (no transpose buffer D2H needed).
+        if let Some(a) = op.dynamic {
+            let off = unsafe { SliceView::<u32>::view_or_read(d, a.offset, rows + 1, dyn_off_host)? };
+            let off_s = unsafe { off.as_slice() };
+            if off_s.windows(2).any(|w| w[0] > w[1]) {
+                return Err(bad("CSR offsets"));
+            }
+            let n = off_s[rows] as usize;
+            if n > 0 {
+                let idx = unsafe { SliceView::<u32>::view_or_read(d, a.index, n, dyn_idx_host)? };
+                let n_vals = n.checked_mul(9).ok_or_else(|| bad("extent"))?;
+                let dval = unsafe { SliceView::<f32>::view_or_read(d, a.value, n_vals, dyn_val_host)? };
+                stream
+                    .add_symmetric_csr_upper(rows, off_s, unsafe { idx.as_slice() }, unsafe { dval.as_slice() }, pair_limit)
+                    .map_err(bad)?;
+            }
+        }
+        let diag = unsafe { SliceView::<f32>::view_or_read(d, op.diagonal, 9 * rows, diag_host)? };
+        stream
+            .add_diagonal(rows, unsafe { diag.as_slice() }, pair_limit)
+            .map_err(bad)?;
+        let v = if let Some(s) = joints.soft {
+            material.refresh(d, s)?
+        } else {
+            material.empty(d)?
+        };
+        let v = legacy.refresh(d, joints, v)?;
+        let n = v.records as usize;
+        let counts = unsafe { SliceView::<u32>::view_or_read(d, v.scalar_count, n, counts_host)? };
+        let counts_s = unsafe { counts.as_slice() };
+        let ids = unsafe {
+            SliceView::<u32>::view_or_read(d, v.scalar_ids, compact_joint_export::WIDTH * n, ids_host)?
+        };
+        let ids_s = unsafe { ids.as_slice() };
+        if let Some(h) = compact_joint_export::read_hessian(d, v.local_hessian, counts_s, compact, retain)? {
+            let js = compact_joint_export::views(counts_s, ids_s, &h)?;
+            stream.add_joints(&js, map.body_base, pair_limit).map_err(bad)?;
+            return stream.finish_flat(map.n_bodies, &fb).map_err(bad);
+        }
+        let h = compact_joint_export::read_padded(d, v.local_hessian, n)?;
+        let mut all_ids = try_vec(n)?;
+        let mut all_h = try_vec(n)?;
+        for k in 0..n {
+            let q = counts_s[k] as usize;
+            if q > 24 {
+                return Err(bad("joint count"));
+            }
+            let mut record_ids = try_vec(q)?;
+            record_ids.extend_from_slice(&ids_s[24 * k..24 * k + q]);
+            all_ids.push(record_ids);
+            let mut a = try_vec(q * q)?;
+            for i in 0..q {
+                a.extend_from_slice(&h[576 * k + 24 * i..576 * k + 24 * i + q]);
+            }
+            all_h.push(a);
+        }
+        let mut js = try_vec(n)?;
+        js.extend(all_ids.iter().zip(&all_h).map(|(ids, h)| Joint { ids, h }));
+        stream.add_joints(&js, map.body_base, pair_limit).map_err(bad)?;
+        stream.finish_flat(map.n_bodies, &fb).map_err(bad)
+    })();
+    let cleanup = if retain && result.is_ok() {
+        Ok(())
+    } else {
+        scratch.free(d)
+    };
+    cleanup?;
+    result
 }
 
 pub(super) unsafe fn capture_sparse_quiet(d: &mut impl Device, op: &Operator, reduction: &mut Reduction<'_>,
@@ -192,7 +412,7 @@ unsafe fn capture_sparse_inner(d: &mut impl Device, op: &Operator, reduction: &m
  let retain = scratch.is_some();
  let mut local_scratch = CaptureScratch::default();
  let scratch = scratch.unwrap_or(&mut local_scratch);
- let CaptureScratch { material, legacy, compact } = &mut *scratch;
+ let CaptureScratch { material, legacy, compact, .. } = &mut *scratch;
  let result=(|| -> Result<body_block_projection::SparseBodyMatrix,Fault> {let v=if let Some(s)=joints.soft{material.refresh(d,s)?}else{material.empty(d)?};let v=legacy.refresh(d,joints,v)?;let n=v.records as usize;
  let counts = read::<u32>(d, v.scalar_count, n)?;
  let ids = read::<u32>(d, v.scalar_ids, compact_joint_export::WIDTH * n)?;

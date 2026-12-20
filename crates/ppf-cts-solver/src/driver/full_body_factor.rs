@@ -209,6 +209,17 @@ impl Factor {
         Ok((Self { storage: Storage::Compact(factor), stats }, hit))
     }
 
+    pub fn build_compact_flat(
+        bodies: usize,
+        directed: &[(Key, [[f32; 6]; 6])],
+        budget: Budget,
+        work: usize,
+        cache: &mut SymbolicCache,
+    ) -> Result<(Self, bool)> {
+        let (factor, stats, hit) = compact::Compact::build_flat(bodies, directed, budget, work, cache)?;
+        Ok((Self { storage: Storage::Compact(factor), stats }, hit))
+    }
+
     pub fn solve(&self, rhs: &[BodyVector]) -> Result<Vec<BodyVector>> {
         let columns = match &self.storage {
             Storage::Legacy(columns) => columns,

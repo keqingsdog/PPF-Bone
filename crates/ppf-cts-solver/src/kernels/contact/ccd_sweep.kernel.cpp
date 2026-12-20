@@ -182,6 +182,10 @@ struct CcdPointFaceVisitor {
     const FaceProp *face_prop;
     const VertexParam *vertex_param;
     const FaceParam *face_param;
+    VertexProp q_vprop;
+    VertexParam q_vparam;
+    Vec3f q_p0;
+    Vec3f q_p1;
     unsigned vertex_index;
     unsigned face_count;
     float max_t;
@@ -203,16 +207,21 @@ struct CcdPointFaceVisitor {
             return false;
         }
         const Vec3u f = face[index];
-        const VertexProp vprop = vertex_prop[vertex_index];
-        const FaceProp fprop = face_prop[index];
         const VertexProp anchor = vertex_prop[f[0]];
-        if (!contact_pair_admitted(pair_side_of_vertex(vprop, vertex_index),
-                                   pair_side_of_face(anchor, fprop, f, vertex_prop),
-                                   start_link_index, start_link_offset,
-                                   has_start_link)) {
+        if (q_vprop.pdrd_body_index != 0u &&
+            q_vprop.pdrd_body_index == anchor.pdrd_body_index &&
+            vertex_prop[f[1]].pdrd_body_index == q_vprop.pdrd_body_index &&
+            vertex_prop[f[2]].pdrd_body_index == q_vprop.pdrd_body_index) {
             return false;
         }
-        const VertexParam vparam = vertex_param[vprop.param_index];
+        const FaceProp fprop = face_prop[index];
+        if (!contact_pair_admitted(pair_side_of_vertex(q_vprop, vertex_index),
+                                   pair_side_of_face(anchor, fprop, f, vertex_prop),
+                                   start_link_index, start_link_offset,
+                                   has_start_link, vertex_prop)) {
+            return false;
+        }
+        const VertexParam vparam = q_vparam;
         accd::OverlapInfo info;
         info.d2 = 0.0f;
         info.offset = 0.0f;
@@ -234,15 +243,13 @@ struct CcdPointFaceVisitor {
             const FaceParam fparam = face_param[fprop.param_index];
             const float offset = vparam.offset + fparam.offset;
             const float ghat = 0.5f * (vparam.ghat + fparam.ghat);
-            const Vec3f p0 = x0[vertex_index];
-            const Vec3f p1 = x1[vertex_index];
             const Vec3f t00 = x0[f[0]];
             const Vec3f t01 = x0[f[1]];
             const Vec3f t02 = x0[f[2]];
             const Vec3f t10 = x1[f[0]];
             const Vec3f t11 = x1[f[1]];
             const Vec3f t12 = x1[f[2]];
-            result = accd::point_triangle_ccd<true>(p0, p1, t00, t01, t02, t10, t11,
+            result = accd::point_triangle_ccd<true>(q_p0, q_p1, t00, t01, t02, t10, t11,
                                               t12, offset, ghat, max_t,
                                               ccd_eps, &info);
         } else {
@@ -250,13 +257,11 @@ struct CcdPointFaceVisitor {
             const float ghat = vparam.ghat;
             const unsigned j = (dup + 1u) % 3u;
             const unsigned k = (dup + 2u) % 3u;
-            const Vec3f p0 = x0[f[dup]];
-            const Vec3f p1 = x1[f[dup]];
             const Vec3f q00 = x0[f[j]];
             const Vec3f q10 = x1[f[j]];
             const Vec3f q01 = x0[f[k]];
             const Vec3f q11 = x1[f[k]];
-            result = accd::point_edge_ccd(p0, p1, q00, q01, q10, q11, offset,
+            result = accd::point_edge_ccd(q_p0, q_p1, q00, q01, q10, q11, offset,
                                           ghat, max_t, ccd_eps, &info);
             kind = CCD_SWEEP_POINT_EDGE;
         }
@@ -281,6 +286,10 @@ struct CcdPointPointVisitor {
     const unsigned *start_link_offset;
     unsigned has_start_link;
     const VertexParam *vertex_param;
+    VertexProp q_a;
+    VertexParam q_pa;
+    Vec3f q_a0;
+    Vec3f q_a1;
     unsigned vertex_index;
     unsigned vertex_count;
     float max_t;
@@ -306,27 +315,23 @@ struct CcdPointPointVisitor {
         if (!(index < vertex_index)) {
             return false;
         }
-        const VertexProp a = vertex_prop[vertex_index];
         const VertexProp b = vertex_prop[index];
-        if (!contact_pair_admitted(pair_side_of_vertex(a, vertex_index),
+        if (!contact_pair_admitted(pair_side_of_vertex(q_a, vertex_index),
                                    pair_side_of_vertex(b, index),
                                    start_link_index, start_link_offset,
-                                   has_start_link)) {
+                                   has_start_link, vertex_prop)) {
             return false;
         }
-        const VertexParam pa = vertex_param[a.param_index];
         const VertexParam pb = vertex_param[b.param_index];
-        const float offset = pa.offset + pb.offset;
-        const float ghat = 0.5f * (pa.ghat + pb.ghat);
+        const float offset = q_pa.offset + pb.offset;
+        const float ghat = 0.5f * (q_pa.ghat + pb.ghat);
         accd::OverlapInfo info;
         info.d2 = 0.0f;
         info.offset = 0.0f;
         info.flagged = 0u;
-        const Vec3f a0 = x0[vertex_index];
-        const Vec3f a1 = x1[vertex_index];
         const Vec3f b0 = x0[index];
         const Vec3f b1 = x1[index];
-        const float result = accd::point_point_ccd(a0, a1, b0, b1, offset, ghat,
+        const float result = accd::point_point_ccd(q_a0, q_a1, b0, b1, offset, ghat,
                                                    max_t, ccd_eps, &info);
         ccd_record_overlap(overlap, CCD_SWEEP_POINT_POINT, vertex_index, index,
                            info);
@@ -349,6 +354,14 @@ struct CcdEdgeEdgeVisitor {
     unsigned has_start_link;
     const EdgeProp *edge_prop;
     const EdgeParam *edge_param;
+    Vec2u q_e0;
+    EdgeProp q_pa;
+    VertexProp q_anchor_a;
+    EdgeParam q_ea;
+    Vec3f q_p00;
+    Vec3f q_p01;
+    Vec3f q_p10;
+    Vec3f q_p11;
     unsigned edge_index;
     unsigned edge_count;
     float max_t;
@@ -372,22 +385,25 @@ struct CcdEdgeEdgeVisitor {
         if (!(edge_index < index)) {
             return false;
         }
-        const Vec2u e0 = edge[edge_index];
+        const Vec2u e0 = q_e0;
         const Vec2u e1 = edge[index];
-        const EdgeProp pa = edge_prop[edge_index];
-        const EdgeProp pb = edge_prop[index];
-        const VertexProp anchor_a = vertex_prop[e0[0]];
         const VertexProp anchor_b = vertex_prop[e1[0]];
-        if (!contact_pair_admitted(pair_side_of_edge(anchor_a, pa, e0, vertex_prop),
-                                   pair_side_of_edge(anchor_b, pb, e1, vertex_prop),
-                                   start_link_index, start_link_offset,
-                                   has_start_link)) {
+        if (q_anchor_a.pdrd_body_index != 0u &&
+            q_anchor_a.pdrd_body_index == anchor_b.pdrd_body_index &&
+            vertex_prop[e0[1]].pdrd_body_index == q_anchor_a.pdrd_body_index &&
+            vertex_prop[e1[1]].pdrd_body_index == q_anchor_a.pdrd_body_index) {
             return false;
         }
-        const EdgeParam ea = edge_param[pa.param_index];
+        const EdgeProp pb = edge_prop[index];
+        if (!contact_pair_admitted(pair_side_of_edge(q_anchor_a, q_pa, e0, vertex_prop),
+                                   pair_side_of_edge(anchor_b, pb, e1, vertex_prop),
+                                   start_link_index, start_link_offset,
+                                   has_start_link, vertex_prop)) {
+            return false;
+        }
         const EdgeParam eb = edge_param[pb.param_index];
-        const float offset = ea.offset + eb.offset;
-        const float ghat = 0.5f * (ea.ghat + eb.ghat);
+        const float offset = q_ea.offset + eb.offset;
+        const float ghat = 0.5f * (q_ea.ghat + eb.ghat);
         accd::OverlapInfo info;
         info.d2 = 0.0f;
         info.offset = 0.0f;
@@ -395,15 +411,11 @@ struct CcdEdgeEdgeVisitor {
         float result = max_t;
         unsigned kind = CCD_SWEEP_EDGE_EDGE;
         if (!edge_has_shared_vert(e0, e1)) {
-            const Vec3f p00 = x0[e0[0]];
-            const Vec3f p01 = x0[e0[1]];
             const Vec3f q00 = x0[e1[0]];
             const Vec3f q01 = x0[e1[1]];
-            const Vec3f p10 = x1[e0[0]];
-            const Vec3f p11 = x1[e0[1]];
             const Vec3f q10 = x1[e1[0]];
             const Vec3f q11 = x1[e1[1]];
-            result = accd::edge_edge_ccd(p00, p01, q00, q01, p10, p11, q10, q11,
+            result = accd::edge_edge_ccd(q_p00, q_p01, q00, q01, q_p10, q_p11, q10, q11,
                                          offset, ghat, max_t, ccd_eps, &info);
         } else {
             // TWO EDGES SHARING A VERTEX still have two free endpoints, and
@@ -766,7 +778,10 @@ struct CcdCollisionEdgeEdgeVisitor {
     CcdOverlapRecord *out_overlap, unsigned query_count,
     DiagHandle diag, unsigned element) {
     const unsigned i = ccd_morton_remap(vertex_node, element, query_count, diag);
-    const VertexParam vparam = vertex_param[vertex_prop[i].param_index];
+    const VertexProp vprop = vertex_prop[i];
+    const VertexParam vparam = vertex_param[vprop.param_index];
+    const Vec3f p0 = x0[i];
+    const Vec3f p1 = x1[i];
     CcdPointFaceVisitor op;
     op.x0 = x0;
     op.x1 = x1;
@@ -778,6 +793,10 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.face_prop = face_prop;
     op.vertex_param = vertex_param;
     op.face_param = face_param;
+    op.q_vprop = vprop;
+    op.q_vparam = vparam;
+    op.q_p0 = p0;
+    op.q_p1 = p1;
     op.vertex_index = i;
     op.face_count = face_count;
     op.max_t = max_t;
@@ -785,8 +804,12 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.toi = max_t;
     op.overlap = ccd_no_overlap();
     op.diag = diag;
-    const AABB box =
-        ccd_point_box(x0, x1, vparam, max_t, active, has_active, i);
+    AABB box = aabb_make_swept_point(p0, p1, max_t,
+                                     aabb_leaf_margin(vparam.ghat,
+                                                      vparam.offset));
+    if (has_active != 0u && active[i] == 0u) {
+        box.active = false;
+    }
     aabb_query(node, node_count, aabb, root, op, box, diag);
     ccd_commit(out_toi, out_overlap, i, op.toi, op.overlap);
 }
@@ -809,7 +832,10 @@ struct CcdCollisionEdgeEdgeVisitor {
     // The remap tree and the traversal tree are the SAME here, which is why one
     // node array serves both.
     const unsigned i = ccd_morton_remap(node, element, query_count, diag);
-    const VertexParam vparam = vertex_param[vertex_prop[i].param_index];
+    const VertexProp vprop = vertex_prop[i];
+    const VertexParam vparam = vertex_param[vprop.param_index];
+    const Vec3f p0 = x0[i];
+    const Vec3f p1 = x1[i];
     CcdPointPointVisitor op;
     op.x0 = x0;
     op.x1 = x1;
@@ -818,6 +844,10 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.start_link_offset = start_link_offset;
     op.has_start_link = has_start_link;
     op.vertex_param = vertex_param;
+    op.q_a = vprop;
+    op.q_pa = vparam;
+    op.q_a0 = p0;
+    op.q_a1 = p1;
     op.vertex_index = i;
     op.vertex_count = query_count;
     op.max_t = max_t;
@@ -825,8 +855,12 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.toi = max_t;
     op.overlap = ccd_no_overlap();
     op.diag = diag;
-    const AABB box =
-        ccd_point_box(x0, x1, vparam, max_t, active, has_active, i);
+    AABB box = aabb_make_swept_point(p0, p1, max_t,
+                                     aabb_leaf_margin(vparam.ghat,
+                                                      vparam.offset));
+    if (has_active != 0u && active[i] == 0u) {
+        box.active = false;
+    }
     aabb_query(node, node_count, aabb, root, op, box, diag);
     ccd_commit(out_toi, out_overlap, i, op.toi, op.overlap);
 }
@@ -858,7 +892,13 @@ struct CcdCollisionEdgeEdgeVisitor {
     DiagHandle diag, unsigned element) {
     const unsigned i = ccd_morton_remap(node, element, query_count, diag);
     const Vec2u e = edge[i];
-    const EdgeParam eparam = edge_param[edge_prop[i].param_index];
+    const EdgeProp eprop = edge_prop[i];
+    const VertexProp anchor_a = vertex_prop[e[0]];
+    const EdgeParam eparam = edge_param[eprop.param_index];
+    const Vec3f p00 = x0[e[0]];
+    const Vec3f p01 = x0[e[1]];
+    const Vec3f p10 = x1[e[0]];
+    const Vec3f p11 = x1[e[1]];
     CcdEdgeEdgeVisitor op;
     op.x0 = x0;
     op.x1 = x1;
@@ -869,6 +909,14 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.has_start_link = has_start_link;
     op.edge_prop = edge_prop;
     op.edge_param = edge_param;
+    op.q_e0 = e;
+    op.q_pa = eprop;
+    op.q_anchor_a = anchor_a;
+    op.q_ea = eparam;
+    op.q_p00 = p00;
+    op.q_p01 = p01;
+    op.q_p10 = p10;
+    op.q_p11 = p11;
     op.edge_index = i;
     op.edge_count = query_count;
     op.max_t = max_t;
@@ -876,8 +924,12 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.toi = t_vf_seed;
     op.overlap = ccd_no_overlap();
     op.diag = diag;
-    const AABB box =
-        ccd_edge_box(x0, x1, e, eparam, t_vf_seed, active, has_active, i);
+    AABB box = aabb_make_swept_edge(p00, p01, p10, p11, t_vf_seed,
+                                    aabb_leaf_margin(eparam.ghat,
+                                                     eparam.offset));
+    if (has_active != 0u && active[i] == 0u) {
+        box.active = false;
+    }
     aabb_query(node, node_count, aabb, root, op, box, diag);
     ccd_commit(out_toi_ee, out_overlap_ee, i, op.toi, op.overlap);
 }

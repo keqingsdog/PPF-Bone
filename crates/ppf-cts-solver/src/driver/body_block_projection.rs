@@ -1,7 +1,7 @@
 //! Host assembly of a body principal block from full-space 3x3 blocks and reduced joint Hessians.
 //! Values are column-major 3x3; result is column-major in the supplied free-body order.
 #[path = "body_block_compact.rs"]
-mod compact;
+pub(super) mod compact;
 
 #[derive(Clone, Copy)]
 pub struct Block { pub row: usize, pub col: usize, pub value: [f32; 9] }
@@ -58,6 +58,12 @@ pub fn assemble(vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize],
 }
 
 pub struct SparseBodyMatrix { pub body_count:usize, pub free:Vec<usize>, pub blocks:std::collections::BTreeMap<(usize,usize),[[f32;6];6]> }
+
+pub struct FlatBodyMatrix {
+    pub body_count: usize,
+    pub free: Vec<usize>,
+    pub blocks: Vec<((usize, usize), [[f32; 6]; 6])>,
+}
 
 pub fn assemble_sparse(vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize],
                 blocks: &[Block], body_base: usize, joints: &[Joint<'_>],

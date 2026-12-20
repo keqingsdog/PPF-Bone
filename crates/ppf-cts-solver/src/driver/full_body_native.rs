@@ -349,7 +349,13 @@ pub(super) unsafe fn try_solve<D: Device>(
 
     static RETAIN_CAPTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let retain_capture = retain_scratch && *RETAIN_CAPTURE.get_or_init(|| {
-        (std::env::var_os("PPF_BODY_FULL_CAPTURE_SCRATCH_REUSE").map_or(cfg!(cuda_backend), |value| value == "1"))
+        std::env::var_os("PPF_BODY_FULL_CAPTURE_SCRATCH_REUSE").map_or(true, |value| value == "1")
+    });
+    static USE_STREAM_FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_stream_flat = *USE_STREAM_FLAT.get_or_init(|| {
+        std::env::var_os("PPF_SPARSE_CAPTURE_COMPACT").is_some_and(|v| v == "1")
+            && std::env::var_os("PPF_SPARSE_CAPTURE_ARITH_TRACE").is_none()
+            && !std::env::var_os("PPF_BODY_FULL_STREAM_FLAT").is_some_and(|v| v == "0")
     });
     let mut attempt = |device: &mut D,
                        borrowed: Option<&full_body_factor::Factor>,
@@ -365,57 +371,101 @@ pub(super) unsafe fn try_solve<D: Device>(
                 Err(error) => return Err(error.into()),
             };
             let (fresh, capture_ms, factor_ms, directed) = if borrowed.is_none() {
-                let capture_started = std::time::Instant::now();
-                let matrix = {
-                    let _phase = phase::start("pcg.full_body.capture");
-                    match body_block_capture::capture_sparse_quiet(
-                        device, op, reduction, joints, &slots, plan, retain_capture.then_some(capture),
-                    ) {
-                        Ok(matrix) => matrix,
-                        Err(Fault::Platform {
-                            call:
-                                "direct body projection"
-                                | "legacy reduced Schwarz frozen export"
-                                | "reduced Schwarz frozen joint export",
-                            detail,
-                        }) => refuse!(detail),
-                        Err(error) => return Err(error.into()),
-                    }
+                let budget_cfg = full_body_factor::Budget {
+                    bytes: budget,
+                    fill_blocks: MAX_FILL,
                 };
-                let capture_ms = 1000.0 * capture_started.elapsed().as_secs_f64();
-                if !faults_clear(device, joints)? {
-                    refuse!("capture_numeric_fault");
-                }
-                let directed = matrix.blocks.len();
-                let factor_started = std::time::Instant::now();
-                let factor = {
-                    let _phase = phase::start("pcg.full_body.factor");
-                    let budget = full_body_factor::Budget {
-                        bytes: budget,
-                        fill_blocks: MAX_FILL,
+                if use_stream_flat && symbolic.is_some() {
+                    let capture_started = std::time::Instant::now();
+                    let matrix = {
+                        let _phase = phase::start("pcg.full_body.capture");
+                        match body_block_capture::capture_flat_quiet(
+                            device, op, reduction, joints, &slots, plan, retain_capture.then_some(capture),
+                        ) {
+                            Ok(matrix) => matrix,
+                            Err(Fault::Platform {
+                                call:
+                                    "direct body projection"
+                                    | "legacy reduced Schwarz frozen export"
+                                    | "reduced Schwarz frozen joint export",
+                                detail,
+                            }) => refuse!(detail),
+                            Err(error) => return Err(error.into()),
+                        }
                     };
-                    let built = if let Some(cache) = symbolic.as_deref_mut() {
-                        full_body_factor::Factor::build_compact(
-                            free_count, &matrix.blocks, budget, MAX_UPDATES, cache,
-                        ).map(|(factor, hit)| {
-                            if trace {
-                                eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit}");
+                    let capture_ms = 1000.0 * capture_started.elapsed().as_secs_f64();
+                    if !faults_clear(device, joints)? {
+                        refuse!("capture_numeric_fault");
+                    }
+                    let directed = matrix.blocks.len();
+                    let factor_started = std::time::Instant::now();
+                    let factor = {
+                        let _phase = phase::start("pcg.full_body.factor");
+                        let cache = symbolic.as_deref_mut().expect("checked symbolic");
+                        match full_body_factor::Factor::build_compact_flat(
+                            free_count, &matrix.blocks, budget_cfg, MAX_UPDATES, cache,
+                        ) {
+                            Ok((factor, hit)) => {
+                                if trace {
+                                    eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit}");
+                                }
+                                factor
                             }
-                            factor
-                        })
-                    } else {
-                        full_body_factor::Factor::build_compute_bounded(
-                            free_count, &matrix.blocks, budget, MAX_UPDATES,
-                        )
+                            Err(reason) => refuse!(reason),
+                        }
                     };
-                    match built {
-                        Ok(factor) => factor,
-                        Err(reason) => refuse!(reason),
+                    let factor_ms = 1000.0 * factor_started.elapsed().as_secs_f64();
+                    drop(matrix);
+                    (Some(factor), capture_ms, factor_ms, directed)
+                } else {
+                    let capture_started = std::time::Instant::now();
+                    let matrix = {
+                        let _phase = phase::start("pcg.full_body.capture");
+                        match body_block_capture::capture_sparse_quiet(
+                            device, op, reduction, joints, &slots, plan, retain_capture.then_some(capture),
+                        ) {
+                            Ok(matrix) => matrix,
+                            Err(Fault::Platform {
+                                call:
+                                    "direct body projection"
+                                    | "legacy reduced Schwarz frozen export"
+                                    | "reduced Schwarz frozen joint export",
+                                detail,
+                            }) => refuse!(detail),
+                            Err(error) => return Err(error.into()),
+                        }
+                    };
+                    let capture_ms = 1000.0 * capture_started.elapsed().as_secs_f64();
+                    if !faults_clear(device, joints)? {
+                        refuse!("capture_numeric_fault");
                     }
-                };
-                let factor_ms = 1000.0 * factor_started.elapsed().as_secs_f64();
-                drop(matrix);
-                (Some(factor), capture_ms, factor_ms, directed)
+                    let directed = matrix.blocks.len();
+                    let factor_started = std::time::Instant::now();
+                    let factor = {
+                        let _phase = phase::start("pcg.full_body.factor");
+                        let built = if let Some(cache) = symbolic.as_deref_mut() {
+                            full_body_factor::Factor::build_compact(
+                                free_count, &matrix.blocks, budget_cfg, MAX_UPDATES, cache,
+                            ).map(|(factor, hit)| {
+                                if trace {
+                                    eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit}");
+                                }
+                                factor
+                            })
+                        } else {
+                            full_body_factor::Factor::build_compute_bounded(
+                                free_count, &matrix.blocks, budget_cfg, MAX_UPDATES,
+                            )
+                        };
+                        match built {
+                            Ok(factor) => factor,
+                            Err(reason) => refuse!(reason),
+                        }
+                    };
+                    let factor_ms = 1000.0 * factor_started.elapsed().as_secs_f64();
+                    drop(matrix);
+                    (Some(factor), capture_ms, factor_ms, directed)
+                }
             } else {
                 (None, 0.0, 0.0, 0)
             };

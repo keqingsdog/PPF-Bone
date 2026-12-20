@@ -417,11 +417,17 @@ enum : unsigned { PF_CACHE_PAIR_WORDS = 8u, PF_CACHE_LIMIT_BITS = 5u };
     // them to the side constructors' references.
     const VertexProp vprop = vertex_prop[vertex_index];
     const VertexProp fanchor = vertex_prop[f[0]];
+    if (vprop.pdrd_body_index != 0u &&
+        vprop.pdrd_body_index == fanchor.pdrd_body_index &&
+        vertex_prop[f[1]].pdrd_body_index == vprop.pdrd_body_index &&
+        vertex_prop[f[2]].pdrd_body_index == vprop.pdrd_body_index) {
+        return false;
+    }
     const FaceProp fprop = face_prop[face_index];
     if (!contact_pair_admitted(pair_side_of_vertex(vprop, vertex_index),
                                pair_side_of_face(fanchor, fprop, f, vertex_prop),
                                start_link_index, start_link_offset,
-                               has_start_link)) {
+                               has_start_link, vertex_prop)) {
         return false;
     }
     if (f[0] == vertex_index || f[1] == vertex_index || f[2] == vertex_index) {
@@ -665,11 +671,16 @@ enum : unsigned { PE_CACHE_PAIR_WORDS = 8u, PE_CACHE_LIMIT_BITS = 5u };
     }
     const VertexProp vprop = vertex_prop[vertex_index];
     const VertexProp eanchor = vertex_prop[f[0]];
+    if (vprop.pdrd_body_index != 0u &&
+        vprop.pdrd_body_index == eanchor.pdrd_body_index &&
+        vertex_prop[f[1]].pdrd_body_index == vprop.pdrd_body_index) {
+        return false;
+    }
     const EdgeProp eprop = edge_prop[edge_index];
     if (!contact_pair_admitted(pair_side_of_vertex(vprop, vertex_index),
                                pair_side_of_edge(eanchor, eprop, f, vertex_prop),
                                start_link_index, start_link_offset,
-                               has_start_link)) {
+                               has_start_link, vertex_prop)) {
         return false;
     }
     if (f[0] == vertex_index || f[1] == vertex_index) {
@@ -971,7 +982,7 @@ enum : unsigned { PE_CACHE_PAIR_WORDS = 8u, PE_CACHE_LIMIT_BITS = 5u };
     if (!contact_pair_admitted(pair_side_of_vertex(vprop_a, vertex_index),
                                pair_side_of_vertex(vprop_b, other),
                                start_link_index, start_link_offset,
-                               has_start_link)) {
+                               has_start_link, vertex_prop)) {
         return false;
     }
     const Vec3f p = x[vertex_index];
@@ -1211,12 +1222,18 @@ enum : unsigned { EE_CACHE_PAIR_WORDS = 8u, EE_CACHE_LIMIT_BITS = 5u };
     }
     const VertexProp anchor_a = vertex_prop[e0[0]];
     const VertexProp anchor_b = vertex_prop[e1[0]];
+    if (anchor_a.pdrd_body_index != 0u &&
+        anchor_a.pdrd_body_index == anchor_b.pdrd_body_index &&
+        vertex_prop[e0[1]].pdrd_body_index == anchor_a.pdrd_body_index &&
+        vertex_prop[e1[1]].pdrd_body_index == anchor_a.pdrd_body_index) {
+        return false;
+    }
     const EdgeProp eprop_a = edge_prop[edge_index];
     const EdgeProp eprop_b = edge_prop[other];
     if (!contact_pair_admitted(pair_side_of_edge(anchor_a, eprop_a, e0, vertex_prop),
                                pair_side_of_edge(anchor_b, eprop_b, e1, vertex_prop),
                                start_link_index, start_link_offset,
-                               has_start_link)) {
+                               has_start_link, vertex_prop)) {
         return false;
     }
     const Vec3f p0 = x[e0[0]];

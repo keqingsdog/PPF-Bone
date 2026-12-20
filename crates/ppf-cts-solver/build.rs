@@ -630,7 +630,7 @@ fn guard_cpu() {
 /// both in the list below now, each having landed in the change that removed its
 /// entry from `refusal.rs`. `sand_rigid` needs `contact/grain_pair` with it,
 /// the per-grain angular accumulators being contact's to produce.
-const KERNELS: [&str; 136] = [
+const KERNELS: [&str; 139] = [
     // The linear solve.
     "solver/spmv",
     "solver/block_jacobi",
@@ -853,6 +853,9 @@ const KERNELS: [&str; 136] = [
     "contact/friction_memory",
     "contact/friction_frame",
     "contact/friction_mesh_embed",
+    "zz_mesh_rank3/mesh_rank3",
+    "zz_xcomp/pcg_xcomp",
+    "zz_xcomp/mesh_rank3_xcomp",
 ];
 
 /// Buffer fields the driver fills with an (arena, offset) handle rather than a
@@ -875,6 +878,49 @@ const KERNELS: [&str; 136] = [
 /// typo cannot quietly leave a buffer unmigrated: the transcompiler prints the
 /// buffer fields that file does declare.
 const HANDLE_FIELDS: &[(&str, &str)] = &[
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.direction"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.product_direction"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.alpha"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.inverse_diagonal"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.iterate"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.compensation"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.residual"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.preconditioned"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.product_total"),
+    ("zz_xcomp/pcg_xcomp", "PcgXcompRowFoldedArgs.residual_total"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.direction"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.product_direction"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.alpha"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.basis"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.iterate"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.compensation"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.residual"),
+    ("zz_xcomp/mesh_rank3_xcomp", "MeshRank3XcompProjectArgs.partials"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.direction"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.product_direction"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.alpha"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.basis"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.iterate"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.residual"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ProjectArgs.partials"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3CoefficientsArgs.partials"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3CoefficientsArgs.gram"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3CoefficientsArgs.coefficients"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.residual"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.inverse_diagonal"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.basis"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.coefficients"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.preconditioned"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.product_total"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyArgs.residual_total"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.residual"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.inverse_diagonal"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.basis"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.partials"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.gram"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.preconditioned"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.product_total"),
+    ("zz_mesh_rank3/mesh_rank3", "MeshRank3ApplyFusedArgs.residual_total"),
     ("zz_device_tree_factor/body_factor", "BodyFactorApplyArgs.body_index"),
     ("zz_device_tree_factor/body_factor", "BodyFactorApplyArgs.component_offsets"),
     ("zz_device_tree_factor/body_factor", "BodyFactorApplyArgs.parent"),
@@ -6071,6 +6117,3 @@ mod fp64_guard {
         );
     }
 }
-
-
-

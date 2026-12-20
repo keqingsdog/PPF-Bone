@@ -513,3 +513,7 @@
 #include "contact/friction_frame.entry.cpp"
 
 #include "contact/friction_mesh_embed.entry.cpp"
+
+#include "zz_mesh_rank3/mesh_rank3.entry.cpp"
+#include "zz_xcomp/pcg_xcomp.entry.cpp"
+#include "zz_xcomp/mesh_rank3_xcomp.entry.cpp"

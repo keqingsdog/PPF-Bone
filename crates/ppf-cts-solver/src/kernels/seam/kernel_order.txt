@@ -134,3 +134,7 @@ zz_object_motion/object_motion.kernel.cpp
 contact/friction_memory.kernel.cpp
 contact/friction_frame.kernel.cpp
 contact/friction_mesh_embed.kernel.cpp
+
+zz_mesh_rank3/mesh_rank3.kernel.cpp
+zz_xcomp/pcg_xcomp.kernel.cpp
+zz_xcomp/mesh_rank3_xcomp.kernel.cpp
