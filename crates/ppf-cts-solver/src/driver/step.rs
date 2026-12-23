@@ -130,6 +130,12 @@ thread_local! {
     pub(super) static PRIVATE_TEST_AFFINE_C2_REJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn parse_b31_certificate_mode(value: Option<&std::ffi::OsStr>) -> (bool, bool) {
+    let shadow = value.is_some_and(|v| v == "shadow");
+    let reuse = value.map_or(true, |v| v == "reuse");
+    (shadow, reuse)
+}
+
 fn affine_clipped_correction_enabled() -> bool {
     #[cfg(all(test, feature = "cpu"))]
     if let Some(enabled) = PRIVATE_TEST_AFFINE_CLIPPED_ENABLED.with(|value| value.get()) {
@@ -501,6 +507,64 @@ fn mixed_contact_progress(
     eligible && rigid_sweep_complete && target > 0.0 && toi >= target
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixedJointContactPendingMode {
+    Off,
+    Terminal,
+    Always,
+}
+
+fn parse_mixed_joint_contact_pending_mode(raw: Option<&str>) -> MixedJointContactPendingMode {
+    match raw {
+        Some("0") | Some("off") | Some("OFF") => MixedJointContactPendingMode::Off,
+        Some("terminal") | Some("TERMINAL") => MixedJointContactPendingMode::Terminal,
+        _ => MixedJointContactPendingMode::Always,
+    }
+}
+
+fn mixed_joint_contact_pending_mode() -> MixedJointContactPendingMode {
+    static MODE: std::sync::OnceLock<MixedJointContactPendingMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("PPF_MIXED_JOINT_CONTACT_PENDING").ok();
+        parse_mixed_joint_contact_pending_mode(raw.as_deref())
+    })
+}
+
+fn mixed_contact_pending_mode() -> MixedJointContactPendingMode {
+    static MODE: std::sync::OnceLock<MixedJointContactPendingMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("PPF_MIXED_CONTACT_PENDING").ok();
+        parse_mixed_joint_contact_pending_mode(raw.as_deref())
+    })
+}
+
+const MIXED_PENDING_STALL_TOI: f32 = 0.005;
+const MIXED_PENDING_STALL_LIMIT: u32 = 32;
+
+/// Detect a prolonged near-zero-progress stall while `pending_contact` is the
+/// only condition extending a mixed Newton loop past `target_toi`. Returns
+/// `true` to yield cleanly back to the unmodified `B3 -> KinematicsShortened`
+/// retry path (never relaxing CCD, C2, or residual gates).
+fn mixed_pending_stall_triggered(
+    streak: &mut u32,
+    enabled: bool,
+    mixed_pending_active: bool,
+    progress_ready: bool,
+    toi_step: f32,
+) -> bool {
+    if !enabled || !mixed_pending_active || !progress_ready {
+        *streak = 0;
+        return false;
+    }
+    if toi_step.is_finite() && toi_step < MIXED_PENDING_STALL_TOI {
+        *streak = streak.saturating_add(1);
+        *streak >= MIXED_PENDING_STALL_LIMIT
+    } else {
+        *streak = 0;
+        false
+    }
+}
+
 fn final_integration_dt(dt: f32, advanced: f64) -> f32 {
     (f64::from(dt) * advanced) as f32
 }
@@ -600,7 +664,7 @@ pub(crate) struct ChartHostRefusal {
 }
 pub(crate) struct MaterialSpinHostRefusal {pub failed_dt:f32,pub generation:u64,pub start_bits:u64,pub original:Fatal,pub native_rejections:u32}
 pub(crate) struct NewtonCapHostRefusal {pub failed_dt:f32,pub generation:u64,pub start_bits:u64,pub native_rejections:u32,pub step:u32,pub last_toi:f32,pub original:Fatal}
-pub(crate) struct KinematicsRefusal { pub actual_dt: f32, pub original: Fatal, pub native_rejections: u32 }
+pub(crate) struct KinematicsRefusal { pub actual_dt: f32, pub original: Fatal, pub native_rejections: u32, pub source: &'static str }
 /// Issued only by the named precommit gates. A generic CUDA fault, failed
 /// pin, invalid start, intersection or postcommit error is NOT a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,7 +817,7 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 terminal_replay: terminal_host_retry(retry_budget, state.host_retry_pending.is_some()),
                 ..Default::default()
             };
-            let mut kinematics_shortened=if allow_kinematics {Some(0.0)} else {None};
+            let mut kinematics_shortened=if allow_kinematics {Some((0.0, "b3_shorten"))} else {None};
             let outcome=advance_trial(device,data,param,state,adaptive_retry,swing_scope_supported,prepared,&mut committed,&mut evidence,&mut kinematics_shortened,affine_pins);
             if !committed && !outcome.as_ref().is_ok_and(|result| result.success()) {
                 if let Some(memory) = state.mesh_friction.as_mut() {
@@ -831,13 +895,14 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 }
             }
             if allow_kinematics && !committed {
-                if let Some(actual_dt) = kinematics_shortened.filter(|h| *h > 0.0) {
+                if let Some((actual_dt, source)) = kinematics_shortened.filter(|(h, _)| *h > 0.0) {
                     let sink = domain_sink.as_deref_mut()
                         .ok_or_else(|| Fatal::invariant("KINEMATICS_RETRY: missing host sink"))?;
                     *sink = Some(HostDomainRefusal::Kinematics(KinematicsRefusal {
                         actual_dt,
-                        original: Fatal::invariant("KINEMATICS_RETRY: integration step shortened"),
+                        original: Fatal::invariant(format!("KINEMATICS_RETRY: integration step shortened ({source})")),
                         native_rejections: rejections,
+                        source,
                     }));
                     state.roots.retry_step(None);
                     let mut refused = StepResult::default();
@@ -1075,7 +1140,7 @@ unsafe fn advance_trial<D: Device>(
     prepared: Option<crate::joint_root_motion_state::NativeStep>,
     c5_committed: &mut bool,
     evidence: &mut TrialEvidence,
-    kinematics_shortened: &mut Option<f32>,
+    kinematics_shortened: &mut Option<(f32, &'static str)>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
 ) -> FatalResult<StepResult> {
     let result = advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
@@ -1174,7 +1239,7 @@ unsafe fn advance_trial_impl<D: Device>(
     prepared:Option<crate::joint_root_motion_state::NativeStep>,
     c5_committed:&mut bool,
     evidence:&mut TrialEvidence,
-    kinematics_shortened:&mut Option<f32>,
+    kinematics_shortened:&mut Option<(f32, &'static str)>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
     retry_factor_only: bool,
 ) -> FatalResult<StepResult> {
@@ -1726,16 +1791,44 @@ unsafe fn advance_trial_impl<D: Device>(
         && !prm.disable_contact && !prm.disable_pin_dof_removal
         && !state.fix.is_empty() && state.pull.is_empty()
         && !state.joints.soft.active() && !state.plastic.any();
+    let stateless_joint_history_free = locked_groups == 0 && grains == 0
+        && !state.hard.active()
+        && !state.joints.curves.active()
+        && !state.joints.soft.active()
+        && state.joints.twist_selection().is_none()
+        && !state.joints.material_spin_active()
+        && !state.plastic.any()
+        && state.fem_roots.runtime.is_none()
+        && root_attempt.is_none();
+    let mixed_contact_mode = mixed_contact_pending_mode();
+    let mixed_replay_ready = match mixed_contact_mode {
+        MixedJointContactPendingMode::Off => false,
+        MixedJointContactPendingMode::Terminal => evidence.terminal_replay,
+        MixedJointContactPendingMode::Always => true,
+    };
+    let joint_replay_ready = match mixed_joint_contact_pending_mode() {
+        MixedJointContactPendingMode::Off => false,
+        MixedJointContactPendingMode::Terminal => evidence.terminal_replay,
+        MixedJointContactPendingMode::Always => true,
+    };
     let preserve_mixed_endpoint = mixed_host_replay(
-        kinematics_shortened.is_some(), evidence.terminal_replay,
+        kinematics_shortened.is_some(), mixed_replay_ready,
         pdrd_bodies, state.rigid.n_cloth, controlled,
-        locked_groups == 0 && grains == 0 && !state.hard.active()
-            && !state.joints.active() && !state.joints.curves.active()
-            && !state.joints.soft.active() && !state.plastic.any()
-            && state.fem_roots.runtime.is_none() && root_attempt.is_none(),
+        stateless_joint_history_free && !state.joints.active(),
         !prm.disable_contact && !prm.disable_pin_dof_removal,
         !state.fix.is_empty(), !state.pull.is_empty(),
     );
+    let preserve_mixed_joint_endpoint = state.joints.active() && mixed_host_replay(
+        kinematics_shortened.is_some(), joint_replay_ready,
+        pdrd_bodies, state.rigid.n_cloth, controlled,
+        stateless_joint_history_free,
+        !prm.disable_contact && !prm.disable_pin_dof_removal,
+        !state.fix.is_empty(), !state.pull.is_empty(),
+    );
+    let stall_guard_enabled =
+        super::adaptive_retry::kinematics_retry_policy() == super::adaptive_retry::KinematicsRetryPolicy::Hybrid;
+    let mut mixed_pending_stall_streak: u32 = 0;
+    let mut mixed_pending_stalled = false;
     let mut step: u32 = 1;
     let mut final_step = false;
     let mut shape_rotation = Vec::new();
@@ -1998,10 +2091,11 @@ unsafe fn advance_trial_impl<D: Device>(
                         // Rebuild all authored inputs and run a fresh sweep.
                         // At non-unit playback a shorter physical duration can
                         // divide back to the original scene duration in f32.
-                        *kinematics_shortened = Some(
+                        *kinematics_shortened = Some((
                             affine_prefix_retry_duration(shortened, prm.dt, prm.playback)
                                 .ok_or_else(|| Fatal::invariant("kinematics retry has no shorter scene duration"))?,
-                        );
+                            if mixed_pending_stalled { "mixed_pending_stall" } else { "b3_shorten" },
+                        ));
                         result.newton_progress = false;
                         return Ok(result);
                     }
@@ -3696,6 +3790,7 @@ unsafe fn advance_trial_impl<D: Device>(
         // The refresh comes BEFORE the sweep and after the step was proposed:
         // bounding the old pose alone would miss every crossing the step
         // introduces.
+        let mut b28_leaves_valid = false;
         if !prm.disable_contact {
             let _aabb = std::time::Instant::now();
             let SolverState {
@@ -3707,6 +3802,7 @@ unsafe fn advance_trial_impl<D: Device>(
             let (start, finish) = (target.handle(), eval_x.handle());
             if let Some(contact) = contact_state.as_mut() {
                 contact.refresh_leaves(device, data, mesh_refs, start, finish, prm.line_search_max_t, windows)?;
+                b28_leaves_valid = true;
             }
             // THIS SCOPE CLOSES BEFORE THE LINE SEARCH OPENS, which is what
             // puts `> aabb_update` above `> line_search` in the stream. It
@@ -3993,10 +4089,19 @@ unsafe fn advance_trial_impl<D: Device>(
             // those used by the sweep; handle equality alone is not the proof.
             // The acceptor separately compares every finite rounded candidate
             // coordinate bitwise with its captured proposal on the first full trial.
-            let mode=std::env::var_os("PPF_B31_CERTIFICATE_MODE");
-            let shadow_enabled=mode.as_deref().is_some_and(|value| value=="shadow");
-            let reuse_enabled=mode.as_deref().map_or(cfg!(cuda_backend), |value| value=="reuse");
-            let receipt=std::env::var_os("PPF_B31_REUSE_RECEIPT").is_some_and(|v|v=="1");
+            static B31_CERT_MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+            let (shadow_enabled, reuse_enabled) = *B31_CERT_MODE.get_or_init(|| {
+                parse_b31_certificate_mode(std::env::var_os("PPF_B31_CERTIFICATE_MODE").as_deref())
+            });
+            static B31_REUSE_RECEIPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let receipt = *B31_REUSE_RECEIPT.get_or_init(|| {
+                std::env::var_os("PPF_B31_REUSE_RECEIPT").is_some_and(|v| v == "1")
+            });
+            static B31_REUSE_B28: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let reuse_b28_leaves = *B31_REUSE_B28.get_or_init(|| {
+                !std::env::var_os("PPF_B31_REUSE_B28_LEAVES")
+                    .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+            });
             let compare=certify_mesh && (shadow_enabled || reuse_enabled)
                 && b29_certificate.is_some_and(b32_shadow::SweepCertificate::covers_endpoint)
                 && toi.to_bits()==1.0_f32.to_bits();
@@ -4007,17 +4112,24 @@ unsafe fn advance_trial_impl<D: Device>(
                     return Ok(true);
                 }
                 let started=std::time::Instant::now();
-                let original=contact.as_mut().ok_or_else(||Fatal::invariant("MESH_ROUNDED_ACCEPT_UNRESOLVED: no contact layer"))?
-                    .certify_rounded_candidate(device,data,mesh_refs,&*param,origin,candidate,windows);
+                let contact_ref = contact.as_mut().ok_or_else(||Fatal::invariant("MESH_ROUNDED_ACCEPT_UNRESOLVED: no contact layer"))?;
+                let can_reuse_b28 = reuse_b28_leaves && b28_leaves_valid && trial == 0 && b29_certificate.is_some();
+                b28_leaves_valid = false;
+                let (original, skipped_refit) = if can_reuse_b28 {
+                    contact_ref.certify_rounded_candidate_reuse_b28(device,data,mesh_refs,&*param,origin,proposed,candidate,windows)?
+                } else {
+                    (contact_ref.certify_rounded_candidate(device,data,mesh_refs,&*param,origin,candidate,windows)?, false)
+                };
+                let original: FatalResult<bool> = Ok(original);
                 if shadow_enabled {
                     let original_ms=started.elapsed().as_secs_f64()*1000.0;
                     let original_pass=original.as_ref().ok().copied();
-                    eprintln!("B31_CERTIFICATE_SHADOW trial={} fraction={:.9e} raw_toi={:?} ceiling={:?} same={:?} eligible={} read_error={} original_pass={:?} disagreement={} compare_ms={:.3} original_ms={:.3} skipped_mesh_sweep_refit=false",
+                    eprintln!("B31_CERTIFICATE_SHADOW trial={} fraction={:.9e} raw_toi={:?} ceiling={:?} same={:?} eligible={} read_error={} original_pass={:?} disagreement={} compare_ms={:.3} original_ms={:.3} skipped_mesh_sweep_refit=false skipped_b28_refit={}",
                         trial,fraction,b29_certificate.map(|c|c.raw_toi),b29_certificate.map(|c|c.ceiling),same,eligible,
                         compare && trial==0 && fraction.to_bits()==1.0_f32.to_bits() && same.is_none(),original_pass,
-                        eligible && original_pass!=Some(true),compare_ms,original_ms);
+                        eligible && original_pass!=Some(true),compare_ms,original_ms,skipped_refit);
                 }
-                if receipt {eprintln!("B31_REUSE_RECEIPT trial={} fraction={:.9e} eligible={} same={:?} used=false skipped_mesh_sweep_refit=false compare_ms={:.3}",trial,fraction,eligible,same,compare_ms);}
+                if receipt {eprintln!("B31_REUSE_RECEIPT trial={} fraction={:.9e} eligible={} same={:?} used=false skipped_mesh_sweep_refit=false skipped_b28_refit={} compare_ms={:.3}",trial,fraction,eligible,same,skipped_refit,compare_ms);}
                 original
             };
             let mesh_check:Option<&mut dyn FnMut(&mut D,ppf_cts_compute::Handle,u32,f32,Option<bool>,f64)->FatalResult<bool>>=
@@ -4087,10 +4199,11 @@ unsafe fn advance_trial_impl<D: Device>(
                 if mesh_clipped {
                     affine_clipped_fraction = Some(toi);
                 } else {
-                    *kinematics_shortened = Some(
+                    *kinematics_shortened = Some((
                         affine_prefix_retry_duration(shortened, prm.dt, prm.playback)
                             .ok_or_else(|| Fatal::invariant("affine pin prefix has no shorter scene duration"))?,
-                    );
+                        "affine_b31",
+                    ));
                     result.newton_progress = false;
                     return Ok(result);
                 }
@@ -4412,10 +4525,17 @@ unsafe fn advance_trial_impl<D: Device>(
             } else {
                 let certify_mesh=state.joints.active() || !controlled.is_empty() || state.object_motion.active();
                 let SolverState {analytic,contact,floor,..}=&mut *state;
-                let mode = std::env::var_os("PPF_B32_CERTIFICATE_MODE");
-                let shadow_enabled = mode.as_deref().is_some_and(|value| value == "shadow");
-                let reuse_enabled = mode.as_deref().map_or(cfg!(cuda_backend), |value| value == "reuse");
-                let reuse_receipt = std::env::var_os("PPF_B32_REUSE_RECEIPT").is_some_and(|v| v == "1");
+                static B32_CERT_MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+                let (shadow_enabled, reuse_enabled) = *B32_CERT_MODE.get_or_init(|| {
+                    let mode = std::env::var_os("PPF_B32_CERTIFICATE_MODE");
+                    let shadow = mode.as_deref().is_some_and(|value| value == "shadow");
+                    let reuse = mode.as_deref().map_or(cfg!(cuda_backend), |value| value == "reuse");
+                    (shadow, reuse)
+                });
+                static B32_REUSE_RECEIPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let reuse_receipt = *B32_REUSE_RECEIPT.get_or_init(|| {
+                    std::env::var_os("PPF_B32_REUSE_RECEIPT").is_some_and(|v| v == "1")
+                });
                 let compare = certify_mesh && (shadow_enabled || reuse_enabled)
                     && b32_certificate.is_some_and(b32_shadow::SweepCertificate::covers_endpoint)
                     && toi_rig.to_bits() == 1.0_f32.to_bits();
@@ -4601,13 +4721,36 @@ unsafe fn advance_trial_impl<D: Device>(
         // 1. Once neither the duration nor a pin row would rewind at B3,
         // more iterations buy no additional time. Never round a cut up:
         // this compares the *existing* f32 duration and rewind scalar.
-        let pending_contact = host_contact_pending(
-            preserve_host_pin_endpoint || mixed_contact_progress(
-                preserve_mixed_endpoint, rigid_sweep_complete, toi, prm.target_toi,
-            ),
+        let mixed_pending_eligible = match mixed_contact_mode {
+            MixedJointContactPendingMode::Always => preserve_mixed_endpoint && rigid_sweep_complete,
+            MixedJointContactPendingMode::Terminal | MixedJointContactPendingMode::Off => {
+                mixed_contact_progress(
+                    preserve_mixed_endpoint, rigid_sweep_complete, toi, prm.target_toi,
+                )
+            }
+        };
+        let mixed_joint_pending_eligible = preserve_mixed_joint_endpoint && rigid_sweep_complete;
+        let pending_contact_raw = host_contact_pending(
+            preserve_host_pin_endpoint
+                || mixed_pending_eligible
+                || mixed_joint_pending_eligible,
             full_remaining_sweep_accepted,
             step, prm.max_newton_steps, toi, toi_recale, sl_toi,
         ) && !final_clock_preserves_root_endpoint(dt, toi_advanced, Some(root_plan.integration_dt_s));
+        let stall_exit = pending_contact_raw && mixed_pending_stall_triggered(
+            &mut mixed_pending_stall_streak,
+            stall_guard_enabled,
+            mixed_pending_eligible || mixed_joint_pending_eligible,
+            progress_ready,
+            toi_recale * toi,
+        );
+        if stall_exit {
+            mixed_pending_stalled = true;
+            ::log::info!(
+                "MIXED_PENDING_STALL_EXIT step={step} dt={dt:.9e} toi={toi:.6e} toi_recale={toi_recale:.6e} toi_advanced={toi_advanced:.6e} streak={mixed_pending_stall_streak}"
+            );
+        }
+        let pending_contact = pending_contact_raw && !stall_exit;
         let final_ready = progress_ready && !pending_contact
             && (original_boundary_ready || (exact_root_final && exact_boundary_ready));
         if final_ready {
@@ -4681,10 +4824,11 @@ unsafe fn advance_trial_impl<D: Device>(
                 )?;
                 if !mesh_certified {
                     let (_, shortened) = affine_prefix_end.expect("clipped correction needs an affine prefix");
-                    *kinematics_shortened = Some(
+                    *kinematics_shortened = Some((
                         affine_prefix_retry_duration(shortened, prm.dt, prm.playback)
                             .ok_or_else(|| Fatal::invariant("affine pin prefix has no shorter scene duration"))?,
-                    );
+                        "affine_c2",
+                    ));
                     result.newton_progress = false;
                     if !endpoint_reached {
                         ::log::debug!("affine pin clipped correction: endpoint-mismatch start={:.17e}", prm.time);
@@ -4718,21 +4862,35 @@ unsafe fn advance_trial_impl<D: Device>(
             // Time C2 and its usual download. Clipped steps already downloaded
             // once to validate their endpoint before C1.
             let _gate = std::time::Instant::now();
-            if affine_clipped_fraction.is_none() {
+            static C2_SKIP_CLEAN_DL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let skip_clean_dl = *C2_SKIP_CLEAN_DL.get_or_init(|| {
+                !std::env::var_os("PPF_C2_SKIP_CLEAN_DOWNLOAD")
+                    .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+            });
+            let mut eval_x_downloaded = affine_clipped_fraction.is_some();
+            if !eval_x_downloaded && !skip_clean_dl {
                 eval_x.download(device)?;
+                eval_x_downloaded = true;
             }
+            let eval_x_host: &[f32] = if eval_x_downloaded { eval_x.host() } else { &[] };
             let mut report =
-                contact.check_intersection(device, data, mesh_refs, pose, last_accepted.handle(), eval_x.host(), prop_vertex.host(), windows, !prm.disable_pin_dof_removal)?;
+                contact.check_intersection(device, data, mesh_refs, pose, last_accepted.handle(), eval_x_host, prop_vertex.host(), windows, !prm.disable_pin_dof_removal)?;
             if !prm.disable_pin_dof_removal {
-                reverse_pin_face_edges = super::reverse_pin_contacts::filter_trial(
-                    device, data, last_accepted, eval_x.host(), prop_vertex.host(), fix,
-                    pull.host(), &contact.reverse_pin_face_edges, &mut report,
-                )?;
-                if !reverse_pin_face_edges.is_empty() {
-                    log::message!(
-                        "REVERSE_PIN_FE_SCOPED: start={:.17e} scoped_pairs={} rejected_pairs={}",
-                        prm.time, reverse_pin_face_edges.len(), report.found
-                    );
+                let can_filter_reverse_pin = !report.is_clean() && fix.len() >= 2 && pull.len() >= 2;
+                if can_filter_reverse_pin {
+                    if !eval_x_downloaded {
+                        eval_x.download(device)?;
+                    }
+                    reverse_pin_face_edges = super::reverse_pin_contacts::filter_trial(
+                        device, data, last_accepted, eval_x.host(), prop_vertex.host(), fix,
+                        pull.host(), &contact.reverse_pin_face_edges, &mut report,
+                    )?;
+                    if !reverse_pin_face_edges.is_empty() {
+                        log::message!(
+                            "REVERSE_PIN_FE_SCOPED: start={:.17e} scoped_pairs={} rejected_pairs={}",
+                            prm.time, reverse_pin_face_edges.len(), report.found
+                        );
+                    }
                 }
             }
             if report.scoped_soft_static_fe > 0 {
@@ -5402,6 +5560,62 @@ mod tests {
     }
 
     #[test]
+    fn mixed_joint_contact_pending_mode_parses_off_terminal_and_always() {
+        use super::{parse_mixed_joint_contact_pending_mode as parse, MixedJointContactPendingMode as M};
+        assert_eq!(parse(Some("0")), M::Off);
+        assert_eq!(parse(Some("off")), M::Off);
+        assert_eq!(parse(Some("OFF")), M::Off);
+        assert_eq!(parse(Some("terminal")), M::Terminal);
+        assert_eq!(parse(Some("TERMINAL")), M::Terminal);
+        assert_eq!(parse(Some("1")), M::Always);
+        assert_eq!(parse(Some("always")), M::Always);
+        assert_eq!(parse(Some("ALWAYS")), M::Always);
+        assert_eq!(parse(None), M::Always);
+    }
+
+    #[test]
+    fn mixed_joint_secondary_contact_cuts_continue_until_sweep_or_budget_end() {
+        let pending = |eligible, rigid, toi, step, max, rescale, strain| {
+            super::host_contact_pending(eligible && rigid, false, step, max, toi, rescale, strain)
+        };
+        assert!(pending(true, true, 0.055, 3, 2048, 1.0, 1.0));
+        assert!(pending(true, true, 0.220, 7, 2048, 1.0, 1.0));
+        assert!(!pending(false, true, 0.055, 3, 2048, 1.0, 1.0));
+        assert!(!pending(true, false, 0.055, 3, 2048, 1.0, 1.0));
+        assert!(!pending(true, true, 0.0, 3, 2048, 1.0, 1.0));
+        assert!(!pending(true, true, 1.0, 3, 2048, 1.0, 1.0));
+        assert!(!pending(true, true, 0.220, 3, 2048, 0.99, 1.0));
+        assert!(!pending(true, true, 0.220, 3, 2048, 1.0, 0.99));
+        assert!(!pending(true, true, 0.220, 3, 4, 1.0, 1.0));
+    }
+
+    #[test]
+    fn mixed_pending_stall_guard_triggers_only_after_sustained_micro_progress() {
+        use super::{mixed_pending_stall_triggered as stall, MIXED_PENDING_STALL_LIMIT};
+        let mut streak = 0u32;
+        // Never triggers before progress_ready or when disabled/inactive.
+        for _ in 0..64 {
+            assert!(!stall(&mut streak, true, true, false, 0.0005));
+            assert_eq!(streak, 0);
+            assert!(!stall(&mut streak, false, true, true, 0.0005));
+            assert_eq!(streak, 0);
+            assert!(!stall(&mut streak, true, false, true, 0.0005));
+            assert_eq!(streak, 0);
+        }
+        // Reset whenever a healthy step (toi >= 0.005) occurs.
+        for _ in 0..(MIXED_PENDING_STALL_LIMIT - 1) {
+            assert!(!stall(&mut streak, true, true, true, 0.002));
+        }
+        assert!(!stall(&mut streak, true, true, true, 0.01));
+        assert_eq!(streak, 0);
+        // Triggers on exact limit of consecutive micro-progress steps.
+        for i in 1..MIXED_PENDING_STALL_LIMIT {
+            assert!(!stall(&mut streak, true, true, true, 0.001), "fired early at {i}");
+        }
+        assert!(stall(&mut streak, true, true, true, 0.001));
+    }
+
+    #[test]
     fn persistent_contact_cuts_finish_once_b3_cannot_shorten_the_clock() {
         let dt = 0.01_f32;
         let mut advanced = 0.0;
@@ -5522,6 +5736,16 @@ mod tests {
             "two vertices are pinned and free of a PDRD body; the third pin is \
              inside one and owns no degree of freedom to remove"
         );
+    }
+
+    #[test]
+    fn b31_certificate_mode_defaults_reuse_with_escape_hatch() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_b31_certificate_mode(None), (false, true));
+        assert_eq!(parse_b31_certificate_mode(Some(OsStr::new("reuse"))), (false, true));
+        assert_eq!(parse_b31_certificate_mode(Some(OsStr::new("shadow"))), (true, false));
+        assert_eq!(parse_b31_certificate_mode(Some(OsStr::new("off"))), (false, false));
+        assert_eq!(parse_b31_certificate_mode(Some(OsStr::new("0"))), (false, false));
     }
 
     #[test]

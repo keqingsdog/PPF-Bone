@@ -4370,7 +4370,7 @@ const HANDLE_FIELDS: &[(&str, &str)] = &[
 /// too: cargo runs a dependency's build script first and gives it no way to see
 /// this crate's files, so a recipe reaching `src/kernels` from that crate would make
 /// it unpublishable on its own.
-fn build_kernels() {
+fn build_kernels(include_cpu_parallel_shim: bool) {
     let out_dir = std::path::PathBuf::from(env::var("OUT_DIR").unwrap());
 
     // The shared headers the shim reaches through data.hpp: the coordinate
@@ -4385,39 +4385,48 @@ fn build_kernels() {
     println!("cargo:rerun-if-changed=src/kernels/zz_device_tree_factor/body_factor.cuda.cuh");
     println!("cargo:rerun-if-changed=entrypoints");
 
+    let mut translation_units = vec![
+        "entrypoints/kernel_shim.cpp",
+        // The GENERATED entry points, in the one translation unit allowed to
+        // define them: each rendering carries a `#pragma once`, which does
+        // not reach across translation units, so a second includer would be
+        // a duplicate symbol at link.
+        "entrypoints/entries.cpp",
+        // A second shim translation unit, which is the split the plan
+        // anticipates rather than a new mechanism: every file here is a loop
+        // and a gather around a shared body, and grouping them by subsystem
+        // is what keeps one file from becoming the whole backend.
+        "entrypoints/shim_override_seed.cpp",
+        // The Newton driver's own entry points: the position steps, the
+        // momentum layer, the tet material table, the operator A + B + C
+        // and the PCG inner-product terms. Separate from
+        // kernel_shim.cpp because that file is the ELEMENT layer (flat arrays
+        // of one element kind) while this one takes the scene records.
+        "entrypoints/shim_step.cpp",
+        // The contact entry points: the broad phase and the intersection
+        // gate. A separate translation unit rather than more of
+        // `kernel_shim.cpp`, because it defines `DIAG_ASSERT4` before it
+        // includes the traversal body, and that macro would otherwise be in
+        // scope for every other body the shim compiles.
+        "entrypoints/shim_contact.cpp",
+        // Geometry outside the solved namespace: the analytic sphere and
+        // floor colliders and the rest-pose static collision mesh. Its own
+        // translation unit because it includes `energy/model/fix.hpp`, whose
+        // functions are declared without `inline`, so a second file
+        // including it would be a duplicate symbol at link.
+    ];
+    if include_cpu_parallel_shim {
+        // Two-phase bit-exact CPU parallel helpers for shell membrane,
+        // shell bending, and shell strain-limit (no [[seam::entry]] declarations).
+        // Compiled only for Backend::Cpu; Rust callers in `assemble.rs` are
+        // gated with `#[cfg(feature = "cpu")]`.
+        translation_units.push("entrypoints/shim_parallel_cpu.cpp");
+    }
+
     let artifact = compute::build::host::compile_shim(&compute::build::host::HostShim {
         kernel_root: Path::new("src/kernels"),
         kernels: &KERNELS,
-        translation_units: &[
-            "entrypoints/kernel_shim.cpp",
-            // The GENERATED entry points, in the one translation unit allowed to
-            // define them: each rendering carries a `#pragma once`, which does
-            // not reach across translation units, so a second includer would be
-            // a duplicate symbol at link.
-            "entrypoints/entries.cpp",
-            // A second shim translation unit, which is the split the plan
-            // anticipates rather than a new mechanism: every file here is a loop
-            // and a gather around a shared body, and grouping them by subsystem
-            // is what keeps one file from becoming the whole backend.
-            "entrypoints/shim_override_seed.cpp",
-            // The Newton driver's own entry points: the position steps, the
-            // momentum layer, the tet material table, the operator A + B + C
-            // and the PCG inner-product terms. Separate from
-            // kernel_shim.cpp because that file is the ELEMENT layer (flat arrays
-            // of one element kind) while this one takes the scene records.
-            "entrypoints/shim_step.cpp",
-            // The contact entry points: the broad phase and the intersection
-            // gate. A separate translation unit rather than more of
-            // `kernel_shim.cpp`, because it defines `DIAG_ASSERT4` before it
-            // includes the traversal body, and that macro would otherwise be in
-            // scope for every other body the shim compiles.
-            "entrypoints/shim_contact.cpp",
-            // Geometry outside the solved namespace: the analytic sphere and
-            // floor colliders and the rest-pose static collision mesh. Its own
-            // translation unit because it includes `energy/model/fix.hpp`, whose
-            // functions are declared without `inline`, so a second file
-            // including it would be a duplicate symbol at link.
-        ],
+        translation_units: &translation_units,
         out_dir: &out_dir,
         lib_name: "ppf_kernels",
         handle_fields: HANDLE_FIELDS,
@@ -5102,7 +5111,7 @@ fn main() {
         );
     }
     if backend == Backend::Cpu {
-        build_kernels();
+        build_kernels(true);
         return;
     }
     // THE DRIVER'S HOST ARM NEEDS ITS ENTRY POINTS WHEREVER THE DRIVER IS
@@ -5117,7 +5126,7 @@ fn main() {
     // that goes through `be_encode_dispatch` into the linked library. They are
     // what the host arm and the driver's own tests bind to.
     if backend.links_neutral_driver(abi_backend_feature) {
-        build_kernels();
+        build_kernels(false);
     }
 
     // Safe for every remaining backend: only `Backend::Cpu` answers `None`, and

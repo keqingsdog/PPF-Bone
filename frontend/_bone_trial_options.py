@@ -69,7 +69,6 @@ def candidate_switches(backend, mode):
                          "BODY_FULL_CAPTURE_SCRATCH_REUSE"))
     options = {"PPF_" + switch: "1" for switch in switches}
     if backend == "cpu":
-        options["PPF_B31_CERTIFICATE_MODE"] = "off"
         options["PPF_B32_CERTIFICATE_MODE"] = "reuse"
     return options
 

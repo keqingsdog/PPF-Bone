@@ -2668,6 +2668,26 @@ pub trait Device {
         Ok(None)
     }
 
+    /// A read/write host-addressable view of a window inside a host-backed
+    /// allocation, without changing [`Device::host_view`]'s staged-buffer
+    /// contract.
+    ///
+    /// Returns `Ok(None)` by default and for a zero-byte window at offset zero.
+    ///
+    /// # Safety
+    /// Same lifetime and synchronization contract as [`Device::host_view`].
+    /// Callers holding `&self` must ensure no aliasing mutable access occurs
+    /// through the returned pointer while another reference is live.
+    unsafe fn cpu_host_view(
+        &self,
+        handle: Handle,
+        byte_offset: usize,
+        bytes: usize,
+    ) -> Result<Option<std::ptr::NonNull<u8>>, Fault> {
+        let _ = (handle, byte_offset, bytes);
+        Ok(None)
+    }
+
     /// The one-dispatch case, which is what most of the driver is.
     ///
     /// # Safety

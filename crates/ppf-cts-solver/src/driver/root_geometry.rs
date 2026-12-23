@@ -44,11 +44,7 @@ fn identifiable_rank(m:&Matrix3<f64>)->Result<(),String> {
 
 pub(crate) fn fit_body(positions:&[f32],rest:&[[f32;3]],list:&[u32],
     body:u32,start:u32,count:u32,position_scale:f64,body_of_vertex:impl Fn(u32)->Option<u32>) -> Result<GeometryPose,String> {
-    if !position_scale.is_finite()||position_scale<=0.0 {return Err("invalid geometry unit scale".into());}
-    if positions.len()%3!=0 || count<4 {return Err("invalid actual geometry count/xyz namespace".into());}
-    let end=start.checked_add(count).ok_or("geometry span overflow")? as usize;
-    let members=list.get(start as usize..end).ok_or("geometry membership span absent")?;
-    let ys=rest.get(start as usize..end).ok_or("geometry rest span absent")?;
+    if positions.len()%3!=0 {return Err("invalid actual geometry count/xyz namespace".into());}
     let expected_body=body.checked_add(1).ok_or("geometry body index overflow")?;
     let namespace=u32::try_from(positions.len()/3).map_err(|_|"geometry vertex namespace exceeds u32")?;
     let mut native_count=0_u32;
@@ -56,8 +52,21 @@ pub(crate) fn fit_body(positions:&[f32],rest:&[[f32;3]],list:&[u32],
         let member=body_of_vertex(v).ok_or("geometry native body membership absent")?;
         if member==expected_body {native_count=native_count.checked_add(1).ok_or("geometry member count overflow")?;}
     }
+    fit_body_with_native_count(positions, rest, list, body, start, count, native_count, position_scale, body_of_vertex)
+}
+
+/// Same validation and exact `f64` SVD fit as [`fit_body`], taking a
+/// caller-tallied `native_count` to avoid O(bodies * vertices) recounts per frame.
+pub(crate) fn fit_body_with_native_count(positions:&[f32],rest:&[[f32;3]],list:&[u32],
+    body:u32,start:u32,count:u32,native_count:u32,position_scale:f64,body_of_vertex:impl Fn(u32)->Option<u32>) -> Result<GeometryPose,String> {
+    if !position_scale.is_finite()||position_scale<=0.0 {return Err("invalid geometry unit scale".into());}
+    if positions.len()%3!=0 || count<4 {return Err("invalid actual geometry count/xyz namespace".into());}
+    let end=start.checked_add(count).ok_or("geometry span overflow")? as usize;
+    let members=list.get(start as usize..end).ok_or("geometry membership span absent")?;
+    let ys=rest.get(start as usize..end).ok_or("geometry rest span absent")?;
+    let expected_body=body.checked_add(1).ok_or("geometry body index overflow")?;
     if native_count!=count {return Err("geometry span does not cover the full native body membership".into());}
-    let mut seen=HashSet::new();let mut xx=Vec::with_capacity(count as usize);let mut yy=Vec::with_capacity(count as usize);
+    let mut seen=HashSet::with_capacity(count as usize);let mut xx=Vec::with_capacity(count as usize);let mut yy=Vec::with_capacity(count as usize);
     for (&v,y) in members.iter().zip(ys) {
         if !seen.insert(v) || body_of_vertex(v)!=Some(expected_body) {return Err("geometry duplicate/wrong body member".into());}
         let at=(v as usize).checked_mul(3).ok_or("geometry vertex offset overflow")?;

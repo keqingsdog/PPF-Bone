@@ -30,6 +30,42 @@ fn host_io_opt_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockSampleMode {
+    Frame,
+    Step,
+    Off,
+}
+
+fn parse_clock_sample_mode(value: Option<&std::ffi::OsStr>) -> ClockSampleMode {
+    match value.and_then(|v| v.to_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("step") => ClockSampleMode::Step,
+        Some("off") | Some("0") => ClockSampleMode::Off,
+        _ => ClockSampleMode::Frame,
+    }
+}
+
+#[cfg(cuda_backend)]
+fn clock_sample_mode() -> ClockSampleMode {
+    static MODE: std::sync::OnceLock<ClockSampleMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_clock_sample_mode(std::env::var_os("PPF_CLOCK_SAMPLE_MODE").as_deref())
+    })
+}
+
+pub(crate) fn parse_async_frame_io(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+pub(crate) fn parse_fem_cache_pose_publication(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+fn async_frame_io_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| parse_async_frame_io(std::env::var_os("PPF_ASYNC_FRAME_IO").as_deref()))
+}
+
 #[path = "animation_work.rs"]
 pub(crate) mod animation_work;
 
@@ -1391,7 +1427,13 @@ impl Backend {
         // Its independent FEM block below still runs for every saved frame.
         if let Some(input)=scene.joint_input.as_ref().filter(|input| !input.records().bodies.is_empty()) {
             let owned=input.records();
-            let vertices=if io_opt { published_bytes.clone() } else { std::fs::read(&final_path).expect("read exact published pose vertex frame") };
+            let owned_vertices;
+            let vertices: &[u8] = if io_opt {
+                &published_bytes
+            } else {
+                owned_vertices = std::fs::read(&final_path).expect("read exact published pose vertex frame");
+                &owned_vertices
+            };
             assert_eq!(vertices.len()%12,0,"pose frame is not f32 xyz");
             let positions:Vec<f32>=vertices.chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect();
             let native=crate::driver::pose_output::measure_frame_positions(&positions,sim_args.world_scaling)
@@ -1399,21 +1441,30 @@ impl Backend {
             let bindings:Vec<_>=owned.bodies.iter().map(|(uid,index)|crate::pose_output::Binding {
                 body_uuid:uid.clone(),runtime_body_index:*index }).collect();
             let pose=crate::pose_output::PoseFrame::from_geometry_measurements(owned.scene_uuid.clone(),owned.scene_inputs_sha256.clone(),
-                &vertices,u32::try_from(frame).expect("negative pose frame"),t_frame,t_prev,t_curr,
+                vertices,u32::try_from(frame).expect("negative pose frame"),t_frame,t_prev,t_curr,
                 pose_accepted_steps,&bindings,&native,sim_args.world_scaling).expect("accepted pose sidecar validation");
-            crate::pose_output::publish(std::path::Path::new(&program_args.output),&pose,&vertices)
+            let encoded=crate::pose_output::encode_verified(&pose).expect("accepted pose sidecar encoding");
+            crate::pose_output::publish_verified_bytes(std::path::Path::new(&program_args.output),pose.frame_id,&encoded)
                 .expect("accepted frame pose publication");
         }
         }
         #[cfg(neutral_driver)]
         if let Some(publication) = fem_publication.for_frame(scene) {
             // Measure the exact atomically published generation in authored meters.
-            let vertices = if io_opt { published_bytes.clone() } else { std::fs::read(&final_path).expect("exact published FEM vertex generation") };
+            let owned_vertices;
+            let vertices: &[u8] = if io_opt {
+                &published_bytes
+            } else {
+                owned_vertices = std::fs::read(&final_path).expect("exact published FEM vertex generation");
+                &owned_vertices
+            };
             let pose = publication.frame(
-                &vertices, frame, t_frame, t_prev, t_curr, pose_accepted_steps,
+                vertices, frame, t_frame, t_prev, t_curr, pose_accepted_steps,
                 fem_control_output.as_ref(),
             );
-            crate::soft_pose_output::publish(std::path::Path::new(&program_args.output), &pose, &vertices)
+            let encoded = crate::soft_pose_output::encode_verified(&pose)
+                .expect("accepted FEM pose sidecar encoding");
+            crate::soft_pose_output::publish_verified_bytes(std::path::Path::new(&program_args.output), pose.frame_id, &encoded)
                 .expect("accepted FEM material pose publication");
         }
         drop(_pose_phase);
@@ -1539,7 +1590,9 @@ impl Backend {
         self.state.curr_frame = frame;
         writeln!(time_per_frame, "{} {}", frame, elapsed.as_millis()).unwrap();
         writeln!(frame_to_time, "{} {}", frame, t_frame).unwrap();
-        let mut writer = Vec::<u8>::new();
+        let mut writer = Vec::<u8>::with_capacity(
+            self.mesh.mesh.mesh.vertex_count.max(self.mesh.vertex.ncols()).saturating_mul(12),
+        );
         // A faceless point cloud (e.g. a SAND grain set) derives no surface
         // vertices from elements, so vertex_count is 0. Fall back to the full
         // cloud width so the loose verts still reach vert_<i>.bin.
@@ -1698,6 +1751,8 @@ impl Backend {
         let vertices = writer;
         #[allow(unused_mut)]
         let mut rigid_pose = None;
+        #[cfg(neutral_driver)]
+        let mut rigid_pose_job = None;
         #[allow(unused_mut)]
         let mut fem_pose = None;
         // Insert after the atomic rename of vert_<frame>.bin and before remove_old_files.
@@ -1710,15 +1765,21 @@ impl Backend {
         if let Some(input)=scene.joint_input.as_ref().filter(|input| !input.records().bodies.is_empty()) {
             let owned=input.records();
             assert_eq!(vertices.len()%12,0,"pose frame is not f32 xyz");
-            let positions:Vec<f32>=vertices.chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect();
-            let native=crate::driver::pose_output::measure_frame_positions(&positions,sim_args.world_scaling)
-                .expect("native read-only frame pose measurement");
+            let meta = crate::driver::pose_output::snapshot_meta()
+                .expect("snapshot immutable rigid pose metadata");
             let bindings:Vec<_>=owned.bodies.iter().map(|(uid,index)|crate::pose_output::Binding {
                 body_uuid:uid.clone(),runtime_body_index:*index }).collect();
-            let pose=crate::pose_output::PoseFrame::from_geometry_measurements(owned.scene_uuid.clone(),owned.scene_inputs_sha256.clone(),
-                &vertices,u32::try_from(frame).expect("negative pose frame"),t_frame,t_prev,t_curr,
-                pose_accepted_steps,&bindings,&native,sim_args.world_scaling).expect("accepted pose sidecar validation");
-            rigid_pose=Some(crate::pose_output::encode(&pose,&vertices).expect("encode immutable rigid pose"));
+            rigid_pose_job = Some(crate::frame_output::RigidPoseJob {
+                meta,
+                scene_uuid: owned.scene_uuid.clone(),
+                scene_inputs_sha256: owned.scene_inputs_sha256.clone(),
+                bindings,
+                t_frame,
+                t_prev,
+                t_curr,
+                pose_accepted_steps,
+                world_scaling: sim_args.world_scaling,
+            });
         }
         }
         #[cfg(neutral_driver)]
@@ -1727,7 +1788,7 @@ impl Backend {
                 &vertices, frame, t_frame, t_prev, t_curr, pose_accepted_steps,
                 fem_control_output.as_ref(),
             );
-            fem_pose = Some(crate::soft_pose_output::encode(&pose, &vertices)
+            fem_pose = Some(crate::soft_pose_output::encode_verified(&pose)
                 .expect("encode immutable FEM pose"));
         }
 
@@ -1750,7 +1811,7 @@ impl Backend {
             }
             display_pins = Some(bytes);
         }
-        publisher.submit(crate::frame_output::FramePacket { frame, vertices, statistics:statistics_bytes, rigid_pose, fem_pose, display_pins, keep_verts:sim_args.keep_verts, progress:if publish_progress {Some(t_curr)} else {None} }).expect("publish immutable frame snapshot");
+        publisher.submit(crate::frame_output::FramePacket { frame, vertices, statistics:statistics_bytes, rigid_pose, #[cfg(neutral_driver)] rigid_pose_job, fem_pose, display_pins, keep_verts:sim_args.keep_verts, progress:if publish_progress {Some(t_curr)} else {None} }).expect("publish immutable frame snapshot");
         // Save a resumable state when this frame hits the auto-save cadence
         // or appears in the explicit checkpoint list. Both use the same
         // `frame` convention so a checkpoint saves the exact frame the
@@ -2258,7 +2319,9 @@ impl Backend {
             crate::cross_links::prepare_batch(input,scene.args().world_scaling as f64).unwrap_or_else(|e|panic!("material/cross-link handoff: {e}")));
         // Rebuilt from the validated input on both fresh launch and resume.
         // Cross-only batches have no material bindings and publish no FEM pose.
-        let fem_publication = if std::env::var_os("PPF_FEM_CACHE_POSE_PUBLICATION").is_some_and(|v| v == "1") {
+        let fem_publication = if parse_fem_cache_pose_publication(
+            std::env::var_os("PPF_FEM_CACHE_POSE_PUBLICATION").as_deref(),
+        ) {
             FemPosePublicationMode::Cached(
                 FemPosePublication::from_owned(soft_owned.as_ref()).expect("FEM pose binding"),
             )
@@ -2522,10 +2585,16 @@ impl Backend {
                 );
             }
         }
-        let mut frame_publisher = if program_args.async_output { Some(crate::frame_output::Publisher::new(&program_args.output)) } else { None };
+        let mut frame_publisher = if program_args.async_output || async_frame_io_enabled() {
+            Some(crate::frame_output::Publisher::new(&program_args.output))
+        } else {
+            None
+        };
         let mut last_time = Instant::now();
         #[cfg(cuda_backend)]
         let mut clock_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+        #[cfg(cuda_backend)]
+        let mut last_clock_sample_time_bits: Option<u64> = None;
         let mut running_receipt_written = false;
         let mut last_running_receipt = Instant::now();
 
@@ -2611,10 +2680,75 @@ impl Backend {
         // CUDA-only optional telemetry. Windows keeps one NVML connection for
         // this run, avoiding a process launch on every physics step.
         #[cfg(cuda_backend)]
-        let mut gpu_clock = {
+        let clock_mode = clock_sample_mode();
+        #[cfg(cuda_backend)]
+        let mut gpu_clock = if clock_mode != ClockSampleMode::Off {
             let _clock_init_phase = crate::driver::phase::start("solver.host_clock_init");
-            crate::gpu_clock::Sampler::new()
+            Some(crate::gpu_clock::Sampler::new())
+        } else {
+            None
         };
+        #[cfg(cuda_backend)]
+        let mut record_gpu_clock = |sim_time: f64, flush_now: bool, sample_now: bool| {
+            if !sample_now {
+                if flush_now {
+                    if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+                }
+                return;
+            }
+            let Some(sampler) = gpu_clock.as_mut() else { return; };
+            let time_bits = sim_time.to_bits();
+            if clock_mode == ClockSampleMode::Frame && last_clock_sample_time_bits == Some(time_bits) {
+                if flush_now {
+                    if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+                }
+                return;
+            }
+            let clock_sample = {
+                let _clock_sample_phase = crate::driver::phase::start("solver.host_clock_sample");
+                sampler.sample()
+            };
+            if let Some(clock) = clock_sample {
+                last_clock_sample_time_bits = Some(time_bits);
+                let _clock_log_phase = crate::driver::phase::start("solver.host_clock_log");
+                info!("GPU SM Clock: {clock} MHz");
+
+                // Name: GPU SM Clock Speed
+                // Format: list[(time, MHz)]
+                // Description:
+                // Fresh SM clocks for all physical NVIDIA GPUs in index order,
+                // retaining the original unfiltered query's representation.
+                // Controlled by PPF_CLOCK_SAMPLE_MODE={frame,step,off} (default: frame).
+                /*== push "clock" ==*/
+                if host_io_opt_enabled() {
+                    if clock_writer.is_none() {
+                        if let Ok(file) = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(format!("{}/data/clock.out", program_args.output).as_str())
+                        {
+                            clock_writer = Some(std::io::BufWriter::with_capacity(64 * 1024, file));
+                        }
+                    }
+                    if let Some(writer) = clock_writer.as_mut() {
+                        let _ = writeln!(writer, "{sim_time} {clock}");
+                    }
+                } else if let Ok(mut clock_log) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(format!("{}/data/clock.out", program_args.output).as_str())
+                {
+                    let _ = writeln!(clock_log, "{sim_time} {clock}");
+                }
+            }
+            if flush_now {
+                if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+            }
+        };
+        #[cfg(cuda_backend)]
+        if clock_mode == ClockSampleMode::Frame {
+            record_gpu_clock(self.state.time, true, true);
+        }
         let mut adaptive_controller = self.checkpoint_adaptive.take().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(param.dt));
         let mut adaptive_intervals = self.checkpoint_intervals.clone();
         self.checkpoint_adaptive=Some(adaptive_controller.clone());
@@ -2693,46 +2827,8 @@ impl Backend {
         loop {
             if let Some(p)=frame_publisher.as_ref() { p.check().expect("frame publisher before advance"); }
             #[cfg(cuda_backend)]
-            let clock_sample = {
-                let _clock_sample_phase = crate::driver::phase::start("solver.host_clock_sample");
-                gpu_clock.sample()
-            };
-            #[cfg(cuda_backend)]
-            if let Some(clock) = clock_sample {
-                let _clock_log_phase = crate::driver::phase::start("solver.host_clock_log");
-                info!("GPU SM Clock: {clock} MHz");
-
-                // Name: GPU SM Clock Speed
-                // Format: list[(time, MHz)]
-                // Description:
-                // Fresh SM clocks for all physical NVIDIA GPUs in index order,
-                // retaining the original unfiltered query's representation.
-                // Windows queries NVML every step; other CUDA platforms query
-                // nvidia-smi at most once per wall second. No cached samples
-                // are emitted with a later simulation timestamp.
-                /*== push "clock" ==*/
-                if host_io_opt_enabled() {
-                    if clock_writer.is_none() {
-                        if let Ok(file) = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(format!("{}/data/clock.out", program_args.output).as_str())
-                        {
-                            clock_writer = Some(std::io::BufWriter::with_capacity(64 * 1024, file));
-                        }
-                    }
-                    if let Some(writer) = clock_writer.as_mut() {
-                        let _ = writeln!(writer, "{} {}", self.state.time, clock);
-                    }
-                } else if let Ok(mut clock_log) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(format!("{}/data/clock.out", program_args.output).as_str())
-                {
-                    // Clock telemetry is optional: a log failure cannot abort
-                    // otherwise valid simulation output.
-                    let _ = writeln!(clock_log, "{} {}", self.state.time, clock);
-                }
+            if clock_mode == ClockSampleMode::Step {
+                record_gpu_clock(self.state.time, false, true);
             }
 
             let _control_phase = crate::driver::phase::start("solver.host_control_before_advance");
@@ -2790,7 +2886,7 @@ impl Backend {
                     println!("Failed to delete 'save_and_quit' file: {err}");
                 });
                 #[cfg(cuda_backend)]
-                if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+                record_gpu_clock(self.state.time, true, clock_mode == ClockSampleMode::Frame);
                 crate::status_writer::terminal(Outcome::SavedAndQuit);
                 break;
             }
@@ -2806,7 +2902,7 @@ impl Backend {
                 if let Some(owned)=joint_owned.as_ref() { crate::native_joint::write_receipt(&program_args.output,owned,joint_accepted,self.state.time,"FINISHED",filtered); }
                 if let Some(owned)=soft_owned.as_ref() { crate::soft_joint::write_receipt(std::path::Path::new(&program_args.output),owned,joint_accepted,self.state.time,"FINISHED").expect("FEM joint receipt"); }
                 #[cfg(cuda_backend)]
-                if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+                record_gpu_clock(self.state.time, true, clock_mode == ClockSampleMode::Frame);
                 crate::status_writer::terminal(Outcome::Finished);
                 break;
             }
@@ -3227,7 +3323,7 @@ let _wphase = crate::driver::phase::start("solver.write_frame");
                     );
 drop(_wphase);
                     #[cfg(cuda_backend)]
-                    if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+                    record_gpu_clock(self.state.time, true, clock_mode == ClockSampleMode::Frame && f == new_frame.min(requested_frames));
                 }
                 self.state.curr_frame = new_frame;
                 // A FIELD GRID IS ZERO OUTSIDE ITS BOX, so a cloth blown out of
@@ -3253,7 +3349,7 @@ drop(_wphase);
             }
         }
         #[cfg(cuda_backend)]
-        if let Some(writer) = clock_writer.as_mut() { let _ = writer.flush(); }
+        record_gpu_clock(self.state.time, true, false);
         if let Some(p)=frame_publisher.as_mut() { p.finish().expect("final frame publisher drain"); }
         if restoring.is_some() {
             let runtime=crate::driver::restoring_runtime_receipt().unwrap_or_else(|fatal|panic!("restoring receipt: {}",fatal.detail));
@@ -3768,6 +3864,19 @@ mod collision_checkpoint_save_tests {
             }
             assert_eq!(fs::read(&path).unwrap(),before,"existing dataset bytes remain unchanged");
         }
+    }
+    #[test]
+    fn clock_sample_mode_defaults_to_frame_with_step_and_off_modes() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_clock_sample_mode(None), ClockSampleMode::Frame);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("frame"))), ClockSampleMode::Frame);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("FRAME"))), ClockSampleMode::Frame);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("step"))), ClockSampleMode::Step);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("STEP"))), ClockSampleMode::Step);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("off"))), ClockSampleMode::Off);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("OFF"))), ClockSampleMode::Off);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("0"))), ClockSampleMode::Off);
+        assert_eq!(parse_clock_sample_mode(Some(OsStr::new("unknown"))), ClockSampleMode::Frame);
     }
 }
 

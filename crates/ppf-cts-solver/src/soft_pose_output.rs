@@ -175,7 +175,10 @@ impl PoseFrame {
 fn verify_vertices(vertices:&[u8])->Result<()> {
     if vertices.is_empty()||vertices.len()%12!=0||vertices.chunks_exact(4).any(|c|!f32::from_le_bytes(c.try_into().unwrap()).is_finite()){return Err("invalid accepted vertex frame".into());} Ok(())
 }
-pub fn encode(f:&PoseFrame,vertices:&[u8])->Result<Vec<u8>> {f.verify(vertices)?;let mut b=Vec::new();ciborium::into_writer(f,&mut b).map_err(|e|e.to_string())?;Ok(b)}
+#[allow(dead_code)] // Retained for contract tests; production uses encode_verified.
+pub fn encode(f:&PoseFrame,vertices:&[u8])->Result<Vec<u8>> {f.verify(vertices)?;encode_verified(f)}
+pub(crate) fn encode_verified(f:&PoseFrame)->Result<Vec<u8>> {let mut b=Vec::new();ciborium::into_writer(f,&mut b).map_err(|e|e.to_string())?;Ok(b)}
+#[allow(dead_code)] // Retained for contract tests and sidecar verification callers.
 pub fn decode(bytes:&[u8],vertices:&[u8],frame_id:u32,scene_uuid:&str,scene_hash:&str,payload_hash:&str,bindings:&[MaterialBinding])->Result<PoseFrame> {
     let mut c=std::io::Cursor::new(bytes);let f:PoseFrame=ciborium::from_reader(&mut c).map_err(|e|e.to_string())?;
     if c.position()!=bytes.len() as u64{return Err("trailing FEM pose data".into());} f.verify(vertices)?;
@@ -183,13 +186,18 @@ pub fn decode(bytes:&[u8],vertices:&[u8],frame_id:u32,scene_uuid:&str,scene_hash
     let expected=bindings.iter().map(|b|measure(b,vertices)).collect::<Result<Vec<_>>>()?;
     if expected!=f.bodies{return Err("material measurement differs from sealed binding/vertices".into());} Ok(f)
 }
+#[allow(dead_code)] // Retained for contract tests; production uses publish_verified_bytes.
 pub fn publish(output:&Path,f:&PoseFrame,vertices:&[u8])->Result<()> {
     if std::fs::read(output.join(format!("vert_{}.bin",f.frame_id))).map_err(|e|e.to_string())?!=vertices{return Err("published vertex generation differs".into());}
-    let bytes=encode(f,vertices)?;let path=output.join(format!("fem_pose_{}.cbor",f.frame_id));
+    let bytes=encode(f,vertices)?;
+    publish_verified_bytes(output, f.frame_id, &bytes)
+}
+pub(crate) fn publish_verified_bytes(output:&Path,frame_id:u32,bytes:&[u8])->Result<()> {
+    let path=output.join(format!("fem_pose_{frame_id}.cbor"));
     if path.exists(){return if std::fs::read(path).map_err(|e|e.to_string())?==bytes{Ok(())}else{Err("conflicting FEM pose generation".into())};}
-    let tmp=output.join(format!("fem_pose_{}.cbor.tmp",f.frame_id));
+    let tmp=output.join(format!("fem_pose_{frame_id}.cbor.tmp"));
     let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp).map_err(|e|e.to_string())?;
-    let done=(||{file.write_all(&bytes)?;file.sync_all()})().map_err(|e|e.to_string());drop(file);
+    let done=(||{file.write_all(bytes)?;file.sync_all()})().map_err(|e|e.to_string());drop(file);
     if let Err(e)=done {let _=std::fs::remove_file(&tmp);return Err(e);}
     if let Err(e)=std::fs::rename(&tmp,path){let _=std::fs::remove_file(&tmp);return Err(e.to_string());} Ok(())
 }

@@ -390,6 +390,13 @@ impl Analytic {
         };
         let span = self.surface_vertices;
         let count = span as u32;
+        static SKIP_CLEAN_INFEASIBLE_DL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_clean_dl = *SKIP_CLEAN_INFEASIBLE_DL.get_or_init(|| {
+            !std::env::var_os("PPF_COLLIDER_SKIP_CLEAN_INFEASIBLE_DL")
+                .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+        });
+        let use_host_view = skip_clean_dl && device.info().backend == "host";
+        let use_word_sum = skip_clean_dl && !use_host_view;
         self.fold.prepare(device, count)?;
         device
             .run("collider.sweep", |encoder| {
@@ -397,7 +404,11 @@ impl Analytic {
                 encoder.elements(&args, count)?;
                 // Only scratch is written. The invariant check below still
                 // runs before the host consumes either part of the verdict.
-                self.fold.encode_min(encoder, self.toi.handle(), count)
+                self.fold.encode_min(encoder, self.toi.handle(), count)?;
+                if use_word_sum {
+                    self.count_total.encode_sum(encoder, self.infeasible.handle(), count)?;
+                }
+                Ok(())
             })
             .map_err(|fault| match fault {
                 Fault::Device { diag, .. } => Fatal::device_assert(format!(
@@ -413,18 +424,43 @@ impl Analytic {
                 )),
                 other => Fatal::from(other),
             })?;
-        // THE MIRROR, refreshed before the verdict is read out of it. The
-        // kernel clears every slot itself and sets only the infeasible ones, so
-        // the download is the whole answer rather than a merge.
-        self.infeasible.download(device)?;
+        let infeasible_pin = if use_host_view {
+            let bytes = span * std::mem::size_of::<u32>();
+            if let Some(raw) = unsafe { device.cpu_host_view(self.infeasible.handle(), 0, bytes)? } {
+                let flags = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u32>(), span) };
+                flags.iter().position(|&flag| flag != 0).map(|i| i as u32)
+            } else {
+                self.infeasible.download(device)?;
+                self.infeasible.host()[..span]
+                    .iter()
+                    .position(|flag| *flag != 0)
+                    .map(|i| i as u32)
+            }
+        } else if use_word_sum {
+            if self.count_total.read_sum(device)? != 0 {
+                self.infeasible.download(device)?;
+                self.infeasible.host()[..span]
+                    .iter()
+                    .position(|flag| *flag != 0)
+                    .map(|i| i as u32)
+            } else {
+                None
+            }
+        } else {
+            // THE MIRROR, refreshed before the verdict is read out of it. The
+            // kernel clears every slot itself and sets only the infeasible ones, so
+            // the download is the whole answer rather than a merge.
+            self.infeasible.download(device)?;
+            self.infeasible.host()[..span]
+                .iter()
+                .position(|flag| *flag != 0)
+                .map(|i| i as u32)
+        };
         Ok(Sweep {
             time_of_impact: self.fold.read_min(device, count, max_t)?,
             // FIRST BY INDEX, not by whichever thread arrived first, so two runs
             // of one scene name the same vertex.
-            infeasible_pin: self.infeasible.host()[..span]
-                .iter()
-                .position(|flag| *flag != 0)
-                .map(|i| i as u32),
+            infeasible_pin,
         })
     }
 }

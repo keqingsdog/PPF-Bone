@@ -146,6 +146,8 @@ mod pdrd;
 mod pdrd_shape;
 mod anchored_flight;
 mod joints;
+mod mesh_amm_precond;
+mod mixed_schur_precond;
 mod restoring;
 pub(crate) mod checkpoint;
 
@@ -552,6 +554,7 @@ fn fatal_exit(fatal: Fatal) -> ! {
     // runtime combination. Publish the precise terminal cause before exit.
     let kind = ppf_cts_formats::status::crash_kind_from_error_code(fatal.code)
         .unwrap_or(ppf_cts_formats::status::CrashKind::UnknownAbrupt);
+    crate::frame_output::barrier_best_effort();
     crate::status_writer::terminal_crash(kind, fatal.detail.clone());
     set_fatal(fatal.code, fatal.detail);
     std::process::exit(1);
@@ -1374,7 +1377,7 @@ pub(super) struct HostRetryPending { token:u64, dataset:usize, start_bits:u64, f
 pub(crate) struct HostPreparedPlan {dataset:usize,start_bits:u64,continuation:u64,requested_bits:u32,newton_root:bool,controlled:bool,scene_event:Option<f64>,plan:crate::joint_root_motion_state::NativeStep}
 impl HostPreparedPlan {pub fn end_s(&self)->f64{self.plan.end_s} pub fn integration_h(&self)->f32{self.plan.integration_dt_s}}
 pub(crate) enum HostAdvanceOutcome {
-    KinematicsShortened{actual_h:f32,continuation:u64},
+    KinematicsShortened{actual_h:f32,continuation:u64,source:&'static str},
     Accepted(StepResult),
     Refused(StepResult),
     PcgCap{result:StepResult,continuation:u64,failed_dt:f32},
@@ -1667,7 +1670,7 @@ pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool
         state.host_retry_pending=Some(HostRetryPending{token,dataset:dataset as usize,start_bits:start.to_bits(),failed_h_bits:failed_h.to_bits(),requires_prepared:(domain.is_some() && !matches!(domain.as_ref(),Some(step::HostDomainRefusal::Kinematics(_))))||prepared.is_some(),kinematics_route:allow_kinematics,swing_route:allow_swing,newton_root_route,root_generation,material_generation});token
     }else{0};
     if let Some(refusal)=domain {match refusal {
-        step::HostDomainRefusal::Kinematics(refusal)=>{ let playback=(*param).playback; let actual_h=refusal.actual_dt/playback; if !actual_h.is_finite() || actual_h<=0.0 || actual_h>=h {return Err(Fatal::invariant("KINEMATICS_RETRY: invalid scene duration"));} Ok(HostAdvanceOutcome::KinematicsShortened{actual_h,continuation:token}) },
+        step::HostDomainRefusal::Kinematics(refusal)=>{ let playback=(*param).playback; let actual_h=refusal.actual_dt/playback; if !actual_h.is_finite() || actual_h<=0.0 || actual_h>=h {return Err(Fatal::invariant("KINEMATICS_RETRY: invalid scene duration"));} Ok(HostAdvanceOutcome::KinematicsShortened{actual_h,continuation:token,source:refusal.source}) },
         step::HostDomainRefusal::Prescribed(refusal) => Ok(HostAdvanceOutcome::PrescribedRejected {refusal, continuation:token}),
         step::HostDomainRefusal::Fem(refusal)=>Ok(HostAdvanceOutcome::FemMaterialRejected{refusal,continuation:token}),
         step::HostDomainRefusal::Swing(refusal)=>Ok(HostAdvanceOutcome::SwingSampleRejected{refusal,continuation:token}),

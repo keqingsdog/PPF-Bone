@@ -154,6 +154,951 @@ extern "C" {
     fn rod_bend_segment_average_abi(first: f32, second: f32) -> f32;
 }
 
+#[cfg(feature = "cpu")]
+mod cpu_par_assemble {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use ppf_cts_compute::Device;
+    use rayon::prelude::*;
+
+    use crate::data::{DataSet, FaceParam, FaceProp, HingeParam, HingeProp, Mat2x2f, VertexProp};
+    use super::FixedCsr;
+    use super::SolverState;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FaceElasticEvalRec {
+        grad: [f32; 9],
+        hess: [f32; 81],
+        slots: [u32; 9],
+        face_v: [u32; 3],
+        flags: u32,
+    }
+
+    impl Default for FaceElasticEvalRec {
+        fn default() -> Self {
+            Self { grad: [0.0; 9], hess: [0.0; 81], slots: [0; 9], face_v: [0; 3], flags: 0 }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FacePressureEvalRec {
+        pgrad: [f32; 9],
+        phess: [f32; 81],
+    }
+
+    impl Default for FacePressureEvalRec {
+        fn default() -> Self {
+            Self { pgrad: [0.0; 9], phess: [0.0; 81] }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ShellStrainEvalRec {
+        grad: [f32; 9],
+        hess: [f32; 81],
+        slots: [u32; 9],
+        face_v: [u32; 3],
+        flags: u32,
+    }
+
+    impl Default for ShellStrainEvalRec {
+        fn default() -> Self {
+            Self { grad: [0.0; 9], hess: [0.0; 81], slots: [0; 9], face_v: [0; 3], flags: 0 }
+        }
+    }
+
+    const _: () = assert!(std::mem::size_of::<FaceElasticEvalRec>() == 412);
+    const _: () = assert!(std::mem::size_of::<FacePressureEvalRec>() == 360);
+    const _: () = assert!(std::mem::size_of::<ShellStrainEvalRec>() == 412);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct HingeEvalRec {
+        grad: [f32; 12],
+        hess: [f32; 144],
+        slots: [u32; 16],
+        quad: [u32; 4],
+        flags: u32,
+    }
+
+    impl Default for HingeEvalRec {
+        fn default() -> Self {
+            Self {
+                grad: [0.0; 12],
+                hess: [0.0; 144],
+                slots: [0; 16],
+                quad: [0; 4],
+                flags: 0,
+            }
+        }
+    }
+
+    const _: () = assert!(std::mem::size_of::<HingeEvalRec>() == 708);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TetElasticEvalRec {
+        grad: [f32; 12],
+        hess: [f32; 144],
+        slots: [u32; 16],
+        tet_v: [u32; 4],
+        flags: u32,
+    }
+
+    impl Default for TetElasticEvalRec {
+        fn default() -> Self {
+            Self {
+                grad: [0.0; 12],
+                hess: [0.0; 144],
+                slots: [0; 16],
+                tet_v: [0; 4],
+                flags: 0,
+            }
+        }
+    }
+
+    const _: () = assert!(std::mem::size_of::<TetElasticEvalRec>() == 708);
+
+    extern "C" {
+        fn ppf_cpu_face_elastic_eval_range(
+            begin: u32,
+            end: u32,
+            x: *const f32,
+            current: *const f32,
+            face: *const u32,
+            vertex_count: u32,
+            inverse_rest: *const c_void,
+            prop: *const c_void,
+            face_param: *const c_void,
+            dt: f32,
+            eigenanalysis_eps: f32,
+            index: *const u32,
+            offset: *const u32,
+            row_count: u32,
+            out: *mut FaceElasticEvalRec,
+            pressure_out: *mut FacePressureEvalRec,
+        );
+        fn ppf_cpu_face_elastic_scatter(
+            recs: *const FaceElasticEvalRec,
+            pressure_recs: *const FacePressureEvalRec,
+            faces: u32,
+            force: *mut f32,
+            value: *mut f32,
+        ) -> u32;
+        fn ppf_cpu_shell_strain_eval_range(
+            begin: u32,
+            end: u32,
+            x: *const f32,
+            current: *const f32,
+            face: *const u32,
+            vertex_count: u32,
+            inverse_rest: *const c_void,
+            prop: *const c_void,
+            face_param: *const c_void,
+            barrier: u32,
+            eiganalysis_eps: f32,
+            reference_index: *const u32,
+            reference_offset: *const u32,
+            reference_value: *const f32,
+            reference_rows: u32,
+            fixed_index: *const u32,
+            fixed_offset: *const u32,
+            row_count: u32,
+            out: *mut ShellStrainEvalRec,
+        );
+        fn ppf_cpu_shell_strain_scatter(
+            recs: *const ShellStrainEvalRec,
+            faces: u32,
+            force: *mut f32,
+            fixed_value: *mut f32,
+            refused: *mut u32,
+            witness: *mut u32,
+        ) -> u32;
+        fn ppf_cpu_hinge_eval_range(
+            begin: u32,
+            end: u32,
+            x: *const f32,
+            current: *const f32,
+            quad: *const u32,
+            vertex_count: u32,
+            prop: *const c_void,
+            hinge_param: *const c_void,
+            vertex_prop: *const c_void,
+            kind: *const u32,
+            dt: f32,
+            fixed_index: *const u32,
+            fixed_offset: *const u32,
+            row_count: u32,
+            hess_slots: *const u32,
+            has_hess_slots: u32,
+            out: *mut HingeEvalRec,
+        );
+        fn ppf_cpu_hinge_scatter(
+            recs: *const HingeEvalRec,
+            hinges: u32,
+            force: *mut f32,
+            fixed_value: *mut f32,
+            refused: *mut u32,
+            witness: *mut u32,
+        ) -> u32;
+        fn ppf_cpu_tet_elastic_eval_range(
+            begin: u32,
+            end: u32,
+            x: *const f32,
+            current: *const f32,
+            tet: *const u32,
+            vertex_count: u32,
+            inverse_rest: *const c_void,
+            model: *const u32,
+            mu: *const f32,
+            lambda: *const f32,
+            mass: *const f32,
+            deform_damping: *const f32,
+            dt: f32,
+            eigenanalysis_eps: f32,
+            fixed_index: *const u32,
+            fixed_offset: *const u32,
+            row_count: u32,
+            out: *mut TetElasticEvalRec,
+        );
+        fn ppf_cpu_tet_elastic_scatter(
+            recs: *const TetElasticEvalRec,
+            tets: u32,
+            force: *mut f32,
+            fixed_value: *mut f32,
+        ) -> u32;
+        fn ppf_cpu_ftt_eval_range(
+            begin: u32,
+            end: u32,
+            x: *const f32,
+            current: *const f32,
+            tet: *const u32,
+            inverse_rest: *const c_void,
+            model: *const u32,
+            mu: *const f32,
+            lambda: *const f32,
+            mass: *const f32,
+            deform_damping: *const f32,
+            dt: f32,
+            eigenanalysis_eps: f32,
+            fixed_index: *const u32,
+            fixed_offset: *const u32,
+            factor: *mut f32,
+            weight: *mut f32,
+            row_count: u32,
+            out: *mut TetElasticEvalRec,
+        );
+        fn ppf_cpu_ftt_scatter(
+            recs: *const TetElasticEvalRec,
+            tets: u32,
+            force: *mut f32,
+            fixed_value: *mut f32,
+        ) -> u32;
+    }
+
+    #[derive(Default)]
+    struct Scratch {
+        face_recs: Vec<FaceElasticEvalRec>,
+        pressure_recs: Vec<FacePressureEvalRec>,
+        strain_recs: Vec<ShellStrainEvalRec>,
+        hinge_recs: Vec<HingeEvalRec>,
+        tet_recs: Vec<TetElasticEvalRec>,
+    }
+
+    thread_local! {
+        static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+    }
+
+    pub(super) fn par_face_elastic_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !std::env::var_os("PPF_CPU_PAR_FACE_ELASTIC").is_some_and(|v| v == "0"))
+    }
+
+    pub(super) fn par_shell_strain_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !std::env::var_os("PPF_CPU_PAR_SHELL_STRAIN").is_some_and(|v| v == "0"))
+    }
+
+    pub(super) fn par_hinge_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !std::env::var_os("PPF_CPU_PAR_HINGE").is_some_and(|v| v == "0"))
+    }
+
+    pub(super) fn parse_par_tet_elastic(value: Option<&std::ffi::OsStr>) -> bool {
+        !value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    }
+
+    pub(super) fn par_tet_elastic_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| parse_par_tet_elastic(std::env::var_os("PPF_CPU_PAR_TET_ELASTIC").as_deref()))
+    }
+
+    pub(super) const PAR_TET_MIN_COUNT: usize = 256;
+
+    pub(super) unsafe fn try_face_elastic<D: Device>(
+        device: &mut D,
+        _data: &DataSet,
+        eiganalysis_eps: f32,
+        state: &mut SolverState,
+        fixed: &mut FixedCsr<'_>,
+        dt: f32,
+        faces: usize,
+        any_pressure: bool,
+    ) -> bool {
+        if faces < 256 || !par_face_elastic_enabled() || device.info().backend != "host" {
+            return false;
+        }
+        let vertices = state.sizes.vertices;
+        let pat = fixed.pattern();
+        let matrix = fixed.view();
+        let f_len = state.force.len();
+        let v_len = fixed.value_readback().len();
+        let param_len = state.param_face.len();
+        if vertices == 0 || param_len == 0 || pat.offset.len() < matrix.rows as usize + 1 {
+            return false;
+        }
+        let view = |h, bytes| unsafe { device.cpu_host_view(h, 0, bytes).ok().flatten() };
+        let (Some(x), Some(curr), Some(face), Some(ir), Some(prop), Some(param), Some(force), Some(idx), Some(off), Some(val)) = (
+            view(state.eval_x.handle(), 3 * vertices * 4),
+            view(state.positions.handle(), 3 * vertices * 4),
+            view(state.mesh_face.handle(), 3 * faces * 4),
+            view(state.inv_rest2x2.handle(), faces * std::mem::size_of::<Mat2x2f>()),
+            view(state.prop_face.handle(), faces * std::mem::size_of::<FaceProp>()),
+            view(state.param_face.handle(), param_len * std::mem::size_of::<FaceParam>()),
+            view(state.force.handle(), f_len * 4),
+            view(matrix.index, pat.index.len() * 4),
+            view(matrix.offset, pat.offset.len() * 4),
+            view(matrix.value, v_len * 4),
+        ) else {
+            return false;
+        };
+        let x_addr = x.as_ptr() as usize;
+        let curr_addr = curr.as_ptr() as usize;
+        let face_addr = face.as_ptr() as usize;
+        let ir_addr = ir.as_ptr() as usize;
+        let prop_addr = prop.as_ptr() as usize;
+        let param_addr = param.as_ptr() as usize;
+        let idx_addr = idx.as_ptr() as usize;
+        let off_addr = off.as_ptr() as usize;
+        let force_ptr = force.as_ptr().cast::<f32>();
+        let val_ptr = val.as_ptr().cast::<f32>();
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = faces.div_ceil(threads * 4).max(64);
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.face_recs.len() < faces {
+                s.face_recs.resize(faces, FaceElasticEvalRec::default());
+            }
+            if any_pressure && s.pressure_recs.len() < faces {
+                s.pressure_recs.resize(faces, FacePressureEvalRec::default());
+            }
+            if any_pressure {
+                let Scratch { face_recs, pressure_recs, .. } = &mut *s;
+                face_recs[..faces]
+                    .par_chunks_mut(chunk)
+                    .zip(pressure_recs[..faces].par_chunks_mut(chunk))
+                    .enumerate()
+                    .for_each(|(ci, (rc, pc))| {
+                        let begin = (ci * chunk) as u32;
+                        let end = begin + rc.len() as u32;
+                        unsafe {
+                            ppf_cpu_face_elastic_eval_range(
+                                begin,
+                                end,
+                                x_addr as *const f32,
+                                curr_addr as *const f32,
+                                face_addr as *const u32,
+                                vertices as u32,
+                                ir_addr as *const c_void,
+                                prop_addr as *const c_void,
+                                param_addr as *const c_void,
+                                dt,
+                                eiganalysis_eps,
+                                idx_addr as *const u32,
+                                off_addr as *const u32,
+                                matrix.rows,
+                                rc.as_mut_ptr(),
+                                pc.as_mut_ptr(),
+                            );
+                        }
+                    });
+            } else {
+                s.face_recs[..faces]
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(ci, rc)| {
+                        let begin = (ci * chunk) as u32;
+                        let end = begin + rc.len() as u32;
+                        unsafe {
+                            ppf_cpu_face_elastic_eval_range(
+                                begin,
+                                end,
+                                x_addr as *const f32,
+                                curr_addr as *const f32,
+                                face_addr as *const u32,
+                                vertices as u32,
+                                ir_addr as *const c_void,
+                                prop_addr as *const c_void,
+                                param_addr as *const c_void,
+                                dt,
+                                eiganalysis_eps,
+                                idx_addr as *const u32,
+                                off_addr as *const u32,
+                                matrix.rows,
+                                rc.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            );
+                        }
+                    });
+            }
+            let p_ptr = if any_pressure {
+                s.pressure_recs.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            let err = unsafe {
+                ppf_cpu_face_elastic_scatter(
+                    s.face_recs.as_ptr(),
+                    p_ptr,
+                    faces as u32,
+                    force_ptr,
+                    val_ptr,
+                )
+            };
+            err == 0
+        })
+    }
+
+    pub(super) unsafe fn try_shell_strain<D: Device>(
+        device: &mut D,
+        eiganalysis_eps: f32,
+        barrier: u32,
+        state: &mut SolverState,
+        reference: &mut FixedCsr<'_>,
+        fixed: &mut FixedCsr<'_>,
+        faces: usize,
+    ) -> bool {
+        if faces < 256 || !par_shell_strain_enabled() || device.info().backend != "host" {
+            return false;
+        }
+        let vertices = state.sizes.vertices;
+        let rpat = reference.pattern();
+        let fpat = fixed.pattern();
+        let (ridx_h, roff_h, rval_h, rrows) = reference.device_push_refs();
+        let (fidx_h, foff_h, fval_h, frows) = fixed.device_push_refs();
+        let param_len = state.param_face.len();
+        let force_len = state.force.len();
+        let rval_len = reference.value_readback().len();
+        let fval_len = fixed.value_readback().len();
+        if vertices == 0
+            || param_len == 0
+            || rpat.offset.len() < rrows as usize + 1
+            || fpat.offset.len() < frows as usize + 1
+        {
+            return false;
+        }
+        let view = |h, bytes| unsafe { device.cpu_host_view(h, 0, bytes).ok().flatten() };
+        let (
+            Some(x),
+            Some(curr),
+            Some(face),
+            Some(ir),
+            Some(prop),
+            Some(param),
+            Some(ridx),
+            Some(roff),
+            Some(rval),
+            Some(fidx),
+            Some(foff),
+            Some(fval),
+            Some(force),
+            Some(refused),
+            Some(witness),
+        ) = (
+            view(state.eval_x.handle(), 3 * vertices * 4),
+            view(state.positions.handle(), 3 * vertices * 4),
+            view(state.mesh_face.handle(), 3 * faces * 4),
+            view(state.inv_rest2x2.handle(), faces * std::mem::size_of::<Mat2x2f>()),
+            view(state.prop_face.handle(), faces * std::mem::size_of::<FaceProp>()),
+            view(state.param_face.handle(), param_len * std::mem::size_of::<FaceParam>()),
+            view(ridx_h, rpat.index.len() * 4),
+            view(roff_h, rpat.offset.len() * 4),
+            view(rval_h, rval_len * 4),
+            view(fidx_h, fpat.index.len() * 4),
+            view(foff_h, fpat.offset.len() * 4),
+            view(fval_h, fval_len * 4),
+            view(state.force.handle(), force_len * 4),
+            view(state.push.refused.handle(), 4),
+            view(state.push.witness.handle(), 8),
+        ) else {
+            return false;
+        };
+        let x_addr = x.as_ptr() as usize;
+        let curr_addr = curr.as_ptr() as usize;
+        let face_addr = face.as_ptr() as usize;
+        let ir_addr = ir.as_ptr() as usize;
+        let prop_addr = prop.as_ptr() as usize;
+        let param_addr = param.as_ptr() as usize;
+        let ridx_addr = ridx.as_ptr() as usize;
+        let roff_addr = roff.as_ptr() as usize;
+        let rval_addr = rval.as_ptr() as usize;
+        let fidx_addr = fidx.as_ptr() as usize;
+        let foff_addr = foff.as_ptr() as usize;
+        let force_ptr = force.as_ptr().cast::<f32>();
+        let fval_ptr = fval.as_ptr().cast::<f32>();
+        let refused_ptr = refused.as_ptr().cast::<u32>();
+        let witness_ptr = witness.as_ptr().cast::<u32>();
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = faces.div_ceil(threads * 4).max(64);
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.strain_recs.len() < faces {
+                s.strain_recs.resize(faces, ShellStrainEvalRec::default());
+            }
+            s.strain_recs[..faces]
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, rc)| {
+                    let begin = (ci * chunk) as u32;
+                    let end = begin + rc.len() as u32;
+                    unsafe {
+                        ppf_cpu_shell_strain_eval_range(
+                            begin,
+                            end,
+                            x_addr as *const f32,
+                            curr_addr as *const f32,
+                            face_addr as *const u32,
+                            vertices as u32,
+                            ir_addr as *const c_void,
+                            prop_addr as *const c_void,
+                            param_addr as *const c_void,
+                            barrier,
+                            eiganalysis_eps,
+                            ridx_addr as *const u32,
+                            roff_addr as *const u32,
+                            rval_addr as *const f32,
+                            rrows,
+                            fidx_addr as *const u32,
+                            foff_addr as *const u32,
+                            frows,
+                            rc.as_mut_ptr(),
+                        );
+                    }
+                });
+            let err = unsafe {
+                ppf_cpu_shell_strain_scatter(
+                    s.strain_recs.as_ptr(),
+                    faces as u32,
+                    force_ptr,
+                    fval_ptr,
+                    refused_ptr,
+                    witness_ptr,
+                )
+            };
+            err == 0
+        })
+    }
+
+    pub(super) unsafe fn try_shell_bending<D: Device>(
+        device: &mut D,
+        state: &mut SolverState,
+        fixed: &mut FixedCsr<'_>,
+        dt: f32,
+        hinges: usize,
+    ) -> bool {
+        if hinges < 256 || !par_hinge_enabled() || device.info().backend != "host" {
+            return false;
+        }
+        let vertices = state.sizes.vertices;
+        let fpat = fixed.pattern();
+        let (fidx_h, foff_h, fval_h, frows) = fixed.device_push_refs();
+        let param_len = state.param_hinge.len();
+        let force_len = state.force.len();
+        let fval_len = fixed.value_readback().len();
+        let has_hess_slots = state.hinge_hess_slots.len() > 0;
+        if vertices == 0
+            || param_len == 0
+            || state.hinge_kind.len() < hinges
+            || state.prop_hinge.len() < hinges
+            || state.prop_vertex.len() < vertices
+            || fpat.offset.len() < frows as usize + 1
+            || (has_hess_slots && state.hinge_hess_slots.len() < 16 * hinges)
+        {
+            return false;
+        }
+        let view = |h, bytes| unsafe { device.cpu_host_view(h, 0, bytes).ok().flatten() };
+        let hess_slots_addr = if has_hess_slots {
+            match view(state.hinge_hess_slots.handle(), 16 * hinges * 4) {
+                Some(v) => v.as_ptr() as usize,
+                None => return false,
+            }
+        } else {
+            0usize
+        };
+        let (
+            Some(x),
+            Some(curr),
+            Some(quad),
+            Some(prop),
+            Some(param),
+            Some(vprop),
+            Some(kind),
+            Some(fidx),
+            Some(foff),
+            Some(fval),
+            Some(force),
+            Some(refused),
+            Some(witness),
+        ) = (
+            view(state.eval_x.handle(), 3 * vertices * 4),
+            view(state.positions.handle(), 3 * vertices * 4),
+            view(state.hinge.remapped.handle(), 4 * hinges * 4),
+            view(state.prop_hinge.handle(), hinges * std::mem::size_of::<HingeProp>()),
+            view(state.param_hinge.handle(), param_len * std::mem::size_of::<HingeParam>()),
+            view(state.prop_vertex.handle(), vertices * std::mem::size_of::<VertexProp>()),
+            view(state.hinge_kind.handle(), hinges * 4),
+            view(fidx_h, fpat.index.len() * 4),
+            view(foff_h, fpat.offset.len() * 4),
+            view(fval_h, fval_len * 4),
+            view(state.force.handle(), force_len * 4),
+            view(state.push.refused.handle(), 4),
+            view(state.push.witness.handle(), 8),
+        ) else {
+            return false;
+        };
+        let x_addr = x.as_ptr() as usize;
+        let curr_addr = curr.as_ptr() as usize;
+        let quad_addr = quad.as_ptr() as usize;
+        let prop_addr = prop.as_ptr() as usize;
+        let param_addr = param.as_ptr() as usize;
+        let vprop_addr = vprop.as_ptr() as usize;
+        let kind_addr = kind.as_ptr() as usize;
+        let fidx_addr = fidx.as_ptr() as usize;
+        let foff_addr = foff.as_ptr() as usize;
+        let force_ptr = force.as_ptr().cast::<f32>();
+        let fval_ptr = fval.as_ptr().cast::<f32>();
+        let refused_ptr = refused.as_ptr().cast::<u32>();
+        let witness_ptr = witness.as_ptr().cast::<u32>();
+        let has_slots_u32 = u32::from(has_hess_slots);
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = hinges.div_ceil(threads * 4).max(64);
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.hinge_recs.len() < hinges {
+                s.hinge_recs.resize(hinges, HingeEvalRec::default());
+            }
+            s.hinge_recs[..hinges]
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, rc)| {
+                    let begin = (ci * chunk) as u32;
+                    let end = begin + rc.len() as u32;
+                    unsafe {
+                        ppf_cpu_hinge_eval_range(
+                            begin,
+                            end,
+                            x_addr as *const f32,
+                            curr_addr as *const f32,
+                            quad_addr as *const u32,
+                            vertices as u32,
+                            prop_addr as *const c_void,
+                            param_addr as *const c_void,
+                            vprop_addr as *const c_void,
+                            kind_addr as *const u32,
+                            dt,
+                            fidx_addr as *const u32,
+                            foff_addr as *const u32,
+                            frows,
+                            if has_slots_u32 != 0 {
+                                hess_slots_addr as *const u32
+                            } else {
+                                std::ptr::null()
+                            },
+                            has_slots_u32,
+                            rc.as_mut_ptr(),
+                        );
+                    }
+                });
+            let err = unsafe {
+                ppf_cpu_hinge_scatter(
+                    s.hinge_recs.as_ptr(),
+                    hinges as u32,
+                    force_ptr,
+                    fval_ptr,
+                    refused_ptr,
+                    witness_ptr,
+                )
+            };
+            err == 0
+        })
+    }
+
+    pub(super) unsafe fn try_tet_elastic<D: Device>(
+        device: &mut D,
+        eiganalysis_eps: f32,
+        state: &mut SolverState,
+        fixed: &mut FixedCsr<'_>,
+        dt: f32,
+        tets: usize,
+        override_enable: Option<bool>,
+    ) -> bool {
+        let enabled = override_enable.unwrap_or_else(par_tet_elastic_enabled);
+        if tets < PAR_TET_MIN_COUNT || !enabled || device.info().backend != "host" {
+            return false;
+        }
+        let vertices = state.sizes.vertices;
+        let fpat = fixed.pattern();
+        let (fidx_h, foff_h, fval_h, frows) = fixed.device_push_refs();
+        let force_len = state.force.len();
+        let fval_len = fixed.value_readback().len();
+        if vertices == 0
+            || state.mesh_tet.len() < 4 * tets
+            || state.inv_rest3x3.len() < 9 * tets
+            || state.tet.model.len() < tets
+            || state.tet.mu.len() < tets
+            || state.tet.lambda.len() < tets
+            || state.tet.mass.len() < tets
+            || state.tet.damping.len() < tets
+            || state.eval_x.len() < 3 * vertices
+            || state.positions.len() < 3 * vertices
+            || force_len < 3 * vertices
+            || fpat.offset.len() < frows as usize + 1
+        {
+            return false;
+        }
+        let view = |h, bytes| unsafe { device.cpu_host_view(h, 0, bytes).ok().flatten() };
+        let (
+            Some(x),
+            Some(curr),
+            Some(tet),
+            Some(ir),
+            Some(model),
+            Some(mu),
+            Some(lambda),
+            Some(mass),
+            Some(damping),
+            Some(fidx),
+            Some(foff),
+            Some(fval),
+            Some(force),
+        ) = (
+            view(state.eval_x.handle(), 3 * vertices * 4),
+            view(state.positions.handle(), 3 * vertices * 4),
+            view(state.mesh_tet.handle(), 4 * tets * 4),
+            view(state.inv_rest3x3.handle(), 9 * tets * 4),
+            view(state.tet.model.handle(), tets * 4),
+            view(state.tet.mu.handle(), tets * 4),
+            view(state.tet.lambda.handle(), tets * 4),
+            view(state.tet.mass.handle(), tets * 4),
+            view(state.tet.damping.handle(), tets * 4),
+            view(fidx_h, fpat.index.len() * 4),
+            view(foff_h, fpat.offset.len() * 4),
+            view(fval_h, fval_len * 4),
+            view(state.force.handle(), force_len * 4),
+        ) else {
+            return false;
+        };
+        let x_addr = x.as_ptr() as usize;
+        let curr_addr = curr.as_ptr() as usize;
+        let tet_addr = tet.as_ptr() as usize;
+        let ir_addr = ir.as_ptr() as usize;
+        let model_addr = model.as_ptr() as usize;
+        let mu_addr = mu.as_ptr() as usize;
+        let lambda_addr = lambda.as_ptr() as usize;
+        let mass_addr = mass.as_ptr() as usize;
+        let damping_addr = damping.as_ptr() as usize;
+        let fidx_addr = fidx.as_ptr() as usize;
+        let foff_addr = foff.as_ptr() as usize;
+        let force_ptr = force.as_ptr().cast::<f32>();
+        let fval_ptr = fval.as_ptr().cast::<f32>();
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = tets.div_ceil(threads * 4).max(64);
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.tet_recs.len() < tets {
+                s.tet_recs.resize(tets, TetElasticEvalRec::default());
+            }
+            s.tet_recs[..tets]
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, rc)| {
+                    let begin = (ci * chunk) as u32;
+                    let end = begin + rc.len() as u32;
+                    unsafe {
+                        ppf_cpu_tet_elastic_eval_range(
+                            begin,
+                            end,
+                            x_addr as *const f32,
+                            curr_addr as *const f32,
+                            tet_addr as *const u32,
+                            vertices as u32,
+                            ir_addr as *const c_void,
+                            model_addr as *const u32,
+                            mu_addr as *const f32,
+                            lambda_addr as *const f32,
+                            mass_addr as *const f32,
+                            damping_addr as *const f32,
+                            dt,
+                            eiganalysis_eps,
+                            fidx_addr as *const u32,
+                            foff_addr as *const u32,
+                            frows,
+                            rc.as_mut_ptr(),
+                        );
+                    }
+                });
+            let err = unsafe {
+                ppf_cpu_tet_elastic_scatter(
+                    s.tet_recs.as_ptr(),
+                    tets as u32,
+                    force_ptr,
+                    fval_ptr,
+                )
+            };
+            err == 0
+        })
+    }
+
+    pub(super) unsafe fn try_ftt_embed<D: Device>(
+        device: &mut D,
+        eiganalysis_eps: f32,
+        state: &mut SolverState,
+        fixed: &mut FixedCsr<'_>,
+        dt: f32,
+        tets: usize,
+        override_enable: Option<bool>,
+    ) -> bool {
+        let enabled = override_enable.unwrap_or_else(par_tet_elastic_enabled);
+        if tets < PAR_TET_MIN_COUNT || !enabled || device.info().backend != "host" {
+            return false;
+        }
+        let vertices = state.sizes.vertices;
+        let fpat = fixed.pattern();
+        let (fidx_h, foff_h, fval_h, frows) = fixed.device_push_refs();
+        let (factor_h, weight_h, _fault_h) = state.factor_tet.cache_handles();
+        let force_len = state.force.len();
+        let fval_len = fixed.value_readback().len();
+        if vertices == 0
+            || state.mesh_tet.len() < 4 * tets
+            || state.inv_rest3x3.len() < 9 * tets
+            || state.tet.model.len() < tets
+            || state.tet.mu.len() < tets
+            || state.tet.lambda.len() < tets
+            || state.tet.mass.len() < tets
+            || state.tet.damping.len() < tets
+            || state.eval_x.len() < 3 * vertices
+            || state.positions.len() < 3 * vertices
+            || force_len < 3 * vertices
+            || (factor_h.size as usize) < 81 * tets
+            || (weight_h.size as usize) < 9 * tets
+            || fpat.offset.len() < frows as usize + 1
+        {
+            return false;
+        }
+        let view = |h, bytes| unsafe { device.cpu_host_view(h, 0, bytes).ok().flatten() };
+        let (
+            Some(x),
+            Some(curr),
+            Some(tet),
+            Some(ir),
+            Some(model),
+            Some(mu),
+            Some(lambda),
+            Some(mass),
+            Some(damping),
+            Some(fidx),
+            Some(foff),
+            Some(factor),
+            Some(weight),
+            Some(fval),
+            Some(force),
+        ) = (
+            view(state.eval_x.handle(), 3 * vertices * 4),
+            view(state.positions.handle(), 3 * vertices * 4),
+            view(state.mesh_tet.handle(), 4 * tets * 4),
+            view(state.inv_rest3x3.handle(), 9 * tets * 4),
+            view(state.tet.model.handle(), tets * 4),
+            view(state.tet.mu.handle(), tets * 4),
+            view(state.tet.lambda.handle(), tets * 4),
+            view(state.tet.mass.handle(), tets * 4),
+            view(state.tet.damping.handle(), tets * 4),
+            view(fidx_h, fpat.index.len() * 4),
+            view(foff_h, fpat.offset.len() * 4),
+            view(factor_h, 81 * tets * 4),
+            view(weight_h, 9 * tets * 4),
+            view(fval_h, fval_len * 4),
+            view(state.force.handle(), force_len * 4),
+        ) else {
+            return false;
+        };
+        let x_addr = x.as_ptr() as usize;
+        let curr_addr = curr.as_ptr() as usize;
+        let tet_addr = tet.as_ptr() as usize;
+        let ir_addr = ir.as_ptr() as usize;
+        let model_addr = model.as_ptr() as usize;
+        let mu_addr = mu.as_ptr() as usize;
+        let lambda_addr = lambda.as_ptr() as usize;
+        let mass_addr = mass.as_ptr() as usize;
+        let damping_addr = damping.as_ptr() as usize;
+        let fidx_addr = fidx.as_ptr() as usize;
+        let foff_addr = foff.as_ptr() as usize;
+        let factor_addr = factor.as_ptr() as usize;
+        let weight_addr = weight.as_ptr() as usize;
+        let force_ptr = force.as_ptr().cast::<f32>();
+        let fval_ptr = fval.as_ptr().cast::<f32>();
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = tets.div_ceil(threads * 4).max(64);
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            if s.tet_recs.len() < tets {
+                s.tet_recs.resize(tets, TetElasticEvalRec::default());
+            }
+            s.tet_recs[..tets]
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, rc)| {
+                    let begin = (ci * chunk) as u32;
+                    let end = begin + rc.len() as u32;
+                    unsafe {
+                        ppf_cpu_ftt_eval_range(
+                            begin,
+                            end,
+                            x_addr as *const f32,
+                            curr_addr as *const f32,
+                            tet_addr as *const u32,
+                            ir_addr as *const c_void,
+                            model_addr as *const u32,
+                            mu_addr as *const f32,
+                            lambda_addr as *const f32,
+                            mass_addr as *const f32,
+                            damping_addr as *const f32,
+                            dt,
+                            eiganalysis_eps,
+                            fidx_addr as *const u32,
+                            foff_addr as *const u32,
+                            factor_addr as *mut f32,
+                            weight_addr as *mut f32,
+                            frows,
+                            rc.as_mut_ptr(),
+                        );
+                    }
+                });
+            let err = unsafe {
+                ppf_cpu_ftt_scatter(
+                    s.tet_recs.as_ptr(),
+                    tets as u32,
+                    force_ptr,
+                    fval_ptr,
+                )
+            };
+            err == 0
+        })
+    }
+}
+
 /// A0 of the assembly: inertia, the aerodynamic term, the pull springs, the
 /// isotropic drag and the `fix-xz` drag, per free vertex.
 ///
@@ -377,6 +1322,20 @@ pub unsafe fn tet_elastic<D: Device>(
     // WHAT IT BUYS: `trapped` falls from 114.98 s to 106.48 and
     // `matrix_assembly` from 11,057 ms to 3,654.
     if state.factor_tet.active() {
+        #[cfg(feature = "cpu")]
+        if unsafe {
+            cpu_par_assemble::try_ftt_embed(
+                device,
+                eiganalysis_eps,
+                state,
+                fixed,
+                dt,
+                tets,
+                None,
+            )
+        } {
+            return Ok(());
+        }
         let (index,offset,value,row_count)=fixed.device_push_refs();
         let (factor,weight,fault)=state.factor_tet.cache_handles();
         let args=FttEmbedArgs{x:state.eval_x.handle(),current:state.positions.handle(),tet:state.mesh_tet.handle(),
@@ -388,6 +1347,20 @@ pub unsafe fn tet_elastic<D: Device>(
         return Ok(());
     }
     if std::env::var_os("PPF_TET_SPLIT").is_none() {
+        #[cfg(feature = "cpu")]
+        if unsafe {
+            cpu_par_assemble::try_tet_elastic(
+                device,
+                eiganalysis_eps,
+                state,
+                fixed,
+                dt,
+                tets,
+                None,
+            )
+        } {
+            return Ok(());
+        }
         let (index, offset, value, row_count) = fixed.device_push_refs();
         let embed_args = TetElasticEmbedArgs {
             x: state.eval_x.handle(),
@@ -810,6 +1783,7 @@ pub unsafe fn shell_membrane<D: Device>(
     // contiguous arrays.
     let f = &mut state.face;
     f.active.clear();
+    let mut any_pressure = false;
     // NO MATERIAL SEEDING, AND NO SIX STAGED ARRAYS. The dispatch below is
     // `FaceElasticEmbedFromRecordsArgs` and reads the face's own `FaceProp` and
     // `FaceParam` off the device, so a host gather would fill arrays nothing
@@ -845,6 +1819,9 @@ pub unsafe fn shell_membrane<D: Device>(
         if !stiff && !inflated {
             continue;
         }
+        if inflated {
+            any_pressure = true;
+        }
         for k in 0..3 {
             if mesh[index][k] as usize >= state.sizes.vertices {
                 return Err(Fatal::device_assert(format!(
@@ -865,6 +1842,25 @@ pub unsafe fn shell_membrane<D: Device>(
     }
 
     let count = faces as u32;
+    #[cfg(feature = "cpu")]
+    {
+        if unsafe {
+            cpu_par_assemble::try_face_elastic(
+                device,
+                data,
+                eiganalysis_eps,
+                state,
+                fixed,
+                dt,
+                faces,
+                any_pressure,
+            )
+        } {
+            return Ok(());
+        }
+    }
+    #[cfg(not(feature = "cpu"))]
+    let _ = any_pressure;
 
     // NO MATERIAL UPLOAD. The dispatch below reads `FaceProp` and `FaceParam`
     // off the device, in the face's own thread, so the six arrays a host gather
@@ -1178,6 +2174,12 @@ pub unsafe fn shell_bending<D: Device>(
     // changes neither array's accumulation sequence, and a hinge outside the
     // gate is skipped exactly as the scatter and the push each skipped it.
     FixedCsr::seed_push_staging(device, &mut state.push)?;
+    #[cfg(feature = "cpu")]
+    {
+        if unsafe { cpu_par_assemble::try_shell_bending(device, state, fixed, dt, hinges) } {
+            return fixed.report_refusals(device, &mut state.push, "shell hinge");
+        }
+    }
     let (fixed_index, fixed_offset, fixed_value, row_count) = fixed.device_push_refs();
     let embed_args = ShellBendEmbedArgs {
         x: state.eval_x.handle(),
@@ -1795,6 +2797,22 @@ pub unsafe fn shell_strain<D: Device>(
     // and the push WRITES the live one. Both triples come from their own
     // `device_push_refs`, so neither can drift from the matrix it belongs to.
     FixedCsr::seed_push_staging(device, &mut state.push)?;
+    #[cfg(feature = "cpu")]
+    {
+        if unsafe {
+            cpu_par_assemble::try_shell_strain(
+                device,
+                eiganalysis_eps,
+                barrier,
+                state,
+                reference,
+                fixed,
+                faces,
+            )
+        } {
+            return fixed.report_refusals(device, &mut state.push, "shell strain limit");
+        }
+    }
     let (reference_index, reference_offset, reference_value, reference_rows) =
         reference.device_push_refs();
     let (fixed_index, fixed_offset, fixed_value, row_count) = fixed.device_push_refs();
@@ -8155,6 +9173,372 @@ mod tests {
                      {measured}, over a largest entry of {scale}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn par_tet_elastic_flag_defaults_on_with_escape_hatch() {
+        use std::ffi::OsStr;
+        assert!(cpu_par_assemble::parse_par_tet_elastic(None));
+        assert!(cpu_par_assemble::parse_par_tet_elastic(Some(OsStr::new("1"))));
+        assert!(!cpu_par_assemble::parse_par_tet_elastic(Some(OsStr::new("0"))));
+        assert!(!cpu_par_assemble::parse_par_tet_elastic(Some(OsStr::new("off"))));
+        assert!(!cpu_par_assemble::parse_par_tet_elastic(Some(OsStr::new("OFF"))));
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn par_tet_elastic_matches_serial_bitwise_across_models_and_damping() {
+        let n_tets = 300usize;
+        let n_verts = n_tets + 3;
+        let tets: Vec<Vec4u> = (0..n_tets)
+            .map(|i| Vec4u::new(i as u32, (i + 1) as u32, (i + 2) as u32, (i + 3) as u32))
+            .collect();
+        let mut scene = TestScene::new(n_verts).with_tets(&tets);
+        for v in 0..n_verts {
+            let vf = v as f32;
+            let x = (vf * 0.37) + 0.11 * (vf * 1.3).sin();
+            let y = 0.7 * (vf * 0.91).cos() + 0.05 * (v % 5) as f32;
+            let z = 0.6 * (vf * 0.53).sin() + 0.25 * (v % 3) as f32;
+            scene.place(v, x, y, z);
+        }
+        let materials = [
+            TetParam { model: Model::Arap, mu: 1200.0, lambda: 400.0, deform_damping: 0.002, ..TetParam::default() },
+            TetParam { model: Model::StVK, mu: 900.0, lambda: 650.0, deform_damping: 0.0, ..TetParam::default() },
+            TetParam { model: Model::SNHk, mu: 1500.0, lambda: 800.0, deform_damping: 0.001, ..TetParam::default() },
+            TetParam { model: Model::Arap, mu: 0.0, lambda: 0.0, deform_damping: 0.0, ..TetParam::default() },
+        ];
+        scene.data.param_arrays.tet = CVec::from(&materials[..]);
+        let inv_rest: Vec<crate::data::Mat3x3f> = (0..n_tets)
+            .map(|i| {
+                let s = 1.0 + 0.03 * ((i % 7) as f32);
+                let mut m = crate::data::Mat3x3f::identity();
+                m[(0, 0)] = s;
+                m[(1, 1)] = 1.0 / s;
+                m[(2, 2)] = 1.02;
+                m
+            })
+            .collect();
+        scene.data.inv_rest3x3 = CVec::from(&inv_rest[..]);
+        {
+            let props = scene.data.prop.tet.as_mut_slice();
+            for (i, p) in props.iter_mut().enumerate() {
+                p.param_index = (i % materials.len()) as u32;
+                p.mass = 0.1 + 0.01 * ((i % 11) as f32);
+                p.volume = 0.12 + 0.005 * ((i % 9) as f32);
+                if i % 29 == 0 {
+                    p.fixed = true;
+                }
+            }
+        }
+        // Build a compact upper-triangular fixed CSR pattern covering all tet pairs.
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); n_verts];
+        for t in &tets {
+            for a in 0..4 {
+                for b in 0..4 {
+                    let r = t[a];
+                    let c = t[b];
+                    if r <= c {
+                        rows[r as usize].push(c);
+                    }
+                }
+            }
+        }
+        let mut transpose: Vec<Vec<Vec2u>> = vec![Vec::new(); n_verts];
+        let mut slot = 0u32;
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.sort_unstable();
+            row.dedup();
+            for &j in row.iter() {
+                if i as u32 != j {
+                    transpose[j as usize].push(Vec2u::new(i as u32, slot));
+                }
+                slot += 1;
+            }
+        }
+        scene.data.fixed_index_table = CVecVec::from(&rows[..]);
+        scene.data.transpose_table = CVecVec::from(&transpose[..]);
+
+        let mut curr = vec![0.0f32; 3 * n_verts];
+        let mut eval = vec![0.0f32; 3 * n_verts];
+        for v in 0..n_verts {
+            let vf = v as f32;
+            curr[3 * v] = vf * 0.35;
+            curr[3 * v + 1] = 0.65 * (vf * 0.91).cos() + 0.04 * (v % 5) as f32;
+            curr[3 * v + 2] = 0.55 * (vf * 0.53).sin() + 0.22 * (v % 3) as f32;
+            eval[3 * v] = curr[3 * v] + 0.07 * (vf * 0.29).sin();
+            eval[3 * v + 1] = curr[3 * v + 1] + 0.05 * (vf * 0.41).cos();
+            eval[3 * v + 2] = curr[3 * v + 2] - 0.06 * (vf * 0.17).sin();
+        }
+        let dt = 0.005f32;
+
+        let run_one = |parallel: bool| -> (Vec<f32>, Vec<f32>) {
+            let mut state = SolverState::default();
+            let mut device = host_device();
+            unsafe {
+                state.allocate(&mut device, &scene.data).expect("alloc");
+                state.positions.seed(&mut device, &curr).expect("curr");
+                state.eval_x.seed(&mut device, &eval).expect("eval");
+                clear_force(&mut device, &mut state);
+                let mut fixed = FixedCsr::adopt_from_dataset(
+                    &mut device,
+                    state.fixed_pattern_refs(),
+                    &scene.data,
+                    Default::default(),
+                )
+                .expect("csr");
+                let count = n_tets as u32;
+                let material_args = TetMaterialFromRecordsArgs {
+                    prop: state.prop_tet.handle(),
+                    tet_param: state.param_tet.handle(),
+                    model: state.tet.model.handle(),
+                    mu: state.tet.mu.handle(),
+                    lambda: state.tet.lambda.handle(),
+                    mass: state.tet.mass.handle(),
+                    damping: state.tet.damping.handle(),
+                    count,
+                    seam_arena_count: 0,
+                };
+                device.launch("assemble.tet.material", &material_args, count).expect("mat");
+                if parallel {
+                    assert!(
+                        cpu_par_assemble::try_tet_elastic(
+                            &mut device,
+                            EPS,
+                            &mut state,
+                            &mut fixed,
+                            dt,
+                            n_tets,
+                            Some(true),
+                        ),
+                        "parallel tet_elastic must handle valid >=256 tet mesh"
+                    );
+                } else {
+                    let (idx, off, val, rows) = fixed.device_push_refs();
+                    let embed_args = TetElasticEmbedArgs {
+                        x: state.eval_x.handle(),
+                        current: state.positions.handle(),
+                        tet: state.mesh_tet.handle(),
+                        vertex_count: n_verts as u32,
+                        tet_vertex: state.mesh_tet.handle(),
+                        inverse_rest: state.inv_rest3x3.handle(),
+                        model: state.tet.model.handle(),
+                        mu: state.tet.mu.handle(),
+                        lambda: state.tet.lambda.handle(),
+                        mass: state.tet.mass.handle(),
+                        deform_damping: state.tet.damping.handle(),
+                        dt,
+                        eigenanalysis_eps: EPS,
+                        force: state.force.handle(),
+                        index: idx,
+                        offset: off,
+                        value: val,
+                        row_count: rows,
+                        count,
+                        seam_arena_count: 0,
+                    };
+                    device.launch("assemble.tet.elastic_embed", &embed_args, count).expect("serial");
+                }
+                fixed.download(&mut device).expect("dl csr");
+                (force_of(&mut device, &mut state), fixed.value_readback().host().to_vec())
+            }
+        };
+
+        let (f_par, h_par) = run_one(true);
+        let (f_ser, h_ser) = run_one(false);
+        assert_eq!(f_par.len(), f_ser.len());
+        assert_eq!(h_par.len(), h_ser.len());
+        assert!(f_par.iter().any(|v| *v != 0.0), "force must be non-zero");
+        assert!(h_par.iter().any(|v| *v != 0.0), "hessian must be non-zero");
+        for (i, (a, b)) in f_par.iter().zip(&f_ser).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "force[{i}] par={a} ser={b}");
+        }
+        for (i, (a, b)) in h_par.iter().zip(&h_ser).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "hess[{i}] par={a} ser={b}");
+        }
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn par_ftt_embed_matches_serial_bitwise_across_models_and_damping() {
+        let n_tets = 300usize;
+        let n_verts = n_tets + 3;
+        let tets: Vec<Vec4u> = (0..n_tets)
+            .map(|i| Vec4u::new(i as u32, (i + 1) as u32, (i + 2) as u32, (i + 3) as u32))
+            .collect();
+        let mut scene = TestScene::new(n_verts).with_tets(&tets);
+        for v in 0..n_verts {
+            let vf = v as f32;
+            scene.place(
+                v,
+                (vf * 0.37) + 0.11 * (vf * 1.3).sin(),
+                0.7 * (vf * 0.91).cos() + 0.05 * (v % 5) as f32,
+                0.6 * (vf * 0.53).sin() + 0.25 * (v % 3) as f32,
+            );
+        }
+        let materials = [
+            TetParam { model: Model::Arap, mu: 1200.0, lambda: 400.0, deform_damping: 0.002, ..TetParam::default() },
+            TetParam { model: Model::StVK, mu: 900.0, lambda: 650.0, deform_damping: 0.0, ..TetParam::default() },
+            TetParam { model: Model::SNHk, mu: 1500.0, lambda: 800.0, deform_damping: 0.001, ..TetParam::default() },
+            TetParam { model: Model::Arap, mu: 0.0, lambda: 0.0, deform_damping: 0.0, ..TetParam::default() },
+        ];
+        scene.data.param_arrays.tet = CVec::from(&materials[..]);
+        let inv_rest: Vec<crate::data::Mat3x3f> = (0..n_tets)
+            .map(|i| {
+                let s = 1.0 + 0.03 * ((i % 7) as f32);
+                let mut m = crate::data::Mat3x3f::identity();
+                m[(0, 0)] = s;
+                m[(1, 1)] = 1.0 / s;
+                m[(2, 2)] = 1.02;
+                m
+            })
+            .collect();
+        scene.data.inv_rest3x3 = CVec::from(&inv_rest[..]);
+        {
+            let props = scene.data.prop.tet.as_mut_slice();
+            for (i, p) in props.iter_mut().enumerate() {
+                p.param_index = (i % materials.len()) as u32;
+                p.mass = 0.1 + 0.01 * ((i % 11) as f32);
+                p.volume = 0.12 + 0.005 * ((i % 9) as f32);
+                if i % 29 == 0 {
+                    p.fixed = true;
+                }
+            }
+        }
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); n_verts];
+        for t in &tets {
+            for a in 0..4 {
+                for b in 0..4 {
+                    if t[a] <= t[b] {
+                        rows[t[a] as usize].push(t[b]);
+                    }
+                }
+            }
+        }
+        let mut transpose: Vec<Vec<Vec2u>> = vec![Vec::new(); n_verts];
+        let mut slot = 0u32;
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.sort_unstable();
+            row.dedup();
+            for &j in row.iter() {
+                if i as u32 != j {
+                    transpose[j as usize].push(Vec2u::new(i as u32, slot));
+                }
+                slot += 1;
+            }
+        }
+        scene.data.fixed_index_table = CVecVec::from(&rows[..]);
+        scene.data.transpose_table = CVecVec::from(&transpose[..]);
+        let mut curr = vec![0.0f32; 3 * n_verts];
+        let mut eval = vec![0.0f32; 3 * n_verts];
+        for v in 0..n_verts {
+            let vf = v as f32;
+            curr[3 * v] = vf * 0.35;
+            curr[3 * v + 1] = 0.65 * (vf * 0.91).cos() + 0.04 * (v % 5) as f32;
+            curr[3 * v + 2] = 0.55 * (vf * 0.53).sin() + 0.22 * (v % 3) as f32;
+            eval[3 * v] = curr[3 * v] + 0.07 * (vf * 0.29).sin();
+            eval[3 * v + 1] = curr[3 * v + 1] + 0.05 * (vf * 0.41).cos();
+            eval[3 * v + 2] = curr[3 * v + 2] - 0.06 * (vf * 0.17).sin();
+        }
+        let dt = 0.005f32;
+
+        let run_one = |parallel: bool| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let mut state = SolverState::default();
+            let mut device = host_device();
+            unsafe {
+                state.allocate(&mut device, &scene.data).expect("alloc");
+                state.positions.seed(&mut device, &curr).expect("curr");
+                state.eval_x.seed(&mut device, &eval).expect("eval");
+                clear_force(&mut device, &mut state);
+                let mut fixed = FixedCsr::adopt_from_dataset(
+                    &mut device,
+                    state.fixed_pattern_refs(),
+                    &scene.data,
+                    Default::default(),
+                )
+                .expect("csr");
+                let count = n_tets as u32;
+                let material_args = TetMaterialFromRecordsArgs {
+                    prop: state.prop_tet.handle(),
+                    tet_param: state.param_tet.handle(),
+                    model: state.tet.model.handle(),
+                    mu: state.tet.mu.handle(),
+                    lambda: state.tet.lambda.handle(),
+                    mass: state.tet.mass.handle(),
+                    damping: state.tet.damping.handle(),
+                    count,
+                    seam_arena_count: 0,
+                };
+                device.launch("assemble.tet.material", &material_args, count).expect("mat");
+                if parallel {
+                    assert!(
+                        cpu_par_assemble::try_ftt_embed(
+                            &mut device,
+                            EPS,
+                            &mut state,
+                            &mut fixed,
+                            dt,
+                            n_tets,
+                            Some(true),
+                        ),
+                        "parallel ftt_embed must handle valid >=256 tet mesh"
+                    );
+                } else {
+                    let (index, offset, value, row_count) = fixed.device_push_refs();
+                    let (factor, weight, fault) = state.factor_tet.cache_handles();
+                    let args = FttEmbedArgs {
+                        x: state.eval_x.handle(),
+                        current: state.positions.handle(),
+                        tet: state.mesh_tet.handle(),
+                        inverse_rest: state.inv_rest3x3.handle(),
+                        model: state.tet.model.handle(),
+                        mu: state.tet.mu.handle(),
+                        lambda: state.tet.lambda.handle(),
+                        mass: state.tet.mass.handle(),
+                        damping: state.tet.damping.handle(),
+                        dt,
+                        eigenanalysis_eps: EPS,
+                        force: state.force.handle(),
+                        index,
+                        offset,
+                        value,
+                        factor,
+                        weight,
+                        fault,
+                        row_count,
+                        extent: count,
+                        count,
+                        seam_arena_count: 0,
+                    };
+                    device.launch("assemble.tet.frozen_physical_factor", &args, count).expect("serial");
+                }
+                fixed.download(&mut device).expect("dl csr");
+                let (factor_h, weight_h, _fault_h) = state.factor_tet.cache_handles();
+                let mut fac = vec![0.0f32; 81 * n_tets];
+                let mut wt = vec![0.0f32; 9 * n_tets];
+                device.read(factor_h, 0, std::slice::from_raw_parts_mut(fac.as_mut_ptr().cast::<u8>(), fac.len() * 4)).expect("fac");
+                device.read(weight_h, 0, std::slice::from_raw_parts_mut(wt.as_mut_ptr().cast::<u8>(), wt.len() * 4)).expect("wt");
+                (force_of(&mut device, &mut state), fixed.value_readback().host().to_vec(), fac, wt)
+            }
+        };
+
+        let (f_par, h_par, fac_par, wt_par) = run_one(true);
+        let (f_ser, h_ser, fac_ser, wt_ser) = run_one(false);
+        assert!(f_par.iter().any(|v| *v != 0.0), "force must be non-zero");
+        assert!(fac_par.iter().any(|v| *v != 0.0), "factor must be non-zero");
+        assert!(wt_par.iter().any(|v| *v != 0.0), "weight must be non-zero");
+        for (i, (a, b)) in f_par.iter().zip(&f_ser).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "ftt force[{i}] par={a} ser={b}");
+        }
+        for (i, (a, b)) in h_par.iter().zip(&h_ser).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "ftt hess[{i}] par={a} ser={b}");
+        }
+        for (i, (a, b)) in fac_par.iter().zip(&fac_ser).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "ftt factor[{i}] par={a} ser={b}");
+        }
+        for (i, (a, b)) in wt_par.iter().zip(&wt_ser).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "ftt weight[{i}] par={a} ser={b}");
         }
     }
 }

@@ -96,9 +96,10 @@ fn affine_prefix_commits_actual_device_pose_and_clock() {
     super::step::PRIVATE_TEST_AFFINE_C2_REJECT.with(|armed| armed.set(true));
     super::step::PRIVATE_TEST_AFFINE_MESH_CUT.with(|armed| armed.set(Some(0.5)));
     let refused = unsafe { super::advance_host_kinematics(0, 16, false, Some(plan), Some(&pins)) }.unwrap();
-    let super::HostAdvanceOutcome::KinematicsShortened { actual_h, continuation } = refused else {
+    let super::HostAdvanceOutcome::KinematicsShortened { actual_h, continuation, source } = refused else {
         panic!("clipped moving hard row must trigger the original rollback");
     };
+    assert_eq!(source, "affine_c2");
     assert!(actual_h > 0.0 && actual_h < param.dt);
     assert_ne!(continuation, 0);
     assert_eq!(param.time, start);
@@ -116,9 +117,10 @@ fn affine_prefix_commits_actual_device_pose_and_clock() {
     super::step::PRIVATE_TEST_AFFINE_CLIPPED_ENABLED.with(|value| value.set(Some(false)));
     super::step::PRIVATE_TEST_AFFINE_MESH_CUT.with(|armed| armed.set(Some(1.0 - 1.0e-10)));
     let fallback = unsafe { super::advance_host_kinematics(0, 16, false, Some(plan), Some(&pins)) }.unwrap();
-    let super::HostAdvanceOutcome::KinematicsShortened { actual_h, continuation } = fallback else {
+    let super::HostAdvanceOutcome::KinematicsShortened { actual_h, continuation, source } = fallback else {
         panic!("clipped option is off, A must restore and resample");
     };
+    assert_eq!(source, "affine_b31");
     assert!(actual_h > 0.0 && actual_h < param.dt);
     assert_eq!(param.time, start);
     assert_eq!(param.prev_dt, prior_dt);

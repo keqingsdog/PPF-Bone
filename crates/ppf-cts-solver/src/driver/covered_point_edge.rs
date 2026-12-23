@@ -6,6 +6,17 @@ pub(crate) fn requested() -> bool {
     *ENABLED.get_or_init(|| std::env::var("PPF_CCD_SKIP_COVERED_POINT_EDGE").as_deref() == Ok("1"))
 }
 
+pub(crate) fn parse_cuda_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.map_or(true, |v| v == "1")
+}
+
+pub(crate) fn cuda_requested() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_cuda_requested(std::env::var_os("PPF_CUDA_CCD_SKIP_COVERED_POINT_EDGE").as_deref())
+    })
+}
+
 pub(crate) fn trace() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -87,5 +98,14 @@ mod tests {
         assert!(!covers_every_edge(EDGES, FACES, 3, &[0, 1, 0], &[0, 1, 2, 3]));
         assert!(!covers_every_edge(&[0, 3], FACES, 4, &[0], &[0, 1]));
         assert!(!covers_every_edge(&[0, 1], &[0, 1, 3], 3, &[0], &[0, 1]));
+    }
+
+    #[test]
+    fn cuda_default_on_with_escape_hatch() {
+        use std::ffi::OsStr;
+        assert!(parse_cuda_requested(None));
+        assert!(parse_cuda_requested(Some(OsStr::new("1"))));
+        assert!(!parse_cuda_requested(Some(OsStr::new("0"))));
+        assert!(!parse_cuda_requested(Some(OsStr::new("off"))));
     }
 }

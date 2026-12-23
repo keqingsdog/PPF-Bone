@@ -1,9 +1,41 @@
 //! Optional owned-CPU frame publisher. No simulation/GPU references cross threads.
-use std::{io::Write, path::{Path,PathBuf}, sync::{Arc,Mutex,Condvar,mpsc::{self,SyncSender}}, thread::{self,JoinHandle}};
+use std::{io::Write, path::{Path,PathBuf}, sync::{Arc,Mutex,Condvar,LazyLock,mpsc::{self,SyncSender}}, thread::{self,JoinHandle}, time::Duration};
 const BYTE_LIMIT:usize=64*1024*1024;
+type DrainHandle = (SyncSender<Message>, Shared);
+static ACTIVE_DRAIN: LazyLock<Mutex<Option<DrainHandle>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Best-effort drain called before `process::exit(1)` so already-accepted
+/// frames queued on the background writer finish atomic commit.
+pub(crate) fn barrier_best_effort() {
+    let handle = ACTIVE_DRAIN.lock().ok().and_then(|g| g.clone());
+    let Some((tx, shared)) = handle else { return; };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if tx.send(Message::Barrier(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(10));
+    }
+    let err = shared.0.lock().ok().and_then(|s| s.error.clone());
+    if let Some(err) = err {
+        eprintln!("### frame publisher error during fatal drain: {err}");
+    }
+}
+#[cfg(neutral_driver)]
+pub(crate) struct RigidPoseJob {
+    pub meta: Arc<crate::driver::pose_output::ImmutablePoseMeta>,
+    pub scene_uuid: String,
+    pub scene_inputs_sha256: String,
+    pub bindings: Vec<crate::pose_output::Binding>,
+    pub t_frame: f64,
+    pub t_prev: f64,
+    pub t_curr: f64,
+    pub pose_accepted_steps: u64,
+    pub world_scaling: f32,
+}
 pub(crate) struct FramePacket {
     pub frame:i32, pub vertices:Vec<u8>, pub statistics:Option<Vec<u8>>,
-    pub rigid_pose:Option<Vec<u8>>, pub fem_pose:Option<Vec<u8>>, pub display_pins:Option<Vec<u8>>,
+    pub rigid_pose:Option<Vec<u8>>,
+    #[cfg(neutral_driver)]
+    pub rigid_pose_job:Option<RigidPoseJob>,
+    pub fem_pose:Option<Vec<u8>>, pub display_pins:Option<Vec<u8>>,
     pub keep_verts:i32, pub progress:Option<f64>,
 }
 impl FramePacket {
@@ -26,19 +58,35 @@ fn publish(output:&Path,p:&FramePacket)->Result<(),String> {
     std::fs::rename(&tmp,output.join(name)).map_err(|e|e.to_string())?;
     #[cfg(neutral_driver)]
     {
-        if let Some(b)=&p.rigid_pose {
-            let mut cursor=std::io::Cursor::new(b.as_slice());
-            let f:crate::pose_output::PoseFrame=ciborium::from_reader(&mut cursor).map_err(|e|e.to_string())?;
-            if cursor.position()!=b.len() as u64 || f.frame_id!=p.frame as u32 {return Err("rigid packet identity mismatch".into());}
-            if crate::pose_output::encode(&f,&p.vertices)?!=*b {return Err("rigid packet encoding changed".into());}
-            crate::pose_output::publish(output,&f,&p.vertices)?;
+        if let Some(job) = &p.rigid_pose_job {
+            if p.vertices.len() % 12 != 0 {
+                return Err("pose frame is not f32 xyz".into());
+            }
+            let positions: Vec<f32> = p.vertices.chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
+            let native = job.meta.measure(&positions, job.world_scaling)?;
+            let frame_id = u32::try_from(p.frame).map_err(|_| "negative pose frame".to_string())?;
+            let pose = crate::pose_output::PoseFrame::from_geometry_measurements(
+                job.scene_uuid.clone(),
+                job.scene_inputs_sha256.clone(),
+                &p.vertices,
+                frame_id,
+                job.t_frame,
+                job.t_prev,
+                job.t_curr,
+                job.pose_accepted_steps,
+                &job.bindings,
+                &native,
+                job.world_scaling,
+            )?;
+            let encoded = crate::pose_output::encode_verified(&pose)?;
+            crate::pose_output::publish_verified_bytes(output, frame_id, &encoded)?;
+        } else if let Some(b)=&p.rigid_pose {
+            // Bytes were verified and encoded from the exact immutable `p.vertices`
+            // written and renamed right above; skip redundant re-decode/re-encode/fs::read.
+            crate::pose_output::publish_verified_bytes(output,p.frame as u32,b)?;
         }
         if let Some(b)=&p.fem_pose {
-            let mut cursor=std::io::Cursor::new(b.as_slice());
-            let f:crate::soft_pose_output::PoseFrame=ciborium::from_reader(&mut cursor).map_err(|e|e.to_string())?;
-            if cursor.position()!=b.len() as u64 || f.frame_id!=p.frame as u32 {return Err("FEM packet identity mismatch".into());}
-            if crate::soft_pose_output::encode(&f,&p.vertices)?!=*b {return Err("FEM packet encoding changed".into());}
-            crate::soft_pose_output::publish(output,&f,&p.vertices)?;
+            crate::soft_pose_output::publish_verified_bytes(output,p.frame as u32,b)?;
         }
     }
     let dir=output.to_str().ok_or("output path is not UTF-8")?;
@@ -81,6 +129,9 @@ impl Publisher {
             }));
             if result.is_err(){failed(&state,"frame publisher thread panicked".into());}
         }).expect("create frame publisher");
+        if let Ok(mut slot) = ACTIVE_DRAIN.lock() {
+            *slot = Some((tx.clone(), shared.clone()));
+        }
         Self{output,tx:Some(tx),worker:Some(worker),shared,last:None,finished:false}
     }
     pub fn check(&self)->Result<(),String> {
@@ -115,6 +166,7 @@ impl Publisher {
     }
     pub fn finish(&mut self)->Result<(),String> {
         if self.finished{return self.check();}
+        if let Ok(mut slot) = ACTIVE_DRAIN.lock() { *slot = None; }
         self.tx.take();
         if let Some(w)=self.worker.take(){if w.join().is_err(){failed(&self.shared,"frame publisher join panic".into());}}
         self.finished=true;self.check()?;
@@ -124,4 +176,59 @@ impl Publisher {
         std::fs::write(self.output.join("async_output_receipt.json"),serde_json::to_vec_pretty(&receipt).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
     }
 }
-impl Drop for Publisher { fn drop(&mut self){self.tx.take();if let Some(w)=self.worker.take(){let _=w.join();}} }
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ACTIVE_DRAIN.lock() {
+            if slot.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, &self.shared)) {
+                *slot = None;
+            }
+        }
+        self.tx.take();
+        if let Some(w)=self.worker.take(){let _=w.join();}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_publisher_writes_ordered_bytes_and_propagates_errors() {
+        let dir = std::env::temp_dir().join(format!("ppf_async_io_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pub_ = Publisher::new(dir.to_str().unwrap());
+        let v0: Vec<u8> = [1.0_f32, 2.0, 3.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let v1: Vec<u8> = [4.0_f32, 5.0, 6.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        pub_.submit(FramePacket { frame: 0, vertices: v0.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).unwrap();
+        pub_.submit(FramePacket { frame: 1, vertices: v1.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).unwrap();
+        assert!(pub_.submit(FramePacket { frame: 3, vertices: v1.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).is_err());
+        pub_.finish().unwrap();
+        assert_eq!(std::fs::read(dir.join("vert_0.bin")).unwrap(), v0);
+        assert_eq!(std::fs::read(dir.join("vert_1.bin")).unwrap(), v1);
+        assert!(dir.join("async_output_receipt.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_frame_io_env_defaults_on_with_escape_hatch() {
+        use std::ffi::OsStr;
+        assert!(crate::backend::parse_async_frame_io(None));
+        assert!(crate::backend::parse_async_frame_io(Some(OsStr::new("1"))));
+        assert!(!crate::backend::parse_async_frame_io(Some(OsStr::new("0"))));
+        assert!(!crate::backend::parse_async_frame_io(Some(OsStr::new("off"))));
+        assert!(crate::backend::parse_fem_cache_pose_publication(None));
+        assert!(crate::backend::parse_fem_cache_pose_publication(Some(OsStr::new("1"))));
+        assert!(!crate::backend::parse_fem_cache_pose_publication(Some(OsStr::new("0"))));
+        assert!(!crate::backend::parse_fem_cache_pose_publication(Some(OsStr::new("off"))));
+    }
+
+    #[test]
+    fn async_publisher_propagates_worker_io_error() {
+        let bad = std::env::temp_dir().join(format!("ppf_async_io_missing_{}", std::process::id())).join("no_such_dir");
+        let mut pub_ = Publisher::new(bad.to_str().unwrap());
+        let v0 = vec![0_u8; 12];
+        pub_.submit(FramePacket { frame: 0, vertices: v0, statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).unwrap();
+        assert!(pub_.finish().is_err());
+    }
+}

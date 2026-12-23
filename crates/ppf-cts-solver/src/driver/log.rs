@@ -259,12 +259,16 @@ pub(crate) use message;
 /// transcript carries. On failure it does not: the warning names the directory
 /// and the reason, which is strictly more than that line would say about a
 /// directory that is not there.
+fn parse_log_buffered(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
 pub fn set_path(path: &Path) -> bool {
     let created = std::fs::create_dir_all(path);
     let mode = match std::env::var_os("PPF_LOG_REUSE_HANDLES") {
         Some(value) if value != "1" => WriteMode::Reopen,
         _ if created.is_ok()
-            && std::env::var_os("PPF_LOG_BUFFERED").is_some_and(|value| value == "1")
+            && parse_log_buffered(std::env::var_os("PPF_LOG_BUFFERED").as_deref())
             && *FLUSH_WORKER_STARTED.get_or_init(start_flush_worker) =>
         {
             WriteMode::Buffered
@@ -875,6 +879,15 @@ mod tests {
         let marked = Marked::quiet(1.5);
         assert_eq!(marked.recorded(), 1.5);
         assert!(marked.printed("nt_head").is_none());
+    }
+
+    #[test]
+    fn log_buffered_defaults_on_with_escape_hatch() {
+        use std::ffi::OsStr;
+        assert!(parse_log_buffered(None));
+        assert!(parse_log_buffered(Some(OsStr::new("1"))));
+        assert!(!parse_log_buffered(Some(OsStr::new("0"))));
+        assert!(!parse_log_buffered(Some(OsStr::new("off"))));
     }
 
     #[test]

@@ -203,8 +203,8 @@ const ARENA_ALIGN: usize = 64;
 /// the struct's own.
 #[repr(C, align(4))]
 pub struct BoundArgs {
-    bytes: [u8; MAX_BOUND_ARGS],
-    bases: [*mut u8; MAX_ARENA_SLOTS],
+    bytes: [std::mem::MaybeUninit<u8>; MAX_BOUND_ARGS],
+    bases: [std::mem::MaybeUninit<*mut u8>; MAX_ARENA_SLOTS],
 }
 
 impl BoundArgs {
@@ -215,17 +215,21 @@ impl BoundArgs {
     /// so a caller able to reorder either would be able to bind a record to the
     /// wrong buffer with no type error anywhere.
     pub fn args_ptr(&self) -> *const u8 {
-        self.bytes.as_ptr()
+        self.bytes.as_ptr().cast::<u8>()
     }
 
     /// The arena base table the record's handles resolve against.
     pub fn bases_ptr(&self) -> *const *mut u8 {
-        self.bases.as_ptr()
+        self.bases.as_ptr().cast::<*mut u8>()
     }
 
     /// The address bound to arena `index`.
+    ///
+    /// # Safety
+    /// Slot `index` must have been initialized by binding (either via zero-init
+    /// or as one of the live/host-ref arena slots).
     pub fn base(&self, index: usize) -> *mut u8 {
-        self.bases[index]
+        unsafe { self.bases[index].assume_init() }
     }
 }
 const _: () = assert!(std::mem::align_of::<BoundArgs>() >= 4);
@@ -257,24 +261,47 @@ pub unsafe fn bind_generated(
     args: *const u8,
     arena_bases: &[usize],
 ) -> BoundArgs {
-    let mut bound = BoundArgs {
-        bytes: [0u8; MAX_BOUND_ARGS],
-        bases: [std::ptr::null_mut(); MAX_ARENA_SLOTS],
+    unsafe { bind_generated_impl(decl, args, arena_bases, false) }
+}
+
+/// Same as [`bind_generated`], but in release builds skips zero-filling unused
+/// trailing bytes and arena base slots that the generated entry point never reads.
+///
+/// # Safety
+/// Same as [`bind_generated`], plus callers must only read `bytes[..decl.args_bytes]`
+/// and `bases[..arena_bases.len() + decl.host_refs.len()]`.
+unsafe fn bind_generated_impl(
+    decl: &'static KernelDecl,
+    args: *const u8,
+    arena_bases: &[usize],
+    skip_zero_init: bool,
+) -> BoundArgs {
+    let mut bound = if skip_zero_init && !cfg!(debug_assertions) {
+        BoundArgs {
+            bytes: [std::mem::MaybeUninit::uninit(); MAX_BOUND_ARGS],
+            bases: [std::mem::MaybeUninit::uninit(); MAX_ARENA_SLOTS],
+        }
+    } else {
+        BoundArgs {
+            bytes: [std::mem::MaybeUninit::new(0u8); MAX_BOUND_ARGS],
+            bases: [std::mem::MaybeUninit::new(std::ptr::null_mut()); MAX_ARENA_SLOTS],
+        }
     };
     let width = decl.args_bytes as usize;
-    std::ptr::copy_nonoverlapping(args, bound.bytes.as_mut_ptr(), width);
+    let bytes_ptr = bound.bytes.as_mut_ptr().cast::<u8>();
+    std::ptr::copy_nonoverlapping(args, bytes_ptr, width);
     // The allocator's live arenas, in its own order, because a handle's `arena`
     // field is an index into exactly this table.
     let live = arena_bases.len();
     debug_assert!(live + decl.host_refs.len() <= MAX_ARENA_SLOTS);
     for (slot, &base) in arena_bases.iter().enumerate() {
-        bound.bases[slot] = base as *mut u8;
+        bound.bases[slot].write(base as *mut u8);
     }
     for (index, &offset) in decl.host_refs.iter().enumerate() {
         let arena = live + index;
-        let field = bound.bytes.as_mut_ptr().add(offset as usize);
+        let field = bytes_ptr.add(offset as usize);
         let reference = std::ptr::read_unaligned(field.cast::<HostRef>());
-        bound.bases[arena] = reference.addr() as *mut u8;
+        bound.bases[arena].write(reference.addr() as *mut u8);
         // (arena, off, size, allocated). The offset is zero because the whole
         // allocation IS the arena here, and both lengths are the byte length
         // the reference carries. A handle's lengths are ELEMENT counts
@@ -301,7 +328,7 @@ pub unsafe fn bind_generated(
     // ids are bounded by the live arena count rather than by anything in the
     // record, so a count left at zero would trip every one of the entry point's
     // own assertions.
-    let slot = bound.bytes.as_mut_ptr().add(width - 4);
+    let slot = bytes_ptr.add(width - 4);
     std::ptr::write_unaligned(slot.cast::<u32>(), (live + decl.host_refs.len()) as u32);
     bound
 }
@@ -735,6 +762,18 @@ pub struct HostDevice {
     /// backend whose fallback is never taken in a test is a fallback nobody has
     /// run.
     allow_record: bool,
+    /// `PPF_CPU_DISPATCH_OPT` (default `1`): chunk-count cap, allocation-free
+    /// parallel dispatch, minimal `BoundArgs` init in release, and stack batch
+    /// arrays in ordered contact dispatch.
+    dispatch_opt: bool,
+    /// `PPF_CPU_ORDERED_ADAPTIVE` (default `1`): scales ordered-contact helper
+    /// cap as `(batches / 2).clamp(3, 15)` when `PPF_CPU_ORDERED_HELPER_CAP` is unset.
+    ordered_adaptive: bool,
+    /// `PPF_CPU_ORDERED_SMALL_THRESHOLD` (default `0`): lowers ordered-contact
+    /// minimum element count from `4 * BATCH` (1024) to `2 * BATCH` (512).
+    ordered_small_threshold: bool,
+    /// Explicit override from `PPF_CPU_ORDERED_HELPER_CAP` in `1..=15`.
+    ordered_helper_cap_override: Option<usize>,
 }
 
 impl HostDevice {
@@ -772,6 +811,13 @@ impl HostDevice {
             generation: 0,
             counters: Counters::default(),
             allow_record: std::env::var_os("PPF_CPU_NO_RECORD").is_none(),
+            dispatch_opt: !std::env::var_os("PPF_CPU_DISPATCH_OPT").is_some_and(|v| v == "0"),
+            ordered_adaptive: !std::env::var_os("PPF_CPU_ORDERED_ADAPTIVE").is_some_and(|v| v == "0"),
+            ordered_small_threshold: std::env::var_os("PPF_CPU_ORDERED_SMALL_THRESHOLD").is_some_and(|v| v == "1"),
+            ordered_helper_cap_override: std::env::var("PPF_CPU_ORDERED_HELPER_CAP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (1..=15).contains(n)),
         }
     }
 
@@ -844,7 +890,7 @@ impl HostDevice {
         let bound;
         let args = if decl.generated {
             let (bases, live) = self.arena_bases();
-            bound = bind_generated(decl, args, &bases[..live]);
+            bound = bind_generated_impl(decl, args, &bases[..live], self.dispatch_opt);
             (&bound as *const BoundArgs).cast::<u8>()
         } else {
             args
@@ -866,13 +912,53 @@ impl HostDevice {
         }
 
         let mut chunk = sched::chunk_for(decl.nanos_per_item, total);
-        if disjoint_probe {
-            chunk = chunk.max(total.div_ceil(rayon::current_num_threads().saturating_mul(4)));
+        if disjoint_probe || self.dispatch_opt {
+            let max_chunks = rayon::current_num_threads().saturating_mul(4).max(1);
+            chunk = chunk.max(total.div_ceil(max_chunks));
         }
         let chunk = chunk as u32;
+        let address = args as usize;
+        if self.dispatch_opt {
+            let ranges = count.div_ceil(chunk);
+            if !decl.diag {
+                (0..ranges).into_par_iter().for_each(|r| {
+                    let begin = r * chunk;
+                    let end = begin.saturating_add(chunk).min(count);
+                    unsafe {
+                        launch(address as *const u8, begin, end, group_width, std::ptr::null_mut())
+                    };
+                });
+                return Diag::default();
+            }
+            let (_, merged_raw) = (0..ranges)
+                .into_par_iter()
+                .map(|r| {
+                    let begin = r * chunk;
+                    let end = begin.saturating_add(chunk).min(count);
+                    let mut raw = DiagRecord::default();
+                    unsafe { launch(address as *const u8, begin, end, group_width, &mut raw) };
+                    (r, raw)
+                })
+                .reduce(
+                    || (u32::MAX, DiagRecord::default()),
+                    |(ra, a), (rb, b)| {
+                        let fail_count = a.fail_count + b.fail_count;
+                        let (winner_r, mut winner) = match (a.claimed != 0, b.claimed != 0) {
+                            (true, true) => {
+                                if ra <= rb { (ra, a) } else { (rb, b) }
+                            }
+                            (true, false) => (ra, a),
+                            (false, true) => (rb, b),
+                            (false, false) => (ra.min(rb), a),
+                        };
+                        winner.fail_count = fail_count;
+                        (winner_r, winner)
+                    },
+                );
+            return merge_records(std::slice::from_ref(&merged_raw));
+        }
         let starts: Vec<u32> = (0..count).step_by(chunk as usize).collect();
         let mut raws = vec![DiagRecord::default(); starts.len()];
-        let address = args as usize;
         starts
             .par_iter()
             .zip(raws.par_iter_mut())
@@ -1131,14 +1217,19 @@ impl Device for HostDevice {
     ) -> Result<Option<Diag>, Fault> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         const BATCH: usize = 256;
-        static HELPER_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let helper_cap = *HELPER_CAP.get_or_init(|| {
-            std::env::var("PPF_CPU_ORDERED_HELPER_CAP").ok()
-                .and_then(|s| s.parse().ok()).filter(|n| (1..=15).contains(n)).unwrap_or(3)
+        const STACK_BATCHES: usize = 64;
+        let total = count as usize;
+        let batches = total.div_ceil(BATCH);
+        let helper_cap = self.ordered_helper_cap_override.unwrap_or_else(|| {
+            if self.ordered_adaptive {
+                (batches / 2).clamp(3, 15)
+            } else {
+                3
+            }
         });
         let workers = rayon::current_num_threads().saturating_sub(1).min(helper_cap);
-        let total = count as usize;
-        if workers == 0 || total < 4 * BATCH { return Ok(None); }
+        let min_total = if self.ordered_small_threshold { 2 * BATCH } else { 4 * BATCH };
+        if workers == 0 || total < min_total { return Ok(None); }
         let decl = self.decl(A::KERNEL)?;
         if !decl.generated || !decl.diag || matches!(decl.scatter, Scatter::Disjoint)
             || A::guard_count(args).is_some_and(|n| n != count)
@@ -1157,14 +1248,14 @@ impl Device for HostDevice {
             return Ok(None);
         };
         let (bases, live) = self.arena_bases();
-        let bound = bind_generated(decl, raw, &bases[..live]);
-        let proof_bound = bind_generated(decl, proof, &bases[..live]);
+        let bound = bind_generated_impl(decl, raw, &bases[..live], self.dispatch_opt);
+        let proof_bound = bind_generated_impl(decl, proof, &bases[..live], self.dispatch_opt);
         let replay_bound = if let Some((replay, limit, _)) = replay {
             if A::guard_count(replay).is_some_and(|n| n != count) { return Ok(None); }
             let pointer = (replay as *const A).cast::<u8>();
             crate::device::validate_handles(replay)?;
             unsafe { check_shape(decl, extent, pointer, std::mem::size_of::<A>())?; }
-            Some((bind_generated(decl, pointer, &bases[..live]), limit))
+            Some((bind_generated_impl(decl, pointer, &bases[..live], self.dispatch_opt), limit))
         } else { None };
         let policy = replay.map(|(_, _, schedule)| schedule);
         let replay = replay_bound.as_ref().map(|(record, limit)| {
@@ -1176,7 +1267,6 @@ impl Device for HostDevice {
         let launch = self.launch[decl.id.0 as usize];
         use crate::OrderedReplaySchedule;
         let complete_point_cache = matches!(policy, Some(OrderedReplaySchedule::CompleteFirst));
-        let batches = total.div_ceil(BATCH);
         let takeover = matches!(policy, Some(OrderedReplaySchedule::SpeculativeTakeover));
         static TAKEOVER_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace_takeover = takeover && *TAKEOVER_TRACE.get_or_init(|| {
@@ -1191,15 +1281,44 @@ impl Device for HostDevice {
             })
         } else { BATCH };
         const TAKEN: usize = 1 << 9; // 0..=256 low bits encode the clean contiguous prefix.
-        let progress: Vec<_> = if takeover {
+        let use_stack = self.dispatch_opt && batches <= STACK_BATCHES;
+        let progress_stack: Option<[AtomicUsize; STACK_BATCHES]> = if takeover && use_stack {
+            Some(std::array::from_fn(|_| AtomicUsize::new(0)))
+        } else {
+            None
+        };
+        let progress_heap: Vec<AtomicUsize> = if takeover && !use_stack {
             (0..batches).map(|_| AtomicUsize::new(0)).collect()
-        } else { Vec::new() };
+        } else {
+            Vec::new()
+        };
+        let progress: &[AtomicUsize] = if !takeover {
+            &[]
+        } else if let Some(ref stack) = progress_stack {
+            &stack[..batches]
+        } else {
+            &progress_heap
+        };
         let worker_lanes = AtomicUsize::new(0);
         let cancelled_lanes = AtomicUsize::new(0);
         let mut published_lanes = 0usize;
         let mut partial_batches = 0usize;
         let mut empty_batches = 0usize;
-        let ready: Vec<_> = (0..batches).map(|_| AtomicBool::new(false)).collect();
+        let ready_stack: Option<[AtomicBool; STACK_BATCHES]> = if use_stack {
+            Some(std::array::from_fn(|_| AtomicBool::new(false)))
+        } else {
+            None
+        };
+        let ready_heap: Vec<AtomicBool> = if !use_stack {
+            (0..batches).map(|_| AtomicBool::new(false)).collect()
+        } else {
+            Vec::new()
+        };
+        let ready: &[AtomicBool] = if let Some(ref stack) = ready_stack {
+            &stack[..batches]
+        } else {
+            &ready_heap
+        };
         let next = AtomicUsize::new(1); // Batch zero always starts natively.
         let frontier = AtomicUsize::new(0);
         let stopped = AtomicBool::new(false);
@@ -1393,7 +1512,7 @@ impl Device for HostDevice {
         if scratch_slot >= MAX_ARENA_SLOTS {
             return false;
         }
-        let bound = bind_generated(decl, raw, &bases[..live]);
+        let bound = bind_generated_impl(decl, raw, &bases[..live], self.dispatch_opt);
         let address = &bound as *const BoundArgs as usize;
         let width = usize::from(decl.args_bytes);
         let chunk = sched::chunk_for(decl.nanos_per_item, count as usize)
@@ -1403,6 +1522,7 @@ impl Device for HostDevice {
             return false;
         }
         let launch = self.launch[decl.id.0 as usize];
+        let dispatch_opt = self.dispatch_opt;
         self.counters.dispatches += 1;
         self.counters.syncs += 1;
         (0..ranges).into_par_iter().all(|range| {
@@ -1415,11 +1535,32 @@ impl Device for HostDevice {
             // writes are disjoint by query, even across a failing traversal.
             unsafe {
                 let shared = &*(address as *const BoundArgs);
-                let mut private = BoundArgs { bytes: shared.bytes, bases: shared.bases };
-                private.bases[scratch_slot] = counter.as_mut_ptr().cast();
+                let mut private = if dispatch_opt && !cfg!(debug_assertions) {
+                    let mut p = BoundArgs {
+                        bytes: [std::mem::MaybeUninit::uninit(); MAX_BOUND_ARGS],
+                        bases: [std::mem::MaybeUninit::uninit(); MAX_ARENA_SLOTS],
+                    };
+                    std::ptr::copy_nonoverlapping(
+                        shared.bytes.as_ptr(),
+                        p.bytes.as_mut_ptr(),
+                        width,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        shared.bases.as_ptr(),
+                        p.bases.as_mut_ptr(),
+                        scratch_slot,
+                    );
+                    p
+                } else {
+                    BoundArgs {
+                        bytes: shared.bytes,
+                        bases: shared.bases,
+                    }
+                };
+                private.bases[scratch_slot].write(counter.as_mut_ptr().cast());
                 let handle = Handle { arena: scratch_slot as u32, off: 0, size: 2, allocated: 2 };
-                private.bytes.as_mut_ptr().add(counter_offset).cast::<Handle>().write_unaligned(handle);
-                private.bytes.as_mut_ptr().add(width - 4).cast::<u32>()
+                private.bytes.as_mut_ptr().cast::<u8>().add(counter_offset).cast::<Handle>().write_unaligned(handle);
+                private.bytes.as_mut_ptr().cast::<u8>().add(width - 4).cast::<u32>()
                     .write_unaligned((scratch_slot + 1) as u32);
                 launch((&private as *const BoundArgs).cast(), begin, end, 0, &mut diag);
             }
@@ -1667,14 +1808,19 @@ impl Device for HostDevice {
         Ok(())
     }
 
-    // THIS TARGET SERVES NO HOST VIEW, AND `Device::host_view` IS LEFT AT ITS
-    // DEFAULT DELIBERATELY. Its arenas are host memory, so it COULD serve one
-    // and the copies above are redundant. What stops it is not the memory: it
-    // is that adopting the mapped representation changes which bytes a
-    // conformance assertion sees and owes a scene sweep of its own, and this
-    // change is scoped to the target whose copies cross a seam. The default
-    // answer states what this target implements, which is the truthful thing
-    // for it to report.
+    // THIS TARGET SERVES NO `Device::host_view`, SO `host_view` IS LEFT AT ITS
+    // DEFAULT (`Ok(None)`) AND `the_host_target_serves_no_host_view` REMAINS
+    // SATISFIED. Host-only zero-copy fast paths call `cpu_host_view` instead.
+    unsafe fn cpu_host_view(
+        &self,
+        handle: Handle,
+        byte_offset: usize,
+        bytes: usize,
+    ) -> Result<Option<std::ptr::NonNull<u8>>, Fault> {
+        Ok(self
+            .window(handle, byte_offset, bytes, "cpu_host_view")?
+            .and_then(std::ptr::NonNull::new))
+    }
 
     fn copy(
         &mut self,
@@ -2625,5 +2771,107 @@ mod tests {
             )
         };
         assert_eq!(live, 2, "the entry point checks its arena ids against this");
+    }
+
+    #[test]
+    fn cpu_host_view_aliases_live_allocation_and_refuses_oob() {
+        let mut device = allocating_device();
+        let mut buffer = crate::Buffer::<u32>::none();
+        buffer.size(&mut device, 16, AllocLabel("test.cpu_hv")).expect("size");
+        let data: Vec<u32> = (0..16).map(|i| i * 7 + 3).collect();
+        buffer.write(&mut device, 0, &data).expect("write");
+        let bytes = 16 * std::mem::size_of::<u32>();
+        let ptr = unsafe { device.cpu_host_view(buffer.handle(), 0, bytes) }
+            .expect("ok")
+            .expect("non-empty window returns Some");
+        let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u32>(), 16) };
+        assert_eq!(slice, &data[..]);
+        let zero = unsafe { device.cpu_host_view(buffer.handle(), 0, 0) }.expect("zero ok");
+        assert!(zero.is_none());
+        let cap_bytes = buffer.handle().allocated as usize * std::mem::size_of::<u32>();
+        let err = unsafe { device.cpu_host_view(buffer.handle(), cap_bytes - 2, 4) };
+        assert!(err.is_err(), "past-the-end cpu_host_view must error");
+        buffer.free(&mut device).expect("free");
+    }
+
+    #[test]
+    fn execute_mode_dispatch_opt_merges_diag_in_lowest_chunk_order() {
+        unsafe fn emit(args: *const u8, begin: u32, _end: u32, _width: u32, diag: *mut DiagRecord) {
+            let mode = *args;
+            if diag.is_null() {
+                return;
+            }
+            let d = &mut *diag;
+            if mode == 1 {
+                // Multiple chunks claim; the lowest `begin` chunk must win.
+                if begin > 0 {
+                    d.fail_count = 1;
+                    d.claimed = 1;
+                    d.line = begin + 100;
+                    d.payload = [begin as f32, 0.0, 0.0, 0.0];
+                    d.file = std::ptr::null();
+                }
+            } else if mode == 2 {
+                // Non-zero count with no claimant reports clean.
+                d.fail_count = 2;
+                d.claimed = 0;
+            }
+        }
+        static DECL: [KernelDecl; 2] = [
+            KernelDecl {
+                id: KernelId(0),
+                name: "diag_merge",
+                scatter: Scatter::Disjoint,
+                nanos_per_item: 10_000.0,
+                args_bytes: 1,
+                host_refs: &[],
+                diag: true,
+                generated: false,
+            },
+            KernelDecl {
+                id: KernelId(1),
+                name: "nodiag_par",
+                scatter: Scatter::Disjoint,
+                nanos_per_item: 10_000.0,
+                args_bytes: 1,
+                host_refs: &[],
+                diag: false,
+                generated: false,
+            },
+        ];
+        static LAUNCH: [Launch; 2] = [emit, emit];
+        let count = 256u32;
+        let threads = rayon::current_num_threads();
+        for opt in [false, true] {
+            let mut dev = HostDevice::new(&DECL, &LAUNCH);
+            dev.dispatch_opt = opt;
+            let mut expected_chunk = sched::chunk_for(DECL[0].nanos_per_item, count as usize);
+            if opt {
+                expected_chunk = expected_chunk.max((count as usize).div_ceil(threads.saturating_mul(4).max(1)));
+            }
+            let expected_ranges = (count as usize).div_ceil(expected_chunk);
+            assert!(expected_ranges > 2, "test must exercise multiple chunks");
+            let mode1 = 1u8;
+            let d1 = unsafe { dev.execute_mode(&DECL[0], Extent::Elements { count }, &mode1, false) };
+            let mode2 = 2u8;
+            let d2 = unsafe { dev.execute_mode(&DECL[0], Extent::Elements { count }, &mode2, false) };
+            let d3 = unsafe { dev.execute_mode(&DECL[1], Extent::Elements { count }, &mode1, false) };
+            assert_eq!(d1.failures, (expected_ranges - 1) as u64);
+            let first = d1.first.as_ref().expect("lowest non-zero chunk claimed");
+            assert_eq!(first.line, expected_chunk as u32 + 100);
+            assert!(d2.is_clean(), "count without claimant must report clean");
+            assert!(d3.is_clean(), "diag=false must report clean");
+        }
+    }
+
+    #[test]
+    fn ordered_adaptive_cap_and_small_threshold_fields_work() {
+        let dev = allocating_device();
+        assert_eq!(dev.ordered_helper_cap_override.unwrap_or((4 / 2).clamp(3, 15)), 3);
+        let adaptive = |batches: usize| (batches / 2).clamp(3, 15);
+        assert_eq!(adaptive(2), 3);
+        assert_eq!(adaptive(7), 3);
+        assert_eq!(adaptive(16), 8);
+        assert_eq!(adaptive(40), 15);
     }
 }

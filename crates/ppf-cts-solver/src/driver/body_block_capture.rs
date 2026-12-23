@@ -234,6 +234,65 @@ impl<T: Copy + Default> SliceView<T> {
     }
 }
 
+/// Export all frozen material-frame (`soft`) and legacy rigid joints into
+/// caller callback `visit(&[Joint])` using reusable `CaptureScratch`.
+/// Caller must pass a private-bound `joints` view so fault banks stay isolated.
+pub(super) unsafe fn capture_mixed_joints_with<R>(
+    d: &mut impl Device,
+    joints: joints::View,
+    scratch: &mut CaptureScratch,
+    visit: impl FnOnce(&[Joint<'_>]) -> R,
+) -> Result<Option<R>, Fault> {
+    let CaptureScratch {
+        material,
+        legacy,
+        compact,
+        counts_host,
+        ids_host,
+        ..
+    } = scratch;
+    let v = if let Some(s) = joints.soft {
+        material.refresh(d, s)?
+    } else {
+        material.empty(d)?
+    };
+    let v = legacy.refresh(d, joints, v)?;
+    let n = v.records as usize;
+    if n == 0 {
+        return Ok(Some(visit(&[])));
+    }
+    let counts = unsafe { SliceView::<u32>::view_or_read(d, v.scalar_count, n, counts_host)? };
+    let counts_s = unsafe { counts.as_slice() };
+    let ids = unsafe {
+        SliceView::<u32>::view_or_read(d, v.scalar_ids, compact_joint_export::WIDTH * n, ids_host)?
+    };
+    let ids_s = unsafe { ids.as_slice() };
+    if let Some(h) = compact_joint_export::read_hessian(d, v.local_hessian, counts_s, compact, true)? {
+        let js = compact_joint_export::views(counts_s, ids_s, &h)?;
+        return Ok(Some(visit(&js)));
+    }
+    let h = compact_joint_export::read_padded(d, v.local_hessian, n)?;
+    let mut all_ids = try_vec(n)?;
+    let mut all_h = try_vec(n)?;
+    for k in 0..n {
+        let q = counts_s[k] as usize;
+        if q > 24 {
+            return Ok(None);
+        }
+        let mut record_ids = try_vec(q)?;
+        record_ids.extend_from_slice(&ids_s[24 * k..24 * k + q]);
+        all_ids.push(record_ids);
+        let mut a = try_vec(q * q)?;
+        for i in 0..q {
+            a.extend_from_slice(&h[576 * k + 24 * i..576 * k + 24 * i + q]);
+        }
+        all_h.push(a);
+    }
+    let mut js = try_vec(n)?;
+    js.extend(all_ids.iter().zip(&all_h).map(|(ids, h)| Joint { ids, h }));
+    Ok(Some(visit(&js)))
+}
+
 pub(super) unsafe fn capture_flat_quiet(
     d: &mut impl Device,
     op: &Operator,

@@ -15,6 +15,7 @@ fn uuid(s: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Binding { pub body_uuid: String, pub runtime_body_index: u32 }
 /// Native PdrdRigidState fields, copied after fit of the exact vertex frame.
+#[allow(dead_code)] // Retained for contract tests and native-measurement callers; production uses GeometryMeasurement.
 #[derive(Debug, Clone)]
 pub struct NativeMeasurement { pub anchor: [f32;3], pub x: [f32;3], pub rotation: [f32;9], pub count: u32 }
 /// Internal read-only actual-geometry fit; centroid remains f64 through export.
@@ -31,6 +32,7 @@ pub struct BodyPose {
 impl BodyPose {
     /// World solver-y-up meters from a REST-CENTERED solver-basis vector.
     /// This is not the original Blender proxy object's local coordinate.
+    #[allow(dead_code)] // Retained for contract tests and downstream geometry readers.
     pub fn transform_rest_point(&self, rest:[f64;3]) -> Result<[f64;3]> {
         rotation(&self.rotation_column_major)?;
         if !rest.iter().chain(&self.centroid_m).all(|v|v.is_finite()) {return Err("nonfinite frame point".into());}
@@ -62,6 +64,7 @@ fn rotation(r: &[f32;9]) -> Result<()> {
     if (d-1.0).abs()>5e-4 { return Err("improper rotation".into()); } Ok(())
 }
 impl PoseFrame {
+    #[allow(dead_code)] // Retained for contract tests; production calls from_geometry_measurements.
     #[allow(clippy::too_many_arguments)]
     pub fn from_measurements(scene_uuid:String, scene_inputs_sha256:String, vertices:&[u8],
         frame_id:u32, time:f64, start:f64, end:f64, steps:u64, bindings:&[Binding],
@@ -87,15 +90,21 @@ impl PoseFrame {
                 vertex_count:n.count, centroid_m:std::array::from_fn(|k|n.center[k]/f64::from(world_scaling)), rotation_column_major:n.rotation});
         }
         let source=if frame_id==0 && steps==0 {Source::InitialFrame} else if time==end {Source::AcceptedEndpoint} else {Source::InterpolatedAcceptedBracket};
-        let value=Self {version:1,kind:KIND.into(),scene_uuid,scene_inputs_sha256,vertex_frame_sha256:hash(vertices),vertex_frame_byte_length:vertices.len() as u64,
+        let vertex_hash = hash(vertices);
+        let value=Self {version:1,kind:KIND.into(),scene_uuid,scene_inputs_sha256,vertex_frame_sha256:vertex_hash.clone(),vertex_frame_byte_length:vertices.len() as u64,
             frame_id,frame_time_seconds:time,accepted_bracket_start_seconds:start,accepted_solver_time_seconds:end,accepted_steps:steps,source,
             measurement:"read_only_native_pdrd_fit_of_vertex_frame".into(),coordinate_system:"solver_y_up_meters".into(),constrained_root_state_authority:"not_reported".into(),bodies};
-        value.verify(vertices)?; Ok(value)
+        value.verify_with_digest(vertices, &vertex_hash)?; Ok(value)
     }
+    #[allow(dead_code)] // Retained for public contract/tests; production calls verify_with_digest.
     pub fn verify(&self, vertices:&[u8]) -> Result<()> {
+        let vertex_hash = hash(vertices);
+        self.verify_with_digest(vertices, &vertex_hash)
+    }
+    fn verify_with_digest(&self, vertices:&[u8], vertex_hash:&str) -> Result<()> {
         if self.version!=1 || self.kind!=KIND || self.measurement!="read_only_native_pdrd_fit_of_vertex_frame" || self.coordinate_system!="solver_y_up_meters" || self.constrained_root_state_authority!="not_reported" { return Err("unsupported pose contract".into()); }
         if !uuid(&self.scene_uuid) || !digest(&self.scene_inputs_sha256) || !digest(&self.vertex_frame_sha256) { return Err("invalid identity".into()); }
-        if vertices.is_empty() || vertices.len()%12!=0 || self.vertex_frame_byte_length!=vertices.len() as u64 || self.vertex_frame_sha256!=hash(vertices) { return Err("vertex frame hash/length mismatch".into()); }
+        if vertices.is_empty() || vertices.len()%12!=0 || self.vertex_frame_byte_length!=vertices.len() as u64 || self.vertex_frame_sha256!=vertex_hash { return Err("vertex frame hash/length mismatch".into()); }
         for chunk in vertices.chunks_exact(4) { if !f32::from_le_bytes(chunk.try_into().unwrap()).is_finite() {return Err("nonfinite vertex frame".into());} }
         let (t,a,b)=(self.frame_time_seconds,self.accepted_bracket_start_seconds,self.accepted_solver_time_seconds);
         if ![t,a,b].iter().all(|x| x.is_finite()) || a<0.0 || t<a || t>b {return Err("invalid accepted time bracket".into());}
@@ -115,8 +124,12 @@ impl PoseFrame {
         if count>vertices.len() as u64/12 {return Err("rigid vertex count exceeds frame".into());} Ok(())
     }
 }
-pub fn encode(frame:&PoseFrame, vertices:&[u8]) -> Result<Vec<u8>> { frame.verify(vertices)?; let mut out=Vec::new(); ciborium::into_writer(frame,&mut out).map_err(|e| e.to_string())?; Ok(out) }
+#[allow(dead_code)] // Retained for contract tests; production uses encode_verified.
+pub fn encode(frame:&PoseFrame, vertices:&[u8]) -> Result<Vec<u8>> { frame.verify(vertices)?; encode_verified(frame) }
+/// Encode a frame that has already passed `verify` against the exact immutable vertex bytes.
+pub(crate) fn encode_verified(frame:&PoseFrame) -> Result<Vec<u8>> { let mut out=Vec::new(); ciborium::into_writer(frame,&mut out).map_err(|e| e.to_string())?; Ok(out) }
 /// Expected frame/scene identity supplied by the consumer, never inferred from the sidecar.
+#[allow(dead_code)] // Retained for contract tests and sidecar verification callers.
 pub fn decode(bytes:&[u8], vertices:&[u8], frame_id:u32, scene_uuid:&str, scene_hash:&str, expected:&[Binding]) -> Result<PoseFrame> {
     let mut cursor=std::io::Cursor::new(bytes); let f:PoseFrame=ciborium::from_reader(&mut cursor).map_err(|e| e.to_string())?;
     if cursor.position()!=bytes.len() as u64 {return Err("trailing pose data".into());}
@@ -127,13 +140,20 @@ pub fn decode(bytes:&[u8], vertices:&[u8], frame_id:u32, scene_uuid:&str, scene_
 }
 /// Commit marker follows the already published vertex frame. No overwriting a
 /// different generation; duplicate publication of identical bytes is idempotent.
+#[allow(dead_code)] // Retained for contract tests; production uses publish_verified_bytes.
 pub fn publish(output:&Path, frame:&PoseFrame, vertices:&[u8]) -> Result<()> {
     if std::fs::read(output.join(format!("vert_{}.bin",frame.frame_id))).map_err(|e|e.to_string())?!=vertices {return Err("published vertex generation differs".into());}
-    let bytes=encode(frame,vertices)?; let path=output.join(format!("rigid_pose_{}.cbor",frame.frame_id));
+    let bytes=encode(frame,vertices)?;
+    publish_verified_bytes(output, frame.frame_id, &bytes)
+}
+/// Atomically publish already-verified/encoded rigid pose bytes right after the
+/// caller wrote and renamed the exact matching `vert_<frame>.bin` generation.
+pub(crate) fn publish_verified_bytes(output:&Path, frame_id:u32, bytes:&[u8]) -> Result<()> {
+    let path=output.join(format!("rigid_pose_{frame_id}.cbor"));
     if path.exists() {return if std::fs::read(&path).map_err(|e| e.to_string())?==bytes {Ok(())} else {Err("conflicting pose generation".into())};}
-    let tmp=output.join(format!("rigid_pose_{}.cbor.tmp",frame.frame_id));
+    let tmp=output.join(format!("rigid_pose_{frame_id}.cbor.tmp"));
     let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp).map_err(|e|e.to_string())?;
-    let written=(|| {file.write_all(&bytes)?;file.sync_all()})().map_err(|e| e.to_string()); drop(file);
+    let written=(|| {file.write_all(bytes)?;file.sync_all()})().map_err(|e| e.to_string()); drop(file);
     if let Err(e)=written {let _=std::fs::remove_file(&tmp); return Err(e);}
     if let Err(e)=std::fs::rename(&tmp,&path) {let _=std::fs::remove_file(&tmp); return Err(e.to_string());} Ok(())
 }

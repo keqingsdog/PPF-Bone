@@ -30,9 +30,9 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 安装和使用
 
-**当前下载**　Blender 插件 **1.0.76**，Windows x64 求解器 **2026.12.20**。插件和求解器分别发版。
+**当前下载**　Blender 插件 **1.0.76**，Windows x64 求解器 **2026.12.23**。插件和求解器分别发版。
 
-1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.20/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.20.zip)，其中包含便携 Python。
+1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.23/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.23.zip)，其中包含便携 Python。
 2. 下载 [Blender 插件 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向解压得到的 `Runtime` 文件夹。
 3. 配置骨骼代理和连接，传输场景并运行模拟，再获取结果和烘焙动画。
 
@@ -40,10 +40,10 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 本次更新
 
-- **性能回归修复与通用无损加速（CPU / CUDA）**：修复 Windows 默认接触查询回退、延迟刚体焊接全顶点归属判定、紧凑刚体块直解与按需预条件器、`legacy_schwarz` 12×12 栈紧凑化、宿主机日志/进度 I/O 优化及 CPU 刚体裁剪缓存；保持原生物理公式、0.001/0.01 容差、CCD 安全校验与旋转限幅不变。768 刚体 / 744 球铰深压堆（严格 `0.001`，240 帧）CPU 提速至 2.78×（325.70 s）、CUDA 提速至 3.09×（114.94 s）。[Windows 求解器 2026.12.20](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.20)
+- **全路径稳定高速版（CPU / CUDA，零内核改动）**：混合刚柔耦合 `f64` 精确 Schur 补 + Fail-Closed 安全回退、缩步重试修复、自适应纯网格 Cholesky、CPU 壳/四面体零误差并行（0-ULP 复用 `ftt_embed` 机器指令）、帧写盘异步化及 `B31`/`C2`/`PE` 零内核优化；全量 205/205 单元测试通过，物理公式与 `0.001`/`0.01` 容差零放宽。`24×32` 深压堆（240 帧，严格 `0.001`）CPU **`200.77 s`（相对首代 `4.51×`）** / CUDA **`90.00 s`（相对首代 `3.94×`）**；`Suzanne` 179 帧 CUDA **`63.3–77.2 s`** / CPU **`94.79 s`**。[Windows 求解器 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
 - 沿用支持混合网格材质分区与局部软体参与权重的 [Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)。
 
-[下载 2026.12.20 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.20.zip)。
+[下载 2026.12.23 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.23.zip)。
 
 ## English
 
@@ -53,9 +53,9 @@ In Blender, create rigid or soft proxies for individual bones, connect bone chai
 
 ### Installation and use
 
-**Current downloads:** Blender add-on **1.0.76** and Windows x64 solver **2026.12.20**. The add-on and solver have separate releases.
+**Current downloads:** Blender add-on **1.0.76** and Windows x64 solver **2026.12.23**. The add-on and solver have separate releases.
 
-1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.20/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.20.zip), which includes portable Python.
+1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.23/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.23.zip), which includes portable Python.
 2. Download the [Blender add-on 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the extracted `Runtime` folder.
 3. Configure bone proxies and connections, transfer the scene and run the simulation, then fetch the results and bake animation.
 
@@ -63,10 +63,10 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ### What's new
 
-- **Performance regression fixes & lossless CPU/CUDA optimizations**: Fixed the Windows contact edge-query fallback, deferred rigid-weld ownership checks, streamed compact full-body direct assembly with lazy preconditioner construction, compactified `legacy_schwarz` to 12×12 stack storage, buffered host I/O receipts, and cached CPU rigid query culling. Physics formulas, 0.001/0.01 tolerances, CCD safety checks, and rotation bounds remain unchanged. On the 768-rigid / 744-ball-joint deep pile benchmark (strict `0.001`, 240 frames), runtime reaches 325.70 s on CPU (2.78× vs first build) and 114.94 s on CUDA (3.09× vs first build). [Windows solver 2026.12.20](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.20)
+- **Full-path stable high-speed release (CPU / CUDA, zero kernel changes)**: `f64` exact Schur complement for coupled rigid-deformable solves with Fail-Closed safety fallbacks, adaptive retry fixes, adaptive pure-mesh Cholesky preconditioning, zero-error CPU shell/tet parallelism (reusing compiled `ftt_embed` instructions for 0-ULP parity), asynchronous frame output, and zero-kernel `B31`/`C2`/`PE` optimizations. All 205/205 unit tests pass with physics formulas and `0.001`/`0.01` tolerances unchanged. On `24×32` deep pile (240 frames, strict `0.001`): CPU **`200.77 s` (`4.51×` vs first build)**, CUDA **`90.00 s` (`3.94×` vs first build)**; `Suzanne` 179 frames: CUDA **`63.3–77.2 s`**, CPU **`94.79 s`**. [Windows solver 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
 - Uses the existing [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76) with mixed-mesh material regions and local participation weights.
 
-[Download the 2026.12.20 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.20.zip).
+[Download the 2026.12.23 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.23.zip).
 
 ## License and attribution / 许可与署名
 

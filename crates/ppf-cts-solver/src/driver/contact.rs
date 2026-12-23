@@ -229,13 +229,25 @@ impl ContactQueryProbe {
     }
 
     #[cfg(feature = "cpu")]
+    fn ordered_min_count() -> usize {
+        static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MIN.get_or_init(|| {
+            if std::env::var_os("PPF_CPU_ORDERED_SMALL_THRESHOLD").is_some_and(|v| v == "1") {
+                512
+            } else {
+                1024
+            }
+        })
+    }
+
+    #[cfg(feature = "cpu")]
     unsafe fn launch_ordered<D: Device>(
         &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs,
     ) -> Result<bool, Fault> {
         let count = record.count as usize;
         let vertices = record.vertex_prop.size;
         let params = record.edge_param.size;
-        if count < 1024 || count > 4 * 1024 * 1024 || vertices == 0 || params == 0
+        if count < Self::ordered_min_count() || count > 4 * 1024 * 1024 || vertices == 0 || params == 0
             || record.x.size < vertices.saturating_mul(3)
         {
             return Ok(false);
@@ -266,7 +278,7 @@ impl ContactQueryProbe {
         count: u32, make_probe: impl FnOnce(ppf_cts_compute::Handle) -> A,
     ) -> Result<bool, Fault> {
         let count_usize = count as usize;
-        if !(1024..=4 * 1024 * 1024).contains(&count_usize) {
+        if !(Self::ordered_min_count()..=4 * 1024 * 1024).contains(&count_usize) {
             return Ok(false);
         }
         if self.witness.len() != count_usize {
@@ -471,7 +483,12 @@ impl EdgePairCache {
     unsafe fn launch_fused<D: Device>(
         &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs, shell_layout: bool,
     ) -> Result<bool, Fault> {
-        if record.count < 1024 { return Ok(false); }
+        let min_count = if std::env::var_os("PPF_CPU_ORDERED_SMALL_THRESHOLD").is_some_and(|v| v == "1") {
+            512u32
+        } else {
+            1024u32
+        };
+        if record.count < min_count { return Ok(false); }
         let Some((collect, replay, limit)) = (unsafe {
             self.records(device, record, shell_layout, Self::configured_limit())?
         }) else { return Ok(false); };
@@ -541,7 +558,15 @@ impl PointPairCache {
         const LIMIT_BITS: u32 = 5;
         const MAX_WORDS: usize = 64 * 1024 * 1024 / std::mem::size_of::<u32>();
         static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        if count < 1024 || count > (u32::MAX >> LIMIT_BITS) {
+        static MIN_COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let min_count = *MIN_COUNT.get_or_init(|| {
+            if std::env::var_os("PPF_CPU_ORDERED_SMALL_THRESHOLD").is_some_and(|v| v == "1") {
+                512
+            } else {
+                1024
+            }
+        });
+        if count < min_count || count > (u32::MAX >> LIMIT_BITS) {
             return Ok(false);
         }
         let lanes = count as usize;
@@ -662,6 +687,10 @@ pub struct Contact {
     point_query_probe: ContactQueryProbe,
     #[cfg(feature = "cpu")]
     point_pair_cache: PointPairCache,
+    #[cfg(feature = "cpu")]
+    pp_query_probe: ppf_cts_compute::Buffer<Aabb>,
+    #[cfg(feature = "cpu")]
+    pp_query_host: Vec<Aabb>,
     /// The intersection scan's own query boxes, which carry no ghat margin.
     /// Device-resident for the reason above: the scan walks them by handle.
     scan_edge_query: ppf_cts_compute::Buffer<Aabb>,
@@ -828,10 +857,16 @@ impl Contact {
             point_query_probe: ContactQueryProbe::default(),
             #[cfg(feature = "cpu")]
             point_pair_cache: PointPairCache::default(),
+            #[cfg(feature = "cpu")]
+            pp_query_probe: ppf_cts_compute::Buffer::none(),
+            #[cfg(feature = "cpu")]
+            pp_query_host: Vec::new(),
             scan_edge_query: ppf_cts_compute::Buffer::none(),
             scan_vertex_query: ppf_cts_compute::Buffer::none(),
-            zero_offset_scan: (std::env::var_os("PPF_INTERSECTION_SKIP_ZERO_OFFSET").map_or(cfg!(cuda_backend), |value| value == "1"))
-                .then(|| intersection::ZeroOffsetProof::from_scene(data)),
+            zero_offset_scan: parse_intersection_skip_zero_offset(
+                std::env::var_os("PPF_INTERSECTION_SKIP_ZERO_OFFSET").as_deref(),
+            )
+            .then(|| intersection::ZeroOffsetProof::from_scene(data)),
             cx: ReadbackBuffer::default(),
             cy: ReadbackBuffer::default(),
             cz: ReadbackBuffer::default(),
@@ -2168,7 +2203,8 @@ impl Contact {
         // A live placeholder is required by the generated arena ABI. Its
         // slots are never accessed with the memory bridge disabled.
         let fallback = a.residual;
-        let record = ContactPointPointTraverseArgs {
+        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
+        let mut record = ContactPointPointTraverseArgs {
             memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
             memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
             memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
@@ -2231,6 +2267,19 @@ impl Contact {
             count: queries as u32,
             seam_arena_count: 0,
         };
+        #[cfg(feature = "cpu")]
+        {
+            static PP_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let pp_probe_on = *PP_PROBE.get_or_init(|| {
+                !std::env::var_os("PPF_CPU_PP_QUERY_PROBE")
+                    .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+            });
+            if pp_probe_on && a.start_link.present == 0 && self.grains == 0 {
+                if let Some(masked) = unsafe { self.probe_point_point_queries_cpu(device, &record, query)? } {
+                    record.query = masked;
+                }
+            }
+        }
         // Safety: every buffer the record names is borrowed for the whole call.
         {
             let _phase = crate::driver::phase::start("assembly.contact.point_point.traverse");
@@ -5846,5 +5895,284 @@ impl Contact {
             return Err(Fatal::invariant("MESH_ROUNDED_ACCEPT_UNRESOLVED: invalid swept time"));
         }
         Ok(time>=1.0)
+    }
+
+    /// Variant for B31 `trial == 0` right after B28's `refresh_leaves`.
+    /// On the host backend, verifies componentwise via zero-copy views that
+    /// every swept coordinate of `[origin, origin + ceiling*(candidate-origin)]`
+    /// lies strictly within B28's leaf bounds `[origin, origin + ceiling*(proposed-origin)]`
+    /// under both mul-add and FMA rounding. If so, skips the redundant `refresh_leaves`
+    /// while still executing the exact `line_search` over the superset BVH.
+    /// Returns `(pass, skipped_refit)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn certify_rounded_candidate_reuse_b28<D:Device>(
+        &mut self,device:&mut D,data:&DataSet,mesh:MeshRefs,param:&ParamSet,
+        origin:ppf_cts_compute::Handle,proposed:ppf_cts_compute::Handle,
+        candidate:ppf_cts_compute::Handle,windows:Windows,
+    )->FatalResult<(bool,bool)> {
+        let ceiling=param.line_search_max_t;
+        if !ceiling.is_finite() || ceiling<1.0 {
+            return Err(Fatal::invariant("MESH_ROUNDED_ACCEPT_UNRESOLVED: CCD ceiling cannot certify full endpoint"));
+        }
+        let skip_refit = self.b28_encloses_candidate_host(device, origin, proposed, candidate, ceiling);
+        if !skip_refit {
+            self.refresh_leaves(device,data,mesh,origin,candidate,ceiling,windows)?;
+        }
+        let filter=self.line_search(device,data,mesh,param,origin,candidate,windows)?;
+        if let Some(overlap)=filter.overlapping_start() {
+            return Err(Fatal::invariant(format!("MESH_ROUNDED_ACCEPT_UNRESOLVED: overlapping origin: {}",overlap.describe())));
+        }
+        let time=filter.time_of_impact();
+        if !time.is_finite() || time<0.0 || time>ceiling {
+            return Err(Fatal::invariant("MESH_ROUNDED_ACCEPT_UNRESOLVED: invalid swept time"));
+        }
+        Ok((time>=1.0, skip_refit))
+    }
+
+    fn b28_encloses_candidate_host<D:Device>(
+        &self, device: &D, origin: ppf_cts_compute::Handle,
+        proposed: ppf_cts_compute::Handle, candidate: ppf_cts_compute::Handle, ceiling: f32,
+    ) -> bool {
+        if device.info().backend != "host" || self.vertices == 0 {
+            return false;
+        }
+        let Some(n) = self.vertices.checked_mul(3) else { return false; };
+        let Some(bytes) = n.checked_mul(std::mem::size_of::<f32>()) else { return false; };
+        if origin.size < n as u32 || proposed.size < n as u32 || candidate.size < n as u32 {
+            return false;
+        }
+        let (Ok(Some(op)), Ok(Some(pp)), Ok(Some(cp))) = (
+            unsafe { device.cpu_host_view(origin, 0, bytes) },
+            unsafe { device.cpu_host_view(proposed, 0, bytes) },
+            unsafe { device.cpu_host_view(candidate, 0, bytes) },
+        ) else {
+            return false;
+        };
+        let orig = unsafe { std::slice::from_raw_parts(op.as_ptr().cast::<f32>(), n) };
+        let prop = unsafe { std::slice::from_raw_parts(pp.as_ptr().cast::<f32>(), n) };
+        let cand = unsafe { std::slice::from_raw_parts(cp.as_ptr().cast::<f32>(), n) };
+        b28_encloses_swept_candidate_slice(orig, prop, cand, ceiling)
+    }
+
+    #[cfg(feature = "cpu")]
+    unsafe fn probe_point_point_queries_cpu<D: Device>(
+        &mut self,
+        device: &mut D,
+        record: &ContactPointPointTraverseArgs,
+        query: ppf_cts_compute::Handle,
+    ) -> Result<Option<ppf_cts_compute::Handle>, Fault> {
+        use rayon::prelude::*;
+        if device.info().backend != "host" {
+            return Ok(None);
+        }
+        let queries = record.count as usize;
+        let vertices = self.vertices;
+        let node_count = self.vertex_tree.node_count as usize;
+        let root = self.vertex_tree.root;
+        let param_count = record.vertex_param.size as usize;
+        if queries == 0 || queries > vertices || node_count == 0 || root as usize >= node_count
+            || param_count == 0
+            || self.vertex_tree.node.len() < node_count.saturating_mul(2)
+            || self.vertex_tree.aabb.len() < node_count
+            || record.x.size < (vertices as u32).saturating_mul(3)
+            || record.vertex_prop.size < vertices as u32
+            || query.size < queries as u32
+        {
+            return Ok(None);
+        }
+        let _phase = crate::driver::phase::start("assembly.contact.pp_query_probe");
+        let kept_count = {
+            let Some(x_ptr) = device.cpu_host_view(record.x, 0, vertices * 3 * std::mem::size_of::<f32>())? else { return Ok(None); };
+            let Some(vp_ptr) = device.cpu_host_view(record.vertex_prop, 0, vertices * std::mem::size_of::<crate::data::VertexProp>())? else { return Ok(None); };
+            let Some(pa_ptr) = device.cpu_host_view(record.vertex_param, 0, param_count * std::mem::size_of::<crate::data::VertexParam>())? else { return Ok(None); };
+            let Some(nd_ptr) = device.cpu_host_view(self.vertex_tree.node.handle(), 0, node_count * 2 * std::mem::size_of::<u32>())? else { return Ok(None); };
+            let Some(ab_ptr) = device.cpu_host_view(self.vertex_tree.aabb.handle(), 0, node_count * std::mem::size_of::<Aabb>())? else { return Ok(None); };
+            let Some(qr_ptr) = device.cpu_host_view(query, 0, queries * std::mem::size_of::<Aabb>())? else { return Ok(None); };
+
+            let x = std::slice::from_raw_parts(x_ptr.as_ptr().cast::<f32>(), vertices * 3);
+            let props = std::slice::from_raw_parts(vp_ptr.as_ptr().cast::<crate::data::VertexProp>(), vertices);
+            let params = std::slice::from_raw_parts(pa_ptr.as_ptr().cast::<crate::data::VertexParam>(), param_count);
+            let nodes = std::slice::from_raw_parts(nd_ptr.as_ptr().cast::<u32>(), node_count * 2);
+            let aabbs = std::slice::from_raw_parts(ab_ptr.as_ptr().cast::<Aabb>(), node_count);
+            let src_queries = std::slice::from_raw_parts(qr_ptr.as_ptr().cast::<Aabb>(), queries);
+
+            self.pp_query_host.resize(queries, Aabb::default());
+            let dst_queries = &mut self.pp_query_host[..queries];
+            let kept = std::sync::atomic::AtomicUsize::new(0);
+            let overlap = |a: &Aabb, b: &Aabb| -> bool {
+                a.active && b.active
+                    && a.min[0] <= b.max[0] && a.max[0] >= b.min[0]
+                    && a.min[1] <= b.max[1] && a.max[1] >= b.min[1]
+                    && a.min[2] <= b.max[2] && a.max[2] >= b.min[2]
+            };
+            dst_queries.par_iter_mut().enumerate().for_each(|(i, out)| {
+                let mut qb = src_queries[i];
+                if !qb.active {
+                    *out = qb;
+                    return;
+                }
+                let prop_a = props[i];
+                let Some(&pa) = params.get(prop_a.param_index as usize) else {
+                    *out = qb;
+                    kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                if !pa.ghat.is_finite() || !pa.offset.is_finite() {
+                    *out = qb;
+                    kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                let px = x[3 * i];
+                let py = x[3 * i + 1];
+                let pz = x[3 * i + 2];
+                let mut stack = [0_u32; 128];
+                let mut head = 1_usize;
+                stack[0] = root;
+                let mut hit = false;
+                while head > 0 {
+                    head -= 1;
+                    let idx = stack[head] as usize;
+                    if idx >= node_count {
+                        hit = true;
+                        break;
+                    }
+                    if !overlap(&aabbs[idx], &qb) {
+                        continue;
+                    }
+                    let first = nodes[2 * idx];
+                    let second = nodes[2 * idx + 1];
+                    if second == 0 {
+                        if first == 0 {
+                            hit = true;
+                            break;
+                        }
+                        let other = (first - 1) as usize;
+                        if other >= i {
+                            continue;
+                        }
+                        if other >= vertices {
+                            hit = true;
+                            break;
+                        }
+                        let prop_b = props[other];
+                        let either_dyn = prop_a.fix_index == 0 || prop_b.fix_index == 0;
+                        if !either_dyn
+                            || (prop_a.pdrd_body_index != 0 && prop_a.pdrd_body_index == prop_b.pdrd_body_index)
+                            || (prop_a.collider && prop_b.collider)
+                        {
+                            continue;
+                        }
+                        let Some(&pb) = params.get(prop_b.param_index as usize) else {
+                            hit = true;
+                            break;
+                        };
+                        let reach = 0.5_f32 * (pa.ghat + pb.ghat) + (pa.offset + pb.offset);
+                        let reach_hi = reach * (1.0_f32 + 1.0e-5_f32) + 1.0e-30_f32;
+                        let reach_hi2 = reach_hi * reach_hi;
+                        if !pb.ghat.is_finite() || !pb.offset.is_finite() || !reach_hi2.is_finite() {
+                            hit = true;
+                            break;
+                        }
+                        let dx = px - x[3 * other];
+                        let dy = py - x[3 * other + 1];
+                        let dz = pz - x[3 * other + 2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if !(d2 > reach_hi2) {
+                            hit = true;
+                            break;
+                        }
+                    } else {
+                        if head + 2 >= 128 || first == 0 || second == 0 {
+                            hit = true;
+                            break;
+                        }
+                        stack[head] = first - 1;
+                        stack[head + 1] = second - 1;
+                        head += 2;
+                    }
+                }
+                if hit {
+                    kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    qb.active = false;
+                }
+                *out = qb;
+            });
+            kept.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("PPF_CPU_PP_QUERY_PROBE_TRACE").is_some_and(|v| v == "1")) {
+            eprintln!("PPF_CPU_PP_QUERY_PROBE queries={queries} kept={kept_count}");
+        }
+        if kept_count == queries {
+            return Ok(None);
+        }
+        self.pp_query_probe.size(device, queries, AllocLabel("contact.pp_query_probe"))?;
+        self.pp_query_probe.write(device, 0, &self.pp_query_host[..queries])?;
+        Ok(Some(self.pp_query_probe.handle()))
+    }
+}
+
+pub(super) fn parse_intersection_skip_zero_offset(value: Option<&std::ffi::OsStr>) -> bool {
+    value.map_or(true, |v| v == "1")
+}
+
+/// Exact IEEE-754 enclosure check proving every vertex's extrapolated segment
+/// `[origin, origin + ceiling * (candidate - origin)]` sits inside the B28
+/// leaf bounds `[origin, origin + ceiling * (proposed - origin)]` under both
+/// mul-add and FMA rounding modes.
+pub(super) fn b28_encloses_swept_candidate_slice(
+    orig: &[f32], prop: &[f32], cand: &[f32], ceiling: f32,
+) -> bool {
+    if !ceiling.is_finite() || ceiling < 1.0 || orig.is_empty()
+        || orig.len() != prop.len() || orig.len() != cand.len()
+    {
+        return false;
+    }
+    for ((&x0, &x1), &q) in orig.iter().zip(prop).zip(cand) {
+        if !x0.is_finite() || !x1.is_finite() || !q.is_finite() {
+            return false;
+        }
+        let d_prop = x1 - x0;
+        let d_cand = q - x0;
+        let z1_ma = x0 + ceiling * d_prop;
+        let z1_fma = ceiling.mul_add(d_prop, x0);
+        let zq_ma = x0 + ceiling * d_cand;
+        let zq_fma = ceiling.mul_add(d_cand, x0);
+        if !z1_ma.is_finite() || !z1_fma.is_finite() || !zq_ma.is_finite() || !zq_fma.is_finite() {
+            return false;
+        }
+        // Conservative intersection of the mul-add and FMA B28 intervals.
+        let lo = x0.min(z1_ma).max(x0.min(z1_fma));
+        let hi = x0.max(z1_ma).min(x0.max(z1_fma));
+        if q < lo || q > hi || zq_ma < lo || zq_ma > hi || zq_fma < lo || zq_fma > hi {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod wave6b_contact_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn intersection_skip_zero_offset_defaults_on_with_escape_hatch() {
+        assert!(parse_intersection_skip_zero_offset(None));
+        assert!(parse_intersection_skip_zero_offset(Some(OsStr::new("1"))));
+        assert!(!parse_intersection_skip_zero_offset(Some(OsStr::new("0"))));
+        assert!(!parse_intersection_skip_zero_offset(Some(OsStr::new("off"))));
+    }
+
+    #[test]
+    fn b28_enclosure_accepts_interior_and_rejects_overshoot_or_nonfinite() {
+        assert!(b28_encloses_swept_candidate_slice(&[0.0, 2.0], &[1.0, -2.0], &[0.5, 0.0], 1.0));
+        assert!(b28_encloses_swept_candidate_slice(&[0.0], &[1.0], &[1.0], 1.5));
+        assert!(!b28_encloses_swept_candidate_slice(&[0.0], &[1.0], &[1.0001], 1.0));
+        assert!(!b28_encloses_swept_candidate_slice(&[0.0], &[1.0], &[-0.0001], 1.0));
+        assert!(!b28_encloses_swept_candidate_slice(&[0.0], &[1.0], &[f32::NAN], 1.0));
+        assert!(!b28_encloses_swept_candidate_slice(&[0.0], &[1.0], &[0.5], 0.99));
+        assert!(!b28_encloses_swept_candidate_slice(&[], &[], &[], 1.0));
     }
 }

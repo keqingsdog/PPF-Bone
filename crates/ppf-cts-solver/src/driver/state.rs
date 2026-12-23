@@ -2258,8 +2258,7 @@ impl SolverState {
                 "host" => covered_point_edge::requested(),
                 // The generated CUDA entry rejects the same nonempty CSR
                 // rows before pair admission, materials or ACCD.
-                "cuda" => std::env::var_os("PPF_CUDA_CCD_SKIP_COVERED_POINT_EDGE")
-                    .is_some_and(|value| value == "1"),
+                "cuda" => covered_point_edge::cuda_requested(),
                 _ => false,
             };
             self.covered_point_edges = certify_covered_edges

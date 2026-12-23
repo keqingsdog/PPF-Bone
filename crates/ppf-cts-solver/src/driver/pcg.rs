@@ -88,6 +88,7 @@ pub(super) mod runtime_auto_policy;
 mod full_body_factor;
 #[path = "full_body_native.rs"]
 mod full_body_native;
+pub(super) use full_body_native::Scratch as FullBodyScratch;
 use ppf_cts_compute::{AllocLabel, Buffer, Device, Encoder, EncoderExt, Fault, ReadbackBuffer};
 use super::kernels::{
     Mat3MulArgs, PcgAlphaTermsArgs, PcgBetaResidentArgs,
@@ -1064,6 +1065,16 @@ pub struct Workspace {
     x_comp: Buffer<f32>,
     mesh_rank3: mesh_rank3::History,
     pub(super) residual_policy: crate::args::MeshResidualPolicy,
+    // Reusable symbolic plan & adaptive trigger state for pure-mesh Cholesky (`<= 6144` verts).
+    pure_mesh_symbolic: super::mesh_amm_precond::SymbolicCache,
+    pure_mesh_tmp_a: Vec<f32>,
+    pure_mesh_tmp_b: Vec<f32>,
+    pure_mesh_prev_rows: u32,
+    pure_mesh_last_bj_iters: u32,
+    pure_mesh_last_bj_ms: f64,
+    pure_mesh_last_chol_ms: f64,
+    pure_mesh_chol_streak: u32,
+    pure_mesh_cooldown: u32,
     ap: Buffer<f32>,
     /// THE RESIDUAL CARRIES A MIRROR, because the convergence test reads its
     /// L1 norm on the host once per iteration. That host dependency is not new:
@@ -1400,6 +1411,78 @@ pub(super) fn solve_with_mesh_rank3<D: Device>(
     let rows = op.rows();
     let n = 3 * rows as usize;
     assert_eq!(work.ap.len(), n, "the workspace was sized for a different scene");
+    let is_host = device.info().backend == "host";
+    let forced_cpu = is_host && cpu_mesh_cholesky_enabled();
+    let adaptive_enabled = pure_mesh_adaptive_cholesky_enabled();
+    if work.pure_mesh_prev_rows != rows {
+        work.pure_mesh_prev_rows = rows;
+        work.pure_mesh_last_bj_iters = 0;
+        work.pure_mesh_last_bj_ms = 0.0;
+        work.pure_mesh_last_chol_ms = 0.0;
+        work.pure_mesh_chol_streak = 0;
+        work.pure_mesh_cooldown = 0;
+    }
+    let est_factor_ms = if work.pure_mesh_last_chol_ms > 0.0 {
+        work.pure_mesh_last_chol_ms
+    } else {
+        (rows as f64) * (rows as f64) / 1.0e6
+    };
+    let try_chol = n > 0
+        && should_try_adaptive_pure_mesh_cholesky(
+            adaptive_enabled,
+            forced_cpu,
+            is_host,
+            rows as usize,
+            schwarz.is_some(),
+            work.pure_mesh_prev_rows as usize,
+            work.pure_mesh_last_bj_iters,
+            work.pure_mesh_last_bj_ms,
+            work.pure_mesh_last_chol_ms,
+            est_factor_ms,
+            work.pure_mesh_chol_streak,
+            work.pure_mesh_cooldown,
+        );
+    if try_chol {
+        let chol_t0 = std::time::Instant::now();
+        let allow_shifted = !matches!(
+            std::env::var("PPF_MIXED_AMM_ALLOW_SHIFTED").as_deref(),
+            Ok("0") | Ok("off") | Ok("OFF")
+        );
+        let chol_res = try_solve_pure_mesh_cholesky(
+            device, op, b, x, work, tolerance, max_iterations, policy, forced_cpu, allow_shifted,
+        )?;
+        let chol_ms = chol_t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some((report, nnz_l)) = chol_res {
+            // Only record steady-state cached Cholesky latency into the cost-benefit
+            // guard so a one-time symbolic AMD miss never locks out cached solves.
+            if work.pure_mesh_symbolic.last_cache_hit {
+                work.pure_mesh_last_chol_ms = chol_ms;
+            }
+            work.pure_mesh_chol_streak = work.pure_mesh_chol_streak.saturating_add(1);
+            if std::env::var_os("PPF_MIXED_PRECOND_TRACE").is_some_and(|v| v == "1")
+                || std::env::var_os("PPF_PURE_MESH_CHOLESKY_TRACE").is_some_and(|v| v == "1")
+            {
+                eprintln!(
+                    "PPF_PURE_MESH_CHOL rows={rows} nnz_l={nnz_l} backend={} forced={forced_cpu} it={} res={:.3e} ms={chol_ms:.3} hit={}",
+                    device.info().backend,
+                    report.iterations,
+                    report.relative_residual,
+                    work.pure_mesh_symbolic.last_cache_hit,
+                );
+            }
+            return Ok(report);
+        }
+        // Fail-closed fallback to native BJ with short cooldown.
+        work.pure_mesh_chol_streak = 0;
+        work.pure_mesh_cooldown = 4;
+    } else if work.pure_mesh_cooldown > 0 {
+        work.pure_mesh_cooldown -= 1;
+    }
+    let bj_t0 = if adaptive_enabled && schwarz.is_none() && rows as usize <= super::mesh_amm_precond::MAX_VERTICES {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
 
     let Workspace {
         x_comp,
@@ -2191,6 +2274,11 @@ pub(super) fn solve_with_mesh_rank3<D: Device>(
     if let Some((state, scope)) = rank.as_mut() {
         state.finish(device, x, *scope, &report, tolerance, n)?;
     }
+    if let Some(t0) = bj_t0 {
+        work.pure_mesh_last_bj_iters = report.iterations;
+        work.pure_mesh_last_bj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        work.pure_mesh_chol_streak = 0;
+    }
     Ok(report)
 }
 
@@ -2507,6 +2595,31 @@ mod tests {
     use super::*;
     use crate::driver::launch::host_device;
     use crate::driver::spmv;
+
+    #[test]
+    fn retain_precond_on_restart_env_parsing() {
+        assert!(parse_retain_precond_on_restart(None));
+        assert!(parse_retain_precond_on_restart(Some("")));
+        assert!(parse_retain_precond_on_restart(Some("1")));
+        assert!(parse_retain_precond_on_restart(Some("on")));
+        assert!(!parse_retain_precond_on_restart(Some("0")));
+        assert!(!parse_retain_precond_on_restart(Some("off")));
+        assert!(!parse_retain_precond_on_restart(Some("OFF")));
+    }
+
+    #[test]
+    fn mixed_abb_precond_env_parsing() {
+        assert!(parse_mixed_abb_precond(None, true));
+        assert!(!parse_mixed_abb_precond(None, false));
+        assert!(parse_mixed_abb_precond(Some("1"), false));
+        assert!(parse_mixed_abb_precond(Some("on"), false));
+        assert!(parse_mixed_abb_precond(Some("ON"), false));
+        assert!(!parse_mixed_abb_precond(Some("0"), true));
+        assert!(!parse_mixed_abb_precond(Some("off"), true));
+        assert!(!parse_mixed_abb_precond(Some("OFF"), true));
+        assert!(parse_mixed_abb_precond(Some("unexpected"), true));
+        assert!(!parse_mixed_abb_precond(Some("unexpected"), false));
+    }
 
     #[test]
     fn failed_cpu_refinement_charges_only_the_resident_iteration_counter() {
@@ -5211,6 +5324,859 @@ impl FactorIterationDebt {
     }
 }
 
+fn parse_retain_precond_on_restart(value: Option<&str>) -> bool {
+    !matches!(value, Some("0" | "off" | "OFF"))
+}
+
+fn retain_precond_on_restart_enabled() -> bool {
+    parse_retain_precond_on_restart(std::env::var("PPF_PCG_RETAIN_PRECOND_ON_RESTART").ok().as_deref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixedPrecondToggle {
+    Default,
+    On,
+    Off,
+}
+
+fn parse_mixed_precond_toggle(value: Option<&str>) -> MixedPrecondToggle {
+    match value {
+        Some("0" | "off" | "OFF") => MixedPrecondToggle::Off,
+        Some("1" | "on" | "ON") => MixedPrecondToggle::On,
+        _ => MixedPrecondToggle::Default,
+    }
+}
+
+fn mixed_abb_precond_toggle() -> MixedPrecondToggle {
+    parse_mixed_precond_toggle(std::env::var("PPF_MIXED_ABB_PRECOND").ok().as_deref())
+}
+
+fn mixed_amm_precond_toggle() -> MixedPrecondToggle {
+    parse_mixed_precond_toggle(std::env::var("PPF_MIXED_AMM_PRECOND").ok().as_deref())
+}
+
+fn mixed_schur_precond_toggle() -> MixedPrecondToggle {
+    parse_mixed_precond_toggle(std::env::var("PPF_MIXED_SCHUR_PRECOND").ok().as_deref())
+}
+
+fn should_build_mixed_schur(
+    toggle: MixedPrecondToggle,
+    default_enabled: bool,
+    has_body_inverse: bool,
+    has_body_host_tree: bool,
+) -> bool {
+    if has_body_inverse || has_body_host_tree {
+        return false;
+    }
+    match toggle {
+        MixedPrecondToggle::Off => false,
+        MixedPrecondToggle::On => true,
+        MixedPrecondToggle::Default => default_enabled,
+    }
+}
+
+/// Pure classifier deciding whether a custom mixed preconditioner (`Schur` /
+/// `AMM` / `ABB`) has become numerically unstable and must fall back to the
+/// native preconditioner within the same linear solve.
+#[inline]
+fn custom_mixed_instability_reason(
+    rz_f64: f64,
+    prp_f64: f64,
+    alpha: f32,
+    residual: f32,
+    bad_res_streak: u32,
+    iteration: u32,
+    max_iterations: u32,
+) -> Option<&'static str> {
+    if !rz_f64.is_finite() || rz_f64 <= 0.0 {
+        return Some("nonpositive_rz");
+    }
+    if !prp_f64.is_finite() || prp_f64 <= 0.0 || !alpha.is_finite() || alpha <= 0.0 {
+        return Some("nonpositive_curvature");
+    }
+    if !residual.is_finite() {
+        return Some("nonfinite_residual");
+    }
+    if residual > 1.0e3 || (bad_res_streak >= 16 && residual > 10.0) {
+        return Some("residual_blowup");
+    }
+    if iteration >= max_iterations {
+        return Some("iteration_cap");
+    }
+    None
+}
+
+fn should_build_mixed_abb(
+    toggle: MixedPrecondToggle,
+    default_enabled: bool,
+    has_body_factor: bool,
+    has_mesh_amm: bool,
+) -> bool {
+    match toggle {
+        MixedPrecondToggle::Off => false,
+        MixedPrecondToggle::On => true,
+        MixedPrecondToggle::Default => default_enabled && (!has_body_factor || has_mesh_amm),
+    }
+}
+
+fn should_build_mixed_amm(
+    toggle: MixedPrecondToggle,
+    default_enabled: bool,
+    has_body_inverse: bool,
+    has_body_host_tree: bool,
+) -> bool {
+    if has_body_inverse || has_body_host_tree {
+        return false;
+    }
+    match toggle {
+        MixedPrecondToggle::Off => false,
+        MixedPrecondToggle::On => true,
+        MixedPrecondToggle::Default => default_enabled,
+    }
+}
+
+fn apply_combined_mixed_host_precond<D: Device>(
+    device: &mut D,
+    amm: &mut super::mesh_amm_precond::MeshAmmPrecond,
+    full: &mut full_body_native::MixedBodyPrecond,
+    r_handle: ppf_cts_compute::Handle,
+    z_handle: ppf_cts_compute::Handle,
+    body_base: usize,
+    bodies: usize,
+    dim: usize,
+    r_buf: &mut Vec<f32>,
+    z_buf: &mut Vec<f32>,
+) -> Result<bool, Fault> {
+    if body_base != amm.len()
+        || body_base.checked_add(bodies.checked_mul(6).unwrap_or(usize::MAX)) != Some(dim)
+        || dim > r_handle.size as usize
+        || dim > z_handle.size as usize
+    {
+        return Ok(false);
+    }
+    let bytes = dim * 4;
+    if device.info().backend == "host" {
+        let r_view = unsafe { device.cpu_host_view(r_handle, 0, bytes)? };
+        let z_view = unsafe { device.cpu_host_view(z_handle, 0, bytes)? };
+        if let (Some(rv), Some(zv)) = (r_view, z_view) {
+            let rp = rv.as_ptr();
+            let zp = zv.as_ptr();
+            if (rp as usize) % 4 == 0 && (zp as usize) % 4 == 0 && rp != zp {
+                let r_slice = unsafe { std::slice::from_raw_parts(rp.cast::<f32>(), dim) };
+                let z_slice = unsafe { std::slice::from_raw_parts_mut(zp.cast::<f32>(), dim) };
+                let ok = amm.solve_in_place(&r_slice[..body_base], &mut z_slice[..body_base])
+                    && full.solve_slice(&r_slice[body_base..dim], &mut z_slice[body_base..dim]);
+                return Ok(ok);
+            }
+        }
+    }
+    // Single D2H + orthogonal host solve on (0..body_base, body_base..dim) + single H2D.
+    r_buf.resize(dim, 0.0);
+    z_buf.resize(dim, 0.0);
+    let r_bytes = unsafe { std::slice::from_raw_parts_mut(r_buf.as_mut_ptr().cast::<u8>(), bytes) };
+    device.read(r_handle, 0, r_bytes)?;
+    let ok = amm.solve_in_place(&r_buf[..body_base], &mut z_buf[..body_base])
+        && full.solve_slice(&r_buf[body_base..dim], &mut z_buf[body_base..dim]);
+    if !ok {
+        return Ok(false);
+    }
+    let z_bytes = unsafe { std::slice::from_raw_parts(z_buf.as_ptr().cast::<u8>(), bytes) };
+    device.write(z_handle, 0, z_bytes)?;
+    Ok(true)
+}
+
+fn parse_mixed_abb_precond(value: Option<&str>, default_enabled: bool) -> bool {
+    match parse_mixed_precond_toggle(value) {
+        MixedPrecondToggle::Off => false,
+        MixedPrecondToggle::On => true,
+        MixedPrecondToggle::Default => default_enabled,
+    }
+}
+
+fn mixed_precond_default_enabled(backend: &str) -> bool {
+    matches!(backend, "cpu" | "cuda")
+}
+
+fn mixed_abb_precond_enabled() -> bool {
+    parse_mixed_abb_precond(
+        std::env::var("PPF_MIXED_ABB_PRECOND").ok().as_deref(),
+        mixed_precond_default_enabled(env!("PPF_BACKEND")),
+    )
+}
+
+fn parse_mixed_amm_precond(value: Option<&str>, default_enabled: bool) -> bool {
+    match parse_mixed_precond_toggle(value) {
+        MixedPrecondToggle::Off => false,
+        MixedPrecondToggle::On => true,
+        MixedPrecondToggle::Default => default_enabled,
+    }
+}
+
+fn mixed_amm_precond_enabled() -> bool {
+    parse_mixed_amm_precond(
+        std::env::var("PPF_MIXED_AMM_PRECOND").ok().as_deref(),
+        mixed_precond_default_enabled(env!("PPF_BACKEND")),
+    )
+}
+
+fn parse_cpu_mesh_cholesky(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "on" | "ON"))
+}
+
+fn cpu_mesh_cholesky_enabled() -> bool {
+    parse_cpu_mesh_cholesky(std::env::var("PPF_CPU_MESH_CHOLESKY").ok().as_deref())
+}
+
+fn parse_pure_mesh_adaptive_cholesky(value: Option<&str>) -> bool {
+    !matches!(value, Some("0" | "off" | "OFF" | "false" | "FALSE"))
+}
+
+fn pure_mesh_adaptive_cholesky_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_pure_mesh_adaptive_cholesky(
+            std::env::var("PPF_PURE_MESH_ADAPTIVE_CHOLESKY").ok().as_deref(),
+        )
+    })
+}
+
+/// Static + dynamic dual gate for adaptive pure-mesh `MeshAmmPrecond` (`<= 6144` verts).
+#[allow(clippy::too_many_arguments)]
+fn should_try_adaptive_pure_mesh_cholesky(
+    enabled: bool,
+    forced_cpu: bool,
+    is_host: bool,
+    rows: usize,
+    has_schwarz: bool,
+    prev_rows: usize,
+    last_bj_iters: u32,
+    last_bj_ms: f64,
+    last_chol_ms: f64,
+    est_factor_ms: f64,
+    chol_streak: u32,
+    cooldown: u32,
+) -> bool {
+    if rows == 0 || rows > super::mesh_amm_precond::MAX_VERTICES || has_schwarz {
+        return false;
+    }
+    if forced_cpu && is_host {
+        return true;
+    }
+    if !enabled || cooldown > 0 || prev_rows != rows || chol_streak >= 128 {
+        return false;
+    }
+    // Real measured cost-benefit guard: once Cholesky has run at least once on
+    // this scene, stay on native BJ whenever BJ is within 1.15x of Cholesky.
+    if last_chol_ms > 0.0 && last_bj_ms > 0.0 && last_bj_ms <= last_chol_ms * 1.15 {
+        return false;
+    }
+    if is_host {
+        if rows <= 2048 {
+            last_bj_iters >= 96
+        } else {
+            last_bj_iters >= 192
+        }
+    } else if rows <= 2048 {
+        last_bj_iters >= 180
+    } else {
+        last_bj_iters >= 320 && last_bj_ms.is_finite() && est_factor_ms.is_finite() && last_bj_ms > 2.5 * est_factor_ms
+    }
+}
+
+fn parse_pcg_dot64(value: Option<&str>, default_enabled: bool) -> bool {
+    match value {
+        Some("0" | "off" | "OFF") => false,
+        Some("1" | "on" | "ON") => true,
+        _ => default_enabled,
+    }
+}
+
+fn pcg_dot64_enabled() -> bool {
+    parse_pcg_dot64(
+        std::env::var("PPF_PCG_DOT64").ok().as_deref(),
+        env!("PPF_BACKEND") == "cpu",
+    )
+}
+
+#[inline]
+unsafe fn try_dot_f64<D: Device>(
+    device: &mut D,
+    a: ppf_cts_compute::Handle,
+    b: ppf_cts_compute::Handle,
+    n: usize,
+) -> Result<Option<f64>, Fault> {
+    if n == 0 {
+        return Ok(Some(0.0));
+    }
+    if device.info().backend != "host" {
+        return Ok(None);
+    }
+    let bytes = n * 4;
+    let Some(va) = device.cpu_host_view(a, 0, bytes)? else {
+        return Ok(None);
+    };
+    let Some(vb) = device.cpu_host_view(b, 0, bytes)? else {
+        return Ok(None);
+    };
+    let pa = va.as_ptr();
+    let pb = vb.as_ptr();
+    if (pa as usize) % 4 != 0 || (pb as usize) % 4 != 0 {
+        return Ok(None);
+    }
+    let sa = std::slice::from_raw_parts(pa.cast::<f32>(), n);
+    let sb = std::slice::from_raw_parts(pb.cast::<f32>(), n);
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        s0 += (sa[i] as f64) * (sb[i] as f64);
+        s1 += (sa[i + 1] as f64) * (sb[i + 1] as f64);
+        s2 += (sa[i + 2] as f64) * (sb[i + 2] as f64);
+        s3 += (sa[i + 3] as f64) * (sb[i + 3] as f64);
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        sum += (sa[i] as f64) * (sb[i] as f64);
+        i += 1;
+    }
+    Ok(Some(sum))
+}
+
+#[inline]
+unsafe fn try_l1_f64<D: Device>(
+    device: &mut D,
+    vec: ppf_cts_compute::Handle,
+    n: usize,
+) -> Result<Option<f64>, Fault> {
+    if n == 0 {
+        return Ok(Some(0.0));
+    }
+    if device.info().backend != "host" {
+        return Ok(None);
+    }
+    let Some(view) = device.cpu_host_view(vec, 0, n * 4)? else {
+        return Ok(None);
+    };
+    let ptr = view.as_ptr();
+    if (ptr as usize) % 4 != 0 {
+        return Ok(None);
+    }
+    let s = std::slice::from_raw_parts(ptr.cast::<f32>(), n);
+    let mut a0 = 0.0f64;
+    let mut a1 = 0.0f64;
+    let mut a2 = 0.0f64;
+    let mut a3 = 0.0f64;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a0 += s[i].abs() as f64;
+        a1 += s[i + 1].abs() as f64;
+        a2 += s[i + 2].abs() as f64;
+        a3 += s[i + 3].abs() as f64;
+        i += 4;
+    }
+    let mut sum = (a0 + a1) + (a2 + a3);
+    while i < n {
+        sum += s[i].abs() as f64;
+        i += 1;
+    }
+    Ok(Some(sum))
+}
+
+#[inline]
+unsafe fn try_l1_groups_f64<D: Device>(
+    device: &mut D,
+    residual: ppf_cts_compute::Handle,
+    norm_rows: usize,
+    norm_bodies: usize,
+    out: &mut [f32],
+) -> Result<bool, Fault> {
+    if device.info().backend != "host" {
+        return Ok(false);
+    }
+    let Some(total) = norm_bodies.checked_mul(6).and_then(|b| norm_rows.checked_add(b)) else {
+        return Ok(false);
+    };
+    if out.len() < 1 + norm_bodies {
+        return Ok(false);
+    }
+    if total == 0 {
+        out[..1 + norm_bodies].fill(0.0);
+        return Ok(true);
+    }
+    let Some(view) = device.cpu_host_view(residual, 0, total * 4)? else {
+        return Ok(false);
+    };
+    let ptr = view.as_ptr();
+    if (ptr as usize) % 4 != 0 {
+        return Ok(false);
+    }
+    let s = std::slice::from_raw_parts(ptr.cast::<f32>(), total);
+    if norm_rows > 0 {
+        let mut a0 = 0.0f64;
+        let mut a1 = 0.0f64;
+        let mut a2 = 0.0f64;
+        let mut a3 = 0.0f64;
+        let mut i = 0usize;
+        while i + 4 <= norm_rows {
+            a0 += s[i].abs() as f64;
+            a1 += s[i + 1].abs() as f64;
+            a2 += s[i + 2].abs() as f64;
+            a3 += s[i + 3].abs() as f64;
+            i += 4;
+        }
+        let mut sum = (a0 + a1) + (a2 + a3);
+        while i < norm_rows {
+            sum += s[i].abs() as f64;
+            i += 1;
+        }
+        out[0] = sum as f32;
+    } else {
+        out[0] = 0.0;
+    }
+    for body in 0..norm_bodies {
+        let base = norm_rows + 6 * body;
+        let mut sum = 0.0f64;
+        for lane in 0..6 {
+            sum += s[base + lane].abs() as f64;
+        }
+        out[1 + body] = sum as f32;
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_solve_pure_mesh_cholesky<D: Device>(
+    device: &mut D,
+    op: &Operator,
+    b: ppf_cts_compute::Handle,
+    x: ppf_cts_compute::Handle,
+    work: &mut Workspace,
+    tolerance: f32,
+    max_iterations: u32,
+    policy: crate::args::MeshResidualPolicy,
+    forced_cpu: bool,
+    allow_shifted: bool,
+) -> Result<Option<(Report, usize)>, Fault> {
+    let rows = op.rows();
+    let n = 3 * rows as usize;
+    if rows == 0 || rows as usize > super::mesh_amm_precond::MAX_VERTICES || n == 0 {
+        return Ok(None);
+    }
+    let Some(mut precond) = (unsafe {
+        super::mesh_amm_precond::MeshAmmPrecond::try_build_pure_mesh_cached(
+            device,
+            op,
+            &mut work.pure_mesh_symbolic,
+            allow_shifted,
+        )?
+    }) else {
+        return Ok(None);
+    };
+    let nnz_l = precond.factor_nnz_blocks();
+    let ap_h = work.ap.handle();
+    let r_h = work.r.handle();
+    let z_h = work.z.handle();
+    let p_h = work.p.handle();
+    let abs_h = work.row_absolute.handle();
+    let curv_h = work.row_curvature.handle();
+    let tmp_a = &mut work.pure_mesh_tmp_a;
+    let tmp_b = &mut work.pure_mesh_tmp_b;
+
+    let l1_f64 = |dev: &mut D, h: ppf_cts_compute::Handle, buf: &mut Vec<f32>| -> Result<f64, Fault> {
+        if let Some(v) = unsafe { try_l1_f64(dev, h, n)? } {
+            return Ok(v);
+        }
+        buf.resize(n, 0.0f32);
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), n * 4)
+        };
+        dev.read(h, 0, bytes)?;
+        Ok(buf.iter().map(|&v| f64::from(v.abs())).sum::<f64>())
+    };
+    let dot_f64 = |dev: &mut D, a: ppf_cts_compute::Handle, c: ppf_cts_compute::Handle, ba: &mut Vec<f32>, bb: &mut Vec<f32>| -> Result<f64, Fault> {
+        if let Some(v) = unsafe { try_dot_f64(dev, a, c, n)? } {
+            return Ok(v);
+        }
+        ba.resize(n, 0.0f32);
+        bb.resize(n, 0.0f32);
+        unsafe {
+            dev.read(a, 0, std::slice::from_raw_parts_mut(ba.as_mut_ptr().cast::<u8>(), n * 4))?;
+            dev.read(c, 0, std::slice::from_raw_parts_mut(bb.as_mut_ptr().cast::<u8>(), n * 4))?;
+        }
+        Ok(ba.iter().zip(bb.iter()).map(|(&u, &v)| (u as f64) * (v as f64)).sum())
+    };
+    let native = matches!(
+        policy,
+        crate::args::MeshResidualPolicy::Native | crate::args::MeshResidualPolicy::NativeGrouped
+    );
+
+    // Run inner solve capturing Option<Report>; recycle `precond` on every exit path.
+    let inner: Result<Option<Report>, Fault> = (|| {
+        device.run("pcg.chol.seed", |encoder| unsafe {
+            op.encode_apply(encoder, x, ap_h, abs_h, curv_h)?;
+            encode_combine_raw(encoder, b, ap_h, r_h, 1.0, -1.0, n)
+        })?;
+        let err0 = l1_f64(device, r_h, tmp_a)?;
+        if err0 == 0.0 {
+            return Ok(Some(Report {
+                outcome: Outcome::Converged,
+                iterations: 0,
+                relative_residual: 0.0,
+            }));
+        }
+        if !err0.is_finite() {
+            return Ok(None);
+        }
+        if !precond.apply(device, r_h, z_h, n)? {
+            return Ok(None);
+        }
+        device.run("pcg.chol.p0", |encoder| unsafe {
+            encode_combine_raw(encoder, z_h, p_h, p_h, 1.0, 0.0, n)
+        })?;
+        let mut rz = dot_f64(device, r_h, z_h, tmp_a, tmp_b)?;
+        if !rz.is_finite() || rz <= 0.0 {
+            return Ok(None);
+        }
+        let mut residual = 1.0f32;
+        let mut restarts = 0u32;
+        const MAX_RESTARTS: u32 = 4;
+
+        for iteration in 1..=max_iterations {
+            device.run("pcg.chol.apply", |encoder| unsafe {
+                op.encode_apply(encoder, p_h, ap_h, abs_h, curv_h)
+            })?;
+            let prp = dot_f64(device, p_h, ap_h, tmp_a, tmp_b)?;
+            if !prp.is_finite() || prp <= 0.0 {
+                if !forced_cpu {
+                    return Ok(None);
+                }
+                let absdot = if prp.is_finite() {
+                    tmp_a.resize(rows as usize, 0.0f32);
+                    unsafe {
+                        device.read(abs_h, 0, std::slice::from_raw_parts_mut(tmp_a.as_mut_ptr().cast::<u8>(), rows as usize * 4))?;
+                    }
+                    tmp_a[..rows as usize].iter().map(|&a| f64::from(a)).sum::<f64>()
+                } else {
+                    0.0
+                };
+                let outcome = if !prp.is_finite() || prp < -1e-5 * absdot {
+                    Outcome::IndefiniteMatrix
+                } else {
+                    Outcome::CurvatureTruncated
+                };
+                return Ok(Some(Report {
+                    outcome,
+                    iterations: iteration,
+                    relative_residual: residual,
+                }));
+            }
+            let alpha = (rz / prp) as f32;
+            device.run("pcg.chol.update", |encoder| unsafe {
+                encode_add_scaled(encoder, p_h, x, alpha, n)?;
+                encode_add_scaled(encoder, ap_h, r_h, -alpha, n)
+            })?;
+            residual = (l1_f64(device, r_h, tmp_a)? / err0) as f32;
+            if residual < tolerance {
+                let recursive = residual;
+                device.run("pcg.chol.true_residual", |encoder| unsafe {
+                    op.encode_apply(encoder, x, ap_h, abs_h, curv_h)?;
+                    encode_combine_raw(encoder, b, ap_h, r_h, 1.0, -1.0, n)
+                })?;
+                let true_res = (l1_f64(device, r_h, tmp_a)? / err0) as f32;
+                let accepted = if native {
+                    accepts_iterative_candidate(recursive, true_res, tolerance, true)
+                } else {
+                    true_res < tolerance
+                };
+                if accepted {
+                    return Ok(Some(Report {
+                        outcome: Outcome::Converged,
+                        iterations: iteration,
+                        relative_residual: true_res,
+                    }));
+                }
+                residual = true_res;
+                if restarts >= MAX_RESTARTS || iteration >= max_iterations || !true_res.is_finite() {
+                    if !forced_cpu {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Report {
+                        outcome: Outcome::MaxIterations,
+                        iterations: iteration,
+                        relative_residual: true_res,
+                    }));
+                }
+                restarts += 1;
+                if !precond.apply(device, r_h, z_h, n)? {
+                    if !forced_cpu {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Report {
+                        outcome: Outcome::NonSpdPreconditioner,
+                        iterations: iteration,
+                        relative_residual: true_res,
+                    }));
+                }
+                device.run("pcg.chol.restart_p", |encoder| unsafe {
+                    encode_combine_raw(encoder, z_h, p_h, p_h, 1.0, 0.0, n)
+                })?;
+                rz = dot_f64(device, r_h, z_h, tmp_a, tmp_b)?;
+                if !rz.is_finite() || rz <= 0.0 {
+                    if !forced_cpu {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Report {
+                        outcome: Outcome::NonSpdPreconditioner,
+                        iterations: iteration,
+                        relative_residual: true_res,
+                    }));
+                }
+                continue;
+            }
+            if iteration >= max_iterations || !residual.is_finite() || (!forced_cpu && residual > 1e3) {
+                if !forced_cpu {
+                    return Ok(None);
+                }
+                return Ok(Some(Report {
+                    outcome: Outcome::MaxIterations,
+                    iterations: iteration,
+                    relative_residual: residual,
+                }));
+            }
+            if !precond.apply(device, r_h, z_h, n)? {
+                if !forced_cpu {
+                    return Ok(None);
+                }
+                return Ok(Some(Report {
+                    outcome: Outcome::NonSpdPreconditioner,
+                    iterations: iteration,
+                    relative_residual: residual,
+                }));
+            }
+            let rz_next = dot_f64(device, r_h, z_h, tmp_a, tmp_b)?;
+            if !rz_next.is_finite() || rz_next <= 0.0 {
+                if !forced_cpu {
+                    return Ok(None);
+                }
+                return Ok(Some(Report {
+                    outcome: Outcome::NonSpdPreconditioner,
+                    iterations: iteration,
+                    relative_residual: residual,
+                }));
+            }
+            let beta = (rz_next / rz) as f32;
+            device.run("pcg.chol.direction", |encoder| unsafe {
+                encode_combine_raw(encoder, z_h, p_h, p_h, 1.0, beta, n)
+            })?;
+            rz = rz_next;
+        }
+        if !forced_cpu {
+            Ok(None)
+        } else {
+            Ok(Some(Report {
+                outcome: Outcome::MaxIterations,
+                iterations: max_iterations,
+                relative_residual: residual,
+            }))
+        }
+    })();
+    precond.recycle_into(&mut work.pure_mesh_symbolic);
+    inner.map(|opt| opt.map(|r| (r, nnz_l)))
+}
+
+#[cfg(test)]
+mod wave2_env_tests {
+    use super::*;
+
+    #[test]
+    fn parses_wave2_env_toggles() {
+        assert!(parse_mixed_amm_precond(None, true));
+        assert!(!parse_mixed_amm_precond(None, false));
+        assert!(!parse_mixed_amm_precond(Some("0"), true));
+        assert!(parse_mixed_amm_precond(Some("1"), false));
+        assert!(!parse_mixed_amm_precond(Some("OFF"), true));
+        assert!(parse_mixed_amm_precond(Some("on"), false));
+
+        assert!(!parse_cpu_mesh_cholesky(None));
+        assert!(!parse_cpu_mesh_cholesky(Some("0")));
+        assert!(parse_cpu_mesh_cholesky(Some("1")));
+        assert!(parse_cpu_mesh_cholesky(Some("ON")));
+
+        assert!(!parse_pcg_dot64(None, false));
+        assert!(parse_pcg_dot64(None, true));
+        assert!(parse_pcg_dot64(Some("1"), false));
+        assert!(!parse_pcg_dot64(Some("0"), true));
+    }
+
+    #[test]
+    fn adaptive_pure_mesh_cholesky_dual_gate_protects_fast_and_large_meshes() {
+        assert!(parse_pure_mesh_adaptive_cholesky(None));
+        assert!(parse_pure_mesh_adaptive_cholesky(Some("1")));
+        assert!(!parse_pure_mesh_adaptive_cholesky(Some("0")));
+        assert!(!parse_pure_mesh_adaptive_cholesky(Some("off")));
+        assert!(!parse_pure_mesh_adaptive_cholesky(Some("OFF")));
+
+        // cloth_block-jacobi (900 verts, ~41 iters): NEVER triggers.
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 900, false, 900, 41, 2.0, 0.0, 1.0, 0, 0));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, false, 900, false, 900, 41, 0.9, 0.0, 1.0, 0, 0));
+
+        // cloth_schwarz: NEVER triggers.
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 1272, true, 1272, 500, 20.0, 0.0, 1.0, 0, 0));
+
+        // fx_fold_block-jacobi (1272 verts, ~440 iters): triggers on both CPU & CUDA when faster than BJ.
+        assert!(should_try_adaptive_pure_mesh_cholesky(true, false, true, 1272, false, 1272, 444, 29.0, 5.5, 5.5, 0, 0));
+        assert!(should_try_adaptive_pure_mesh_cholesky(true, false, false, 1272, false, 1272, 438, 9.5, 5.5, 5.5, 0, 0));
+        // Real measured cost-benefit guard: disables Cholesky when BJ is within 1.15x.
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, false, 1272, false, 1272, 438, 9.5, 11.5, 11.5, 0, 0));
+
+        // cloth_10k_sphere_floor (5184 verts, max_it=145, CUDA=1.75ms): NEVER triggers.
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 5184, false, 5184, 145, 20.0, 0.0, 26.9, 0, 0));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, false, 5184, false, 5184, 145, 1.8, 0.0, 26.9, 0, 0));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, false, 5184, false, 5184, 350, 20.0, 0.0, 26.9, 0, 0));
+        assert!(should_try_adaptive_pure_mesh_cholesky(true, false, false, 5184, false, 5184, 350, 80.0, 0.0, 26.9, 0, 0));
+
+        // Hard guards: escape hatch, > 6144 verts, cooldown, scene switch, periodic BJ probe, forced CPU.
+        assert!(!should_try_adaptive_pure_mesh_cholesky(false, false, true, 1272, false, 1272, 444, 29.0, 0.0, 1.6, 0, 0));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 6145, false, 6145, 500, 50.0, 0.0, 1.0, 0, 0));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 1272, false, 1272, 444, 29.0, 0.0, 1.6, 0, 2));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 1272, false, 900, 444, 29.0, 0.0, 1.6, 0, 0));
+        assert!(!should_try_adaptive_pure_mesh_cholesky(true, false, true, 1272, false, 1272, 444, 29.0, 0.0, 1.6, 128, 0));
+        assert!(should_try_adaptive_pure_mesh_cholesky(false, true, true, 900, false, 900, 10, 0.5, 0.0, 1.0, 0, 0));
+    }
+
+    #[test]
+    fn mixed_cuda_gating_allows_amm_with_body_factor_and_combined_abb() {
+        assert_eq!(parse_mixed_precond_toggle(None), MixedPrecondToggle::Default);
+        assert_eq!(parse_mixed_precond_toggle(Some("1")), MixedPrecondToggle::On);
+        assert_eq!(parse_mixed_precond_toggle(Some("ON")), MixedPrecondToggle::On);
+        assert_eq!(parse_mixed_precond_toggle(Some("0")), MixedPrecondToggle::Off);
+        assert_eq!(parse_mixed_precond_toggle(Some("off")), MixedPrecondToggle::Off);
+        assert_eq!(parse_mixed_precond_toggle(Some("weird")), MixedPrecondToggle::Default);
+
+        // Backend default gate: enabled on cpu & cuda, off on unvalidated backends.
+        assert!(mixed_precond_default_enabled("cpu"));
+        assert!(mixed_precond_default_enabled("cuda"));
+        assert!(!mixed_precond_default_enabled("metal"));
+
+        // AMM is no longer blocked by body_factor; only by legacy body_inverse / body_host_tree.
+        assert!(should_build_mixed_amm(MixedPrecondToggle::Default, true, false, false));
+        assert!(!should_build_mixed_amm(MixedPrecondToggle::Default, false, false, false));
+        assert!(should_build_mixed_amm(MixedPrecondToggle::On, false, false, false));
+        assert!(!should_build_mixed_amm(MixedPrecondToggle::Off, true, false, false));
+        assert!(!should_build_mixed_amm(MixedPrecondToggle::On, true, true, false));
+        assert!(!should_build_mixed_amm(MixedPrecondToggle::On, true, false, true));
+
+        // ABB default keeps GPU body_factor when AMM is absent, upgrades when AMM is active,
+        // and builds whenever body_factor is absent.
+        assert!(should_build_mixed_abb(MixedPrecondToggle::Default, true, false, false));
+        assert!(!should_build_mixed_abb(MixedPrecondToggle::Default, true, true, false));
+        assert!(should_build_mixed_abb(MixedPrecondToggle::Default, true, true, true));
+        assert!(!should_build_mixed_abb(MixedPrecondToggle::Default, false, false, true));
+        assert!(should_build_mixed_abb(MixedPrecondToggle::On, false, true, false));
+        assert!(!should_build_mixed_abb(MixedPrecondToggle::Off, true, false, true));
+    }
+
+    #[test]
+    fn mixed_schur_toggle_and_instability_classifier() {
+        assert!(should_build_mixed_schur(MixedPrecondToggle::Default, true, false, false));
+        assert!(!should_build_mixed_schur(MixedPrecondToggle::Default, false, false, false));
+        assert!(should_build_mixed_schur(MixedPrecondToggle::On, false, false, false));
+        assert!(!should_build_mixed_schur(MixedPrecondToggle::Off, true, false, false));
+        assert!(!should_build_mixed_schur(MixedPrecondToggle::On, true, true, false));
+        assert!(!should_build_mixed_schur(MixedPrecondToggle::On, true, false, true));
+
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, 1.0, 0.5, 0, 1, 1000), None);
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, 1.0, 20.0, 5, 6, 1000), None);
+        assert_eq!(custom_mixed_instability_reason(0.0, 1.0, 1.0, 0.5, 0, 1, 1000), Some("nonpositive_rz"));
+        assert_eq!(custom_mixed_instability_reason(-1.0, 1.0, 1.0, 0.5, 0, 1, 1000), Some("nonpositive_rz"));
+        assert_eq!(custom_mixed_instability_reason(f64::NAN, 1.0, 1.0, 0.5, 0, 1, 1000), Some("nonpositive_rz"));
+        assert_eq!(custom_mixed_instability_reason(1.0, -406.9, -2.33, 0.13, 0, 2, 1000), Some("nonpositive_curvature"));
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, f32::INFINITY, 0.5, 0, 1, 1000), Some("nonpositive_curvature"));
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, 1.0, f32::NAN, 0, 1, 1000), Some("nonfinite_residual"));
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, 1.0, 1500.0, 0, 5, 1000), Some("residual_blowup"));
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, 1.0, 12.0, 16, 20, 1000), Some("residual_blowup"));
+        assert_eq!(custom_mixed_instability_reason(1.0, 1.0, 1.0, 0.2, 0, 1000, 1000), Some("iteration_cap"));
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn combined_mixed_host_precond_is_orthogonal_and_zeroes_fixed_bodies() {
+        let diag_m = vec![
+            [[4.0, 0.5, 0.0], [0.5, 5.0, -0.2], [0.0, -0.2, 6.0]],
+            [[5.0, 0.1, 0.0], [0.1, 4.0, 0.2], [0.0, 0.2, 7.0]],
+        ];
+        let upper_m = vec![
+            Vec::new(),
+            vec![(0u32, [[-0.5, 0.0, 0.0], [0.0, -0.4, 0.0], [0.0, 0.0, -0.3]])],
+        ];
+        let mut amm = super::super::mesh_amm_precond::MeshAmmPrecond::build_test_precond(&diag_m, &upper_m);
+
+        let diag_b: [[f32; 6]; 6] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| if i == j { 4.0 + i as f32 } else if (i as isize - j as isize).abs() == 1 { 0.25 } else { 0.0 })
+        });
+        let budget = full_body_factor::Budget { bytes: 1 << 20, fill_blocks: 16 };
+        let factor = full_body_factor::Factor::build(1, &[((0, 0), diag_b)].into_iter().collect(), budget).unwrap();
+        // Body 0 is fixed (omitted from free), body 1 is free.
+        let mut full = full_body_native::MixedBodyPrecond::build_test_precond(2, vec![1], factor);
+
+        let body_base = 6usize;
+        let bodies = 2usize;
+        let dim = body_base + 6 * bodies;
+        let mut device = crate::driver::launch::host_device();
+        let mut r = Buffer::<f32>::default();
+        let mut z = Buffer::<f32>::default();
+        r.size(&mut device, dim, AllocLabel("test.combined.r")).unwrap();
+        z.size(&mut device, dim, AllocLabel("test.combined.z")).unwrap();
+        let mut r_buf = Vec::new();
+        let mut z_buf = Vec::new();
+
+        let r1: Vec<f32> = vec![
+            1.0, -2.0, 0.5, 3.0, -1.0, 2.0, // mesh (0..6)
+            9.0, 8.0, 7.0, 6.0, 5.0, 4.0,   // fixed body 0 (6..12)
+            -1.0, 2.0, -3.0, 4.0, -5.0, 6.0 // free body 1 (12..18)
+        ];
+        r.write(&mut device, 0, &r1).unwrap();
+        z.write(&mut device, 0, &vec![77.0f32; dim]).unwrap();
+        assert!(apply_combined_mixed_host_precond(
+            &mut device, &mut amm, &mut full, r.handle(), z.handle(),
+            body_base, bodies, dim, &mut r_buf, &mut z_buf,
+        ).unwrap());
+        let mut z1 = vec![0.0f32; dim];
+        z.read(&mut device, 0, &mut z1).unwrap();
+        assert!(z1[6..12].iter().all(|&v| v == 0.0), "fixed body must stay zero");
+
+        // Change body block only -> mesh output must stay bitwise identical.
+        let mut r2 = r1.clone();
+        for v in &mut r2[6..18] { *v *= -2.5; }
+        r.write(&mut device, 0, &r2).unwrap();
+        assert!(apply_combined_mixed_host_precond(
+            &mut device, &mut amm, &mut full, r.handle(), z.handle(),
+            body_base, bodies, dim, &mut r_buf, &mut z_buf,
+        ).unwrap());
+        let mut z2 = vec![0.0f32; dim];
+        z.read(&mut device, 0, &mut z2).unwrap();
+        assert_eq!(&z1[..6], &z2[..6], "mesh subspace must be strictly orthogonal to body subspace");
+
+        // Change mesh block only -> body output must stay bitwise identical.
+        let mut r3 = r1.clone();
+        for v in &mut r3[..6] { *v = *v * 3.0 + 1.0; }
+        r.write(&mut device, 0, &r3).unwrap();
+        assert!(apply_combined_mixed_host_precond(
+            &mut device, &mut amm, &mut full, r.handle(), z.handle(),
+            body_base, bodies, dim, &mut r_buf, &mut z_buf,
+        ).unwrap());
+        let mut z3 = vec![0.0f32; dim];
+        z.read(&mut device, 0, &mut z3).unwrap();
+        assert_eq!(&z1[6..18], &z3[6..18], "body subspace must be strictly orthogonal to mesh subspace");
+
+        r.free(&mut device).unwrap();
+        z.free(&mut device).unwrap();
+    }
+}
+
 #[derive(Default)]
 pub struct RigidWorkspace {
     full_body_reuse: full_body_native::Reuse,
@@ -5227,6 +6193,13 @@ pub struct RigidWorkspace {
     active_factor_iteration_debt: Option<FactorIterationDebt>,
     active_factor_fresh_prefix: Option<u32>,
     body_host_tree: Option<HostBodyTree>,
+    body_full_host: Option<full_body_native::MixedBodyPrecond>,
+    mesh_amm_host: Option<super::mesh_amm_precond::MeshAmmPrecond>,
+    mesh_amm_symbolic: super::mesh_amm_precond::SymbolicCache,
+    mixed_schur_host: Option<super::mixed_schur_precond::MixedSchurPrecond>,
+    mixed_schur_scratch: super::mixed_schur_precond::MixedSchurScratch,
+    host_precond_r: Vec<f32>,
+    host_precond_z: Vec<f32>,
     body_inverse_debug: Option<BodyTreeDebug>,
     body_group_reference: Option<BodyGroupReference>,
     body_seed_x: Buffer<f32>,
@@ -5631,6 +6604,13 @@ unsafe fn solve_rigid_impl_with_precond<D: Device>(
     ensure_precond: Option<LazyPrecond<'_, D>>,
 ) -> super::scene::FatalResult<Report> {
     rigid.body_host_tree=None;
+    rigid.body_full_host=None;
+    if let Some(old) = rigid.mesh_amm_host.take() {
+        old.recycle_into(&mut rigid.mesh_amm_symbolic);
+    }
+    if let Some(old) = rigid.mixed_schur_host.take() {
+        old.recycle_into(&mut rigid.mixed_schur_scratch);
+    }
     rigid.active_factor_key=None;
     rigid.active_factor_borrowed=false;
     rigid.active_factor_prepare_ms=0.0;
@@ -5643,6 +6623,13 @@ unsafe fn solve_rigid_impl_with_precond<D: Device>(
     let result=solve_rigid_inner(device,op,reduction,factor,inverse_diagonal,b,x,work,rigid,rotation_out,lock,joints,roots,locks,tolerance,max_iterations,input,arithmetic_eligible,resident_without_hard,warm_mask,inertial_context,full_body_admission,ensure_precond);
     rigid.body_inverse_debug=None;rigid.body_group_reference=None;
     if let Some(host)=rigid.body_host_tree.take(){host.receipt();}
+    rigid.body_full_host=None;
+    if let Some(old) = rigid.mesh_amm_host.take() {
+        old.recycle_into(&mut rigid.mesh_amm_symbolic);
+    }
+    if let Some(old) = rigid.mixed_schur_host.take() {
+        old.recycle_into(&mut rigid.mixed_schur_scratch);
+    }
     let mut cleanup_error = None;
     macro_rules! collect_cleanup {
         ($operation:expr) => {
@@ -5734,10 +6721,16 @@ unsafe fn solve_rigid_inner<D: Device>(
     macro_rules! norm_buffer {
         () => { if global_l1 { &mut rigid.global_norm } else { &mut rigid.group_norm } };
     }
+    let dot64_active = pcg_dot64_enabled() && device.info().backend == "host";
     macro_rules! measure_reduced_l1 {
         ($residual:expr, $group:ident) => {
-            group_l1_device(device, $residual, norm_buffer!(), &work.fold,
-                norm_rows, norm_bodies, &mut rigid.$group[..norm_count])?
+            if !(dot64_active && unsafe {
+                try_l1_groups_f64(device, $residual, norm_rows, norm_bodies,
+                    &mut rigid.$group[..norm_count])?
+            }) {
+                group_l1_device(device, $residual, norm_buffer!(), &work.fold,
+                    norm_rows, norm_bodies, &mut rigid.$group[..norm_count])?
+            }
         };
     }
     macro_rules! relative_l1 {
@@ -6480,7 +7473,189 @@ unsafe fn solve_rigid_inner<D: Device>(
         }
     }
 
-    if rigid.body_inverse.is_some() || rigid.body_host_tree.is_some() || rigid.body_factor.is_some() {
+    let default_mixed_host_precond = mixed_precond_default_enabled(env!("PPF_BACKEND"));
+    let schur_toggle = mixed_schur_precond_toggle();
+    let schur_verify = std::env::var_os("PPF_MIXED_SCHUR_VERIFY").is_some_and(|v| v == "1");
+    if should_build_mixed_schur(
+        schur_toggle,
+        default_mixed_host_precond,
+        rigid.body_inverse.is_some(),
+        rigid.body_host_tree.is_some(),
+    )
+        && input == RigidSolveInput::NewtonForce
+        && resident_without_hard
+        && lock.is_none()
+        && !reduction.map.needs_projection()
+        && !reduction.staged.reduced_schwarz.active()
+        && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32
+        && super::mixed_schur_precond::dims_eligible(reduction.map.n_cloth, bodies)
+        && body_base == 3 * reduction.map.n_cloth
+        && body_base.checked_add(bodies * 6) == Some(dim)
+        && max_iterations > 0
+    {
+        rigid.mixed_schur_host = super::mixed_schur_precond::MixedSchurPrecond::try_build(
+            device,
+            op,
+            reduction,
+            joints,
+            roots,
+            &mut rigid.full_body_scratch,
+            &mut rigid.mixed_schur_scratch,
+            schur_verify,
+        )?;
+        if rigid.mixed_schur_host.is_some() {
+            coalesce_mixed = false;
+            if let Some(mut owner) = rigid.body_factor.take() {
+                owner.free(device)?;
+                rigid.active_factor_key = None;
+                rigid.active_factor_borrowed = false;
+                rigid.active_factor_iteration_debt = None;
+                rigid.active_factor_fresh_prefix = None;
+                auto_resident_active = false;
+            }
+        }
+    }
+
+    if rigid.mixed_schur_host.is_none() {
+        let amm_toggle = mixed_amm_precond_toggle();
+        if should_build_mixed_amm(
+            amm_toggle,
+            default_mixed_host_precond,
+            rigid.body_inverse.is_some(),
+            rigid.body_host_tree.is_some(),
+        )
+            && input == RigidSolveInput::NewtonForce
+            && resident_without_hard
+            && lock.is_none()
+            && !reduction.staged.reduced_schwarz.active()
+            && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32
+            && body_base > 0
+            && bodies > 0
+            && body_base == 3 * reduction.map.n_cloth
+            && max_iterations > 0
+            && reduction.map.n_cloth > 0
+            && reduction.map.n_cloth <= super::mesh_amm_precond::MAX_VERTICES
+        {
+            rigid.mesh_amm_host = super::mesh_amm_precond::MeshAmmPrecond::try_build_mixed_cached(
+                device,
+                op,
+                reduction.map,
+                &mut rigid.mesh_amm_symbolic,
+            )?;
+            if rigid.mesh_amm_host.is_some() {
+                coalesce_mixed = false;
+            }
+        }
+
+        let abb_toggle = mixed_abb_precond_toggle();
+        if should_build_mixed_abb(
+            abb_toggle,
+            default_mixed_host_precond,
+            rigid.body_factor.is_some(),
+            rigid.mesh_amm_host.is_some(),
+        )
+            && rigid.body_inverse.is_none()
+            && rigid.body_host_tree.is_none()
+            && input == RigidSolveInput::NewtonForce
+            && resident_without_hard
+            && lock.is_none()
+            && !reduction.map.needs_projection()
+            && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32
+            && body_base > 0
+            && bodies > 0
+            && body_base.checked_add(bodies * 6) == Some(dim)
+            && max_iterations > 0
+            && (joints.count != 0 || joints.soft.is_some_and(|soft| soft.count != 0))
+        {
+            rigid.body_full_host = full_body_native::MixedBodyPrecond::try_build(
+                device,
+                op,
+                reduction,
+                joints,
+                roots,
+                bodies,
+                &mut rigid.full_body_scratch,
+                &mut rigid.full_body_symbolic,
+            )?;
+            if rigid.body_full_host.is_some() {
+                coalesce_mixed = false;
+                if let Some(mut owner) = rigid.body_factor.take() {
+                    owner.free(device)?;
+                    rigid.active_factor_key = None;
+                    rigid.active_factor_borrowed = false;
+                    rigid.active_factor_iteration_debt = None;
+                    rigid.active_factor_fresh_prefix = None;
+                    auto_resident_active = false;
+                }
+            }
+        }
+    }
+
+    if std::env::var_os("PPF_MIXED_PRECOND_TRACE").is_some_and(|v| v == "1")
+        && (rigid.mixed_schur_host.is_some()
+            || rigid.mesh_amm_host.is_some()
+            || rigid.body_full_host.is_some()
+            || (body_base > 0 && bodies > 0))
+    {
+        eprintln!(
+            "PPF_MIXED_PRECOND_STATE schur={} amm={} abb={} body_factor={} body_base={} n_cloth={} bodies={} dim={} needs_proj={} schwarz={}",
+            rigid.mixed_schur_host.is_some(),
+            rigid.mesh_amm_host.is_some(),
+            rigid.body_full_host.is_some(),
+            rigid.body_factor.is_some(),
+            body_base,
+            reduction.map.n_cloth,
+            bodies,
+            dim,
+            reduction.map.needs_projection(),
+            reduction.staged.reduced_schwarz.active(),
+        );
+    }
+
+    if schur_verify {
+        if let Some(ref schur) = rigid.mixed_schur_host {
+            let mut probe = vec![0.0f32; dim];
+            for i in 0..dim {
+                probe[i] = (((i * 37 + 11) % 29) as f32 - 14.0) * 0.0625;
+            }
+            let saved_p = rigid_failure_read_f32(device, rigid.p.handle(), dim)?;
+            let saved_rp = rigid_failure_read_f32(device, rigid.rp.handle(), dim)?;
+            rigid.p.write(device, 0, &probe)?;
+            apply_reduced_tangent!(rigid.p.handle(), rigid.rp.handle());
+            let native_y = rigid_failure_read_f32(device, rigid.rp.handle(), dim)?;
+            let mut exp_y = vec![0.0f64; dim];
+            let ok = schur.apply_explicit_f64(&probe, &mut exp_y);
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            let mut max_abs = 0.0f64;
+            for i in 0..dim {
+                let d = exp_y[i] - native_y[i] as f64;
+                err_sq += d * d;
+                ref_sq += (native_y[i] as f64) * (native_y[i] as f64);
+                max_abs = max_abs.max(d.abs());
+            }
+            let rel_l2 = (err_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!(
+                "PPF_MIXED_SCHUR_VERIFY ok={} dim={} free_b={} rel_l2_err={:.6e} max_abs={:.6e} native_l2={:.6e}",
+                ok,
+                dim,
+                schur.free_body_dofs(),
+                rel_l2,
+                max_abs,
+                ref_sq.sqrt()
+            );
+            rigid.p.write(device, 0, &saved_p)?;
+            rigid.rp.write(device, 0, &saved_rp)?;
+        }
+    }
+
+    if rigid.body_inverse.is_some()
+        || rigid.body_host_tree.is_some()
+        || rigid.body_factor.is_some()
+        || rigid.body_full_host.is_some()
+        || rigid.mesh_amm_host.is_some()
+        || rigid.mixed_schur_host.is_some()
+    {
         rigid.body_seed_x.size(device,dim,ppf_cts_compute::AllocLabel("body_tree.seed_x"))?;
         rigid.body_seed_r.size(device,dim,ppf_cts_compute::AllocLabel("body_tree.seed_r"))?;
         device.copy(rigid.body_seed_x.handle(),0,rigid.xr.handle(),0,dim*4)?;
@@ -6495,7 +7670,7 @@ unsafe fn solve_rigid_inner<D: Device>(
         let selected=std::env::var("PPF_REDUCED_OPERATOR_SOLVE").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1);
         if solve==selected {
             let err0 = shadow_err0!();
-            if input!=RigidSolveInput::NewtonForce || !resident_without_hard || lock.is_some() || reduction.map.needs_projection() || reduction.staged.reduced_schwarz.active() || rigid.body_inverse.is_some() || rigid.body_host_tree.is_some() || rigid.body_factor.is_some() || dim%3!=0 {
+            if input!=RigidSolveInput::NewtonForce || !resident_without_hard || lock.is_some() || reduction.map.needs_projection() || reduction.staged.reduced_schwarz.active() || rigid.body_inverse.is_some() || rigid.body_host_tree.is_some() || rigid.body_factor.is_some() || rigid.body_full_host.is_some() || rigid.mesh_amm_host.is_some() || rigid.mixed_schur_host.is_some() || dim%3!=0 {
                 return Err(Fault::Platform{call:"reduced operator shadow",detail:"unsupported domain; no commit".into()}.into());
             }
             let before=super::shadow_tree::fault_snapshot(device,op,joints).map_err(super::scene::Fatal::invariant)?;
@@ -6813,9 +7988,46 @@ unsafe fn solve_rigid_inner<D: Device>(
     macro_rules! precondition_current {
         () => {{ precondition_current!(true); }};
         ($project_after:expr) => {{
-            if let Some(ref body)=rigid.body_factor {
+            let mut did_full_split = false;
+            if let Some(ref mut schur) = rigid.mixed_schur_host {
+                did_full_split = true;
+                if !schur.apply(device, rigid.r.handle(), rigid.z.handle(), dim)? {
+                    rigid.mixed_schur_host = None;
+                    rigid.mesh_amm_host = None;
+                    rigid.body_full_host = None;
+                    factor_restarted = true;
+                    device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+                    device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+                    reduction.apply_precond(device, factor, inverse_diagonal, rigid.r.handle(), rigid.z.handle())?;
+                }
+            } else if rigid.mesh_amm_host.is_some() && rigid.body_full_host.is_some() {
+                did_full_split = true;
+                let ok = apply_combined_mixed_host_precond(
+                    device,
+                    rigid.mesh_amm_host.as_mut().unwrap(),
+                    rigid.body_full_host.as_mut().unwrap(),
+                    rigid.r.handle(),
+                    rigid.z.handle(),
+                    body_base,
+                    bodies,
+                    dim,
+                    &mut rigid.host_precond_r,
+                    &mut rigid.host_precond_z,
+                )?;
+                if !ok {
+                    rigid.mesh_amm_host = None;
+                    rigid.body_full_host = None;
+                    factor_restarted = true;
+                    device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+                    device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+                    reduction.apply_precond(device, factor, inverse_diagonal, rigid.r.handle(), rigid.z.handle())?;
+                }
+            } else if let Some(ref body)=rigid.body_factor {
+                let has_amm = rigid.mesh_amm_host.is_some();
                 device.run("pcg.rigid.precond_factor", |encoder| {
-                    reduction.encode_precond_cloth_fp32(encoder,inverse_diagonal,rigid.r.handle(),rigid.z.handle())?;
+                    if !has_amm {
+                        reduction.encode_precond_cloth_fp32(encoder,inverse_diagonal,rigid.r.handle(),rigid.z.handle())?;
+                    }
                     body.encode_apply(encoder,rigid.r.handle(),rigid.z.handle(),body_base as u32,None)
                 })?;
                 match body.check_fault(device) {
@@ -6849,6 +8061,29 @@ unsafe fn solve_rigid_inner<D: Device>(
             if let Some(ref mut host)=rigid.body_host_tree {
                 host.apply(device,rigid.r.handle(),rigid.z.handle(),body_base,bodies)?;
             }
+            if !did_full_split {
+                if let Some(ref mut full) = rigid.body_full_host {
+                    if !full.apply(device, rigid.r.handle(), rigid.z.handle(), body_base, bodies)? {
+                        rigid.body_full_host = None;
+                        rigid.mesh_amm_host = None;
+                        factor_restarted = true;
+                        device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+                        device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+                        reduction.apply_precond(device, factor, inverse_diagonal, rigid.r.handle(), rigid.z.handle())?;
+                    }
+                }
+                if !factor_restarted {
+                    if let Some(ref mut amm) = rigid.mesh_amm_host {
+                        if !amm.apply(device, rigid.r.handle(), rigid.z.handle(), body_base)? {
+                            rigid.mesh_amm_host = None;
+                            factor_restarted = true;
+                            device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+                            device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+                            reduction.apply_precond(device, factor, inverse_diagonal, rigid.r.handle(), rigid.z.handle())?;
+                        }
+                    }
+                }
+            }
             // Packet callers project after this original fault observation.
             // The cold restart always retains the original projection.
             if $project_after || factor_restarted {
@@ -6857,16 +8092,17 @@ unsafe fn solve_rigid_inner<D: Device>(
         }};
     }
 
+    let mut rz: f32;
+    let mut rz_f64: f64;
     macro_rules! seed_direction {
         () => {{
             precondition_current!();
             combine(device, rigid.z.handle(), rigid.p.handle(), rigid.p.handle(), 1.0, 0.0, dim)?;
             project_tangent!(rigid.p.handle());
             factor_restarted=false;
-            if let Some(debug)=scalar_debug.as_mut(){debug.rz=debug.dot(device,rigid.r.handle(),rigid.z.handle(),dim)?;debug.rz as f32}else{terms.dot(device, rigid.r.handle(), rigid.z.handle(), dim, &work.fold, &mut work.scalar)?}
+            if let Some(debug)=scalar_debug.as_mut(){debug.rz=debug.dot(device,rigid.r.handle(),rigid.z.handle(),dim)?;rz_f64=debug.rz;debug.rz as f32}else if dot64_active {if let Some(v)=unsafe{try_dot_f64(device,rigid.r.handle(),rigid.z.handle(),dim)?}{rz_f64=v;v as f32}else{let v=terms.dot(device, rigid.r.handle(), rigid.z.handle(), dim, &work.fold, &mut work.scalar)?;rz_f64=v as f64;v}}else{let v=terms.dot(device, rigid.r.handle(), rigid.z.handle(), dim, &work.fold, &mut work.scalar)?;rz_f64=v as f64;v}
         }};
     }
-    let mut rz: f32;
 
     // A recursive residual can drift away from f - A*x in finite precision.
     // Verify claimed convergence against the original projected seed's scale.
@@ -7049,6 +8285,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     // solve. M stays fixed except the opt-in one-time BJ fallback below;
     // never replace group_initial/err0 or replenish the cap.
     let mut no_progress = no_progress::RestartTracker::default();
+    let retain_precond_on_restart = retain_precond_on_restart_enabled();
+    let mut retained_precond_restarts: u32 = 0;
+    const MAX_RETAINED_PRECOND_RESTARTS: u32 = 4;
     macro_rules! restart_from_true_residual {
         () => {{
             if let Some(debug)=rigid.body_inverse_debug.take() {
@@ -7056,16 +8295,45 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 debug_body_apply(device,owner,&debug,reduction,factor,inverse_diagonal,roots,rigid.r.handle(),rigid.r.span(body_base,6*bodies),body_base,bodies)?;
                 return Err(Fault::Platform{call:"body tree debug",detail:"first true residual restart; intentional no-commit".into()}.into());
             }
-            let had_host=if let Some(host)=rigid.body_host_tree.take(){host.receipt();true}else{false};
-            let had_device=if let Some(mut owner)=rigid.body_inverse.take(){owner.free(device)?;true}else{false};
-            let had_factor=if let Some(mut owner)=rigid.body_factor.take(){owner.free(device)?;true}else{false};
-            if had_host || had_device || had_factor {
-                no_progress.clear();
-                device.copy(rigid.xr.handle(),0,rigid.body_seed_x.handle(),0,dim*4)?;
-                device.copy(rigid.r.handle(),0,rigid.body_seed_r.handle(),0,dim*4)?;
-                eprintln!("PPF_BODY_TREE_PCG fallback={} reason=rejected_true_check", if lazy_tree_mode.is_some() { "activation_bj_restart" } else { "cold_bj_restart" });
+            let has_body_precond = rigid.body_host_tree.is_some()
+                || rigid.body_inverse.is_some()
+                || rigid.body_factor.is_some()
+                || rigid.body_full_host.is_some()
+                || rigid.mesh_amm_host.is_some()
+                || rigid.mixed_schur_host.is_some();
+            if has_body_precond && retain_precond_on_restart && retained_precond_restarts < MAX_RETAINED_PRECOND_RESTARTS {
+                retained_precond_restarts += 1;
+                rz = seed_direction!();
+                if !rz.is_finite() || rz <= 0.0 {
+                    let had_host=if let Some(host)=rigid.body_host_tree.take(){host.receipt();true}else{false};
+                    let had_device=if let Some(mut owner)=rigid.body_inverse.take(){owner.free(device)?;true}else{false};
+                    let had_factor=if let Some(mut owner)=rigid.body_factor.take(){owner.free(device)?;true}else{false};
+                    let had_schur=rigid.mixed_schur_host.take().is_some();
+                    let had_full=rigid.body_full_host.take().is_some();
+                    let had_amm=rigid.mesh_amm_host.take().is_some();
+                    if had_host || had_device || had_factor || had_schur || had_full || had_amm {
+                        no_progress.clear();
+                        device.copy(rigid.xr.handle(),0,rigid.body_seed_x.handle(),0,dim*4)?;
+                        device.copy(rigid.r.handle(),0,rigid.body_seed_r.handle(),0,dim*4)?;
+                        eprintln!("PPF_BODY_TREE_PCG fallback={} reason=nonpositive_rz_after_retained_restart", if lazy_tree_mode.is_some() { "activation_bj_restart" } else { "cold_bj_restart" });
+                    }
+                    rz = seed_direction!();
+                }
+            } else {
+                let had_host=if let Some(host)=rigid.body_host_tree.take(){host.receipt();true}else{false};
+                let had_device=if let Some(mut owner)=rigid.body_inverse.take(){owner.free(device)?;true}else{false};
+                let had_factor=if let Some(mut owner)=rigid.body_factor.take(){owner.free(device)?;true}else{false};
+                let had_schur=rigid.mixed_schur_host.take().is_some();
+                let had_full=rigid.body_full_host.take().is_some();
+                let had_amm=rigid.mesh_amm_host.take().is_some();
+                if had_host || had_device || had_factor || had_schur || had_full || had_amm {
+                    no_progress.clear();
+                    device.copy(rigid.xr.handle(),0,rigid.body_seed_x.handle(),0,dim*4)?;
+                    device.copy(rigid.r.handle(),0,rigid.body_seed_r.handle(),0,dim*4)?;
+                    eprintln!("PPF_BODY_TREE_PCG fallback={} reason=rejected_true_check", if lazy_tree_mode.is_some() { "activation_bj_restart" } else { "cold_bj_restart" });
+                }
+                rz = seed_direction!();
             }
-            rz = seed_direction!();
         }};
     }
     let mut completed_iterations = 0u32;
@@ -7176,7 +8444,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             && requested_mode == 0 && grouped_soft.is_none() && !coalesce_mixed
             && !fused_joint_product && !arithmetic_active
             && !reduction.staged.reduced_schwarz.active()
-            && rigid.body_inverse.is_none() && rigid.body_host_tree.is_none() && rigid.body_factor.is_none()
+            && rigid.body_inverse.is_none() && rigid.body_host_tree.is_none() && rigid.body_factor.is_none() && rigid.body_full_host.is_none() && rigid.mesh_amm_host.is_none() && rigid.mixed_schur_host.is_none()
             && scalar_debug.is_none() && !group_debug && failure_capture_dir.is_none()
             && true_residual_capture_dir.is_none() && !true_residual_diagnostics
             && !true_residual_capture_stop && lanczos_solve_id.is_none()
@@ -7293,7 +8561,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             if animation_eligible && animation_mode_allowed && !animation_model_attempted {
                 animation_model_attempted = true;
                 let model_started = std::time::Instant::now();
-                let actual_preconditioner = if rigid.body_factor.is_some() { "factor" } else if rigid.body_host_tree.is_some() { "host_tree" } else { "bj" };
+                let actual_preconditioner = if rigid.mixed_schur_host.is_some() { "mixed_schur_host" } else if rigid.mesh_amm_host.is_some() && rigid.body_full_host.is_some() { "mixed_amm_abb_host" } else if rigid.mesh_amm_host.is_some() && rigid.body_factor.is_some() { "mixed_amm_factor" } else if rigid.body_factor.is_some() { "factor" } else if rigid.body_host_tree.is_some() { "host_tree" } else if rigid.mesh_amm_host.is_some() { "mixed_amm_host" } else if rigid.body_full_host.is_some() { "mixed_abb_host" } else { "bj" };
                 animation_model = animation_motion_model(device,reduction,inertial_context.unwrap(),warm_mask.unwrap(),roots,joints.dt)?;
                 if animation_model.is_none() { eprintln!("PPF_PCG_ANIMATION fallback reason=model_unavailable actual_preconditioner={}",actual_preconditioner); }
                 else { eprintln!("PPF_PCG_ANIMATION model_builder_ms={:.3} delta={:.9e} metric=inertial_motion_estimate actual_preconditioner={}",model_started.elapsed().as_secs_f64()*1000.,animation_request.unwrap(),actual_preconditioner); }
@@ -7309,14 +8577,93 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 let metrics=model.evaluate(&values);
                 let decision=super::pcg_motion_stop::decide(&relative,&metrics,animation_request.unwrap());
                 if let Some(ref d)=decision {if d.accepted && !d.motion_groups.is_empty() {
-                    eprintln!("PPF_PCG_ANIMATION accepted reason=AnimationMotion delta={:.9e} motion_groups={:?} max_motion={:?} cold_groups={:?} actual_groups={:?} elapsed_since_request_ms={:.3} actual_preconditioner={}",animation_request.unwrap(),d.motion_groups,d.max_failed_relative_motion,rigid.group_initial,rigid.group_current,animation_start.elapsed().as_secs_f64()*1000.,if rigid.body_factor.is_some() { "factor" } else if rigid.body_host_tree.is_some() { "host_tree" } else { "bj" });
+                    eprintln!("PPF_PCG_ANIMATION accepted reason=AnimationMotion delta={:.9e} motion_groups={:?} max_motion={:?} cold_groups={:?} actual_groups={:?} elapsed_since_request_ms={:.3} actual_preconditioner={}",animation_request.unwrap(),d.motion_groups,d.max_failed_relative_motion,rigid.group_initial,rigid.group_current,animation_start.elapsed().as_secs_f64()*1000.,if rigid.mixed_schur_host.is_some() { "mixed_schur_host" } else if rigid.mesh_amm_host.is_some() && rigid.body_full_host.is_some() { "mixed_amm_abb_host" } else if rigid.mesh_amm_host.is_some() && rigid.body_factor.is_some() { "mixed_amm_factor" } else if rigid.body_factor.is_some() { "factor" } else if rigid.body_host_tree.is_some() { "host_tree" } else if rigid.mesh_amm_host.is_some() { "mixed_amm_host" } else if rigid.body_full_host.is_some() { "mixed_abb_host" } else { "bj" });
                     true
                 }else{false}}else{false}
             }else{false}
         }};
     }
+    let mut mixed_fallback_done = false;
+    let mut completed_iterations_schur = 0u32;
+    if rigid.mixed_schur_host.is_some()
+        && input == RigidSolveInput::NewtonForce
+        && lock.is_none()
+        && max_iterations > 0
+        && !std::env::var_os("PPF_MIXED_SCHUR_REFINE").is_some_and(|v| v == "0")
+    {
+        // Direct f64 coupled Schur solve with bounded iterative refinement (`alpha = 1`),
+        // avoiding noisy f32 `p^T A p` curvature divisions on extreme (`~1e12+`) stiffness spikes.
+        // Every candidate is strictly verified against the native exact operator `A` and `tolerance`.
+        const MAX_SCHUR_REFINE: u32 = 4;
+        let max_refine = max_iterations.min(MAX_SCHUR_REFINE);
+        let mut best_res = 1.0f32;
+        for step in 1..=max_refine {
+            let ok = rigid
+                .mixed_schur_host
+                .as_mut()
+                .unwrap()
+                .apply(device, rigid.r.handle(), rigid.z.handle(), dim)?;
+            if !ok {
+                rigid.mixed_schur_host = None;
+                device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+                device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+                break;
+            }
+            // Trial x_cand = xr + z in scratch `p`; evaluate true residual into scratch `z`.
+            combine(device, rigid.xr.handle(), rigid.z.handle(), rigid.p.handle(), 1.0, 1.0, dim)?;
+            project_tangent!(rigid.p.handle());
+            if let Some(root) = roots {
+                root.particular(device, joints.state, rigid.p.handle())?;
+            }
+            apply_reduced!(rigid.p.handle(), rigid.rp.handle(), false);
+            combine(device, rigid.f.handle(), rigid.rp.handle(), rigid.z.handle(), 1.0, -1.0, dim)?;
+            project_tangent!(rigid.z.handle());
+            measure_reduced_l1!(rigid.z.handle(), group_current);
+            let verified = relative_l1!(group_current, err0);
+            true_residual_checks += 1;
+            if !verified.is_finite() {
+                break;
+            }
+            if verified < best_res {
+                if verified < tolerance {
+                    // Skip redundant `z -> r` copy on immediate convergence; `finish!` never reads `r`.
+                    device.copy(rigid.xr.handle(), 0, rigid.p.handle(), 0, dim * 4)?;
+                    finish!(Outcome::Converged, step, verified);
+                }
+                combine(device, rigid.p.handle(), rigid.p.handle(), rigid.xr.handle(), 1.0, 0.0, dim)?;
+                combine(device, rigid.z.handle(), rigid.z.handle(), rigid.r.handle(), 1.0, 0.0, dim)?;
+                best_res = verified;
+                completed_iterations_schur = step;
+            } else {
+                break;
+            }
+        }
+        completed_iterations = completed_iterations.saturating_add(completed_iterations_schur);
+    }
     rz = seed_direction!();
-    factor_restarted=false;
+    if (rigid.mixed_schur_host.is_some()
+        || rigid.mesh_amm_host.is_some()
+        || rigid.body_full_host.is_some())
+        && (!rz_f64.is_finite() || rz_f64 <= 0.0)
+    {
+        let had_schur = rigid.mixed_schur_host.take().is_some();
+        let had_full = rigid.body_full_host.take().is_some();
+        let had_amm = rigid.mesh_amm_host.take().is_some();
+        let had_factor = if let Some(mut owner) = rigid.body_factor.take() {
+            owner.free(device)?;
+            true
+        } else {
+            false
+        };
+        eprintln!(
+            "PPF_MIXED_PRECOND_FALLBACK reason=seed_nonpositive_rz it=0 rel_res=1.000e+00 had_schur={} had_amm={} had_abb={} had_factor={}",
+            had_schur, had_amm, had_full, had_factor
+        );
+        mixed_fallback_done = true;
+        device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+        device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+        rz = seed_direction!();
+    }
     if arithmetic_active && (!rz.is_finite() || rz <= 0.0) {
         arithmetic_active = false;
         arithmetic_downgrade = Some("initial_preconditioned_residual");
@@ -7356,12 +8703,12 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     // every existing root projection also dispatches the frozen animation Q.
     let resident_motion = roots.and_then(|root| root.object_motion).is_some_and(|view| view.resident_bj)
         && requested_mode == 0 && !coalesce_mixed && joints.soft.is_none()
-        && rigid.body_inverse.is_none() && rigid.body_host_tree.is_none() && rigid.body_factor.is_none()
+        && rigid.body_inverse.is_none() && rigid.body_host_tree.is_none() && rigid.body_factor.is_none() && rigid.body_full_host.is_none() && rigid.mixed_schur_host.is_none()
         && scalar_debug.is_none() && !group_debug && !true_residual_diagnostics
         && !true_residual_capture_stop && lanczos_solve_id.is_none() && animation_request.is_none();
     let resident_root = roots.is_some()
         && (auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_ROOT").is_some_and(|x| x == "1"));
-    let resident_joint = !fused_joint_product && (resident_motion || auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_PCG").is_some_and(|x| x == "1"))
+    let resident_joint = !fused_joint_product && rigid.body_full_host.is_none() && rigid.mesh_amm_host.is_none() && rigid.mixed_schur_host.is_none() && (resident_motion || auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_PCG").is_some_and(|x| x == "1"))
         && input == RigidSolveInput::NewtonForce
         && (resident_without_hard || resident_motion)
         && bodies > 0
@@ -8204,9 +9551,42 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             }
         };
     }
+    let mut loop_start = completed_iterations.saturating_add(1);
+    let mut bad_res_streak = 0u32;
+    let mut last_residual = 1.0f32;
     let classic_result = (|| -> super::scene::FatalResult<Report> {
-        for iteration in completed_iterations.saturating_add(1)..=max_iterations {
-            let no_progress_eligible = input == RigidSolveInput::NewtonForce && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32 && lock.is_none() && roots.is_none() && !reduction.map.needs_projection() && !reduction.staged.reduced_schwarz.active() && grouped_soft.is_none() && !coalesce_mixed && lazy_tree_mode.is_none() && !warm_eligible && !arithmetic_active && rigid.body_host_tree.is_none() && rigid.body_inverse.is_none() && rigid.body_factor.is_none();
+      loop {
+        let mut retry_native = false;
+        macro_rules! fallback_custom_mixed_to_native {
+            ($reason:expr, $it:expr, $rel:expr) => {{
+                let had_schur = rigid.mixed_schur_host.take().is_some();
+                let had_full = rigid.body_full_host.take().is_some();
+                let had_amm = rigid.mesh_amm_host.take().is_some();
+                let had_factor = if let Some(mut owner) = rigid.body_factor.take() {
+                    owner.free(device)?;
+                    true
+                } else {
+                    false
+                };
+                if had_schur || had_full || had_amm || had_factor {
+                    eprintln!(
+                        "PPF_MIXED_PRECOND_FALLBACK reason={} it={} rel_res={:.3e} had_schur={} had_amm={} had_abb={} had_factor={}",
+                        $reason, $it, $rel, had_schur, had_amm, had_full, had_factor
+                    );
+                }
+                mixed_fallback_done = true;
+                release_product_graph!();
+                no_progress.clear();
+                retained_precond_restarts = 0;
+                factor_restarted = false;
+                device.copy(rigid.xr.handle(), 0, rigid.body_seed_x.handle(), 0, dim * 4)?;
+                device.copy(rigid.r.handle(), 0, rigid.body_seed_r.handle(), 0, dim * 4)?;
+                rz = seed_direction!();
+                retry_native = true;
+            }};
+        }
+        for iteration in loop_start..=max_iterations {
+            let no_progress_eligible = input == RigidSolveInput::NewtonForce && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32 && lock.is_none() && roots.is_none() && !reduction.map.needs_projection() && !reduction.staged.reduced_schwarz.active() && grouped_soft.is_none() && !coalesce_mixed && lazy_tree_mode.is_none() && !warm_eligible && !arithmetic_active && rigid.body_host_tree.is_none() && rigid.body_inverse.is_none() && rigid.body_factor.is_none() && rigid.body_full_host.is_none() && rigid.mesh_amm_host.is_none() && rigid.mixed_schur_host.is_none();
             if !no_progress_eligible { no_progress.clear(); }
             if let Some(host_mode) = lazy_tree_mode {
                 if !lazy_attempted && lazy_budget > 0 && iteration == lazy_budget + 1 {
@@ -8233,7 +9613,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     rz = seed_direction!();
                 }
             }
-            let prp = if let Some(soft)=grouped_soft {
+            let (prp, prp_f64) = if let Some(soft)=grouped_soft {
                 let direction=rigid.p.handle();
                 let applied=rigid.rp.handle();
                 let pap=work.scalar.span(slot::FOLD_SCRATCH,1);
@@ -8250,7 +9630,8 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     }
                 })?;
                 work.scalar.download(device)?;
-                work.scalar.host()[slot::FOLD_SCRATCH]
+                let v = work.scalar.host()[slot::FOLD_SCRATCH];
+                (v, v as f64)
             } else if fused_joint_product || coalesce_refreshed {
                 let direction = rigid.p.handle();
                 let applied = rigid.rp.handle();
@@ -8305,20 +9686,49 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 if gather_receipt_pending { eprintln!("RESTRICT_GATHER_APPLY_RECEIPT active=true"); gather_receipt_pending=false; }
                 if row_receipt_pending { eprintln!("JOINT_ROW_PARALLEL_RECEIPT active=true"); row_receipt_pending=false; }
                 work.scalar.download(device)?;
-                work.scalar.host()[slot::FOLD_SCRATCH]
+                let v = work.scalar.host()[slot::FOLD_SCRATCH];
+                (v, v as f64)
             } else {
                 apply_reduced_tangent!(rigid.p.handle(), rigid.rp.handle());
-                terms.dot(device, rigid.p.handle(), rigid.rp.handle(), dim, &work.fold, &mut work.scalar)?
+                if dot64_active {
+                    if let Some(v) = unsafe { try_dot_f64(device, rigid.p.handle(), rigid.rp.handle(), dim)? } {
+                        (v as f32, v)
+                    } else {
+                        let v = terms.dot(device, rigid.p.handle(), rigid.rp.handle(), dim, &work.fold, &mut work.scalar)?;
+                        (v, v as f64)
+                    }
+                } else {
+                    let v = terms.dot(device, rigid.p.handle(), rigid.rp.handle(), dim, &work.fold, &mut work.scalar)?;
+                    (v, v as f64)
+                }
             };
             // A ZERO CURVATURE DIVIDES BY 1 RATHER THAN BY ZERO, which keeps the
             // step finite and lets the residual test below decide. It is NOT treated
             // as a breakdown here: the reduced operator is projected on both sides,
             // so an exactly zero `p^T R p` is a direction the constraints have
             // removed rather than an indefinite matrix.
-            let alpha = if let Some(debug)=scalar_debug.as_mut(){let p=debug.dot(device,rigid.p.handle(),rigid.rp.handle(),dim)?;(debug.rz / if p!=0. {p}else{1.}) as f32}else{rz / if prp != 0.0 { prp } else { 1.0 }};
+            let alpha = if let Some(debug)=scalar_debug.as_mut(){let p=debug.dot(device,rigid.p.handle(),rigid.rp.handle(),dim)?;(debug.rz / if p!=0. {p}else{1.}) as f32}else if dot64_active {(rz_f64 / if prp_f64 != 0.0 { prp_f64 } else { 1.0 }) as f32}else{rz / if prp != 0.0 { prp } else { 1.0 }};
             if arithmetic_active && (!prp.is_finite() || prp <= 0.0 || !alpha.is_finite() || alpha <= 0.0) {
                 downgrade_and_restart!("search_curvature", iteration, None);
                 continue;
+            }
+            if !mixed_fallback_done
+                && (rigid.mixed_schur_host.is_some()
+                    || rigid.mesh_amm_host.is_some()
+                    || rigid.body_full_host.is_some())
+            {
+                if let Some(reason) = custom_mixed_instability_reason(
+                    rz_f64,
+                    prp_f64,
+                    alpha,
+                    last_residual,
+                    0,
+                    0,
+                    max_iterations,
+                ) {
+                    fallback_custom_mixed_to_native!(reason, iteration, last_residual);
+                    break;
+                }
             }
             // Read-only samples are kept in memory; no file is written on success.
             if failure_capture_dir.is_some() && (iteration == 1 || iteration == max_iterations) {
@@ -8428,7 +9838,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         });
                     }
                     restart_from_true_residual!();
-                    if no_progress_eligible && !arithmetic_active && rigid.body_host_tree.is_none() && rigid.body_inverse.is_none() && rigid.body_factor.is_none() {
+                    if no_progress_eligible && !arithmetic_active && rigid.body_host_tree.is_none() && rigid.body_inverse.is_none() && rigid.body_factor.is_none() && rigid.body_full_host.is_none() && rigid.mesh_amm_host.is_none() && rigid.mixed_schur_host.is_none() {
                         if let Some(best) = no_progress.observe(residual) {
                             ::log::info!("pcg NoProgress reason=failed_true_restart_budget patience=16 best_verified={:.9e} last_verified={:.9e}", best, residual);
                             finish!(Outcome::NoProgress, iteration, residual);
@@ -8442,6 +9852,30 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             } else if arithmetic_active && iteration >= arithmetic_limit && iteration < max_iterations {
                 downgrade_and_restart!("reserved_fp32_budget", iteration, Some(residual));
                 continue;
+            }
+            last_residual = residual;
+            if residual > 10.0 {
+                bad_res_streak = bad_res_streak.saturating_add(1);
+            } else {
+                bad_res_streak = 0;
+            }
+            if !mixed_fallback_done
+                && (rigid.mixed_schur_host.is_some()
+                    || rigid.mesh_amm_host.is_some()
+                    || rigid.body_full_host.is_some())
+            {
+                if let Some(reason) = custom_mixed_instability_reason(
+                    rz_f64,
+                    prp_f64,
+                    alpha,
+                    residual,
+                    bad_res_streak,
+                    iteration,
+                    max_iterations,
+                ) {
+                    fallback_custom_mixed_to_native!(reason, iteration, residual);
+                    break;
+                }
             }
             if iteration >= max_iterations || !residual.is_finite() {
                 if group_debug {eprintln!("PPF_BODY_GROUP_CAP solve={} iteration={} residual={:.9e}",scalar_debug_id.unwrap(),iteration,residual);return Err(Fault::Platform{call:"body group diagnostic",detail:"cap; intentional no-commit".into()}.into());}
@@ -8482,13 +9916,14 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 finish!(Outcome::MaxIterations, iteration, residual);
             }
 
-            let (rz_next, cross) = if coalesce_mixed && grouped_soft.is_none() {
+            let (rz_next, rz_next_f64, cross) = if coalesce_mixed && grouped_soft.is_none() {
                 let host = norm_buffer!().host();
-                (host[norm_count], arithmetic_active.then(|| host[norm_count + 1]))
+                let v = host[norm_count];
+                (v, v as f64, arithmetic_active.then(|| host[norm_count + 1]))
             } else {
                 let packet_root = roots.filter(|root| root.count != 0 && ordered_tail && terms.rows() != 0
                     && rigid.body_factor.is_some() && rigid.body_inverse.is_none()
-                    && rigid.body_host_tree.is_none());
+                    && rigid.body_host_tree.is_none() && rigid.body_full_host.is_none() && rigid.mesh_amm_host.is_none() && rigid.mixed_schur_host.is_none());
                 // The original factor fault check runs before any speculative
                 // packet work. Failed factors go to the same cold Jacobi seed.
                 precondition_current!(packet_root.is_none());
@@ -8497,28 +9932,50 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     release_product_graph!();
                     no_progress.clear();
                     factor_restarted=false;
+                    mixed_fallback_done = true;
+                    eprintln!("PPF_MIXED_PRECOND_FALLBACK reason=precond_apply_failed it={} rel_res={:.3e} had_schur=false had_amm=false had_abb=false had_factor=false", iteration, residual);
                     rz=seed_direction!();
-                    continue;
+                    retry_native = true;
+                    break;
                 }
-                let rz_next = if let Some(root) = packet_root {
+                let (rz_next, rz_next_f64) = if let Some(root) = packet_root {
                     let value = terms.ordered_root_dot(device, root, rigid.r.handle(),
                         rigid.z.handle(), dim, &work.fold, &mut work.scalar)?;
                     if ordered_tail_trace { ordered_tail_packets += 1; }
-                    value
+                    (value, value as f64)
                 } else {
                     if ordered_tail_trace { ordered_tail_skipped += 1; }
-                    terms.dot(device, rigid.r.handle(), rigid.z.handle(), dim, &work.fold, &mut work.scalar)?
+                    if dot64_active {
+                        if let Some(v) = unsafe { try_dot_f64(device, rigid.r.handle(), rigid.z.handle(), dim)? } {
+                            (v as f32, v)
+                        } else {
+                            let v = terms.dot(device, rigid.r.handle(), rigid.z.handle(), dim, &work.fold, &mut work.scalar)?;
+                            (v, v as f64)
+                        }
+                    } else {
+                        let v = terms.dot(device, rigid.r.handle(), rigid.z.handle(), dim, &work.fold, &mut work.scalar)?;
+                        (v, v as f64)
+                    }
                 };
                 let cross = if arithmetic_active {
                     Some(terms.dot(device, rigid.z.handle(), rigid.rp.handle(), dim, &work.fold, &mut work.scalar)?)
                 } else {
                     None
                 };
-                (rz_next, cross)
+                (rz_next, rz_next_f64, cross)
             };
             // One flexible-CG orthogonalization against the previous direction:
             // choose beta so (z_new + beta*p_old) is A-conjugate to p_old.
-            let beta = if let Some(debug)=scalar_debug.as_mut(){let next=debug.dot(device,rigid.r.handle(),rigid.z.handle(),dim)?;let beta=(next/debug.rz) as f32;debug.rz=next;beta}else if let Some(cross) = cross { -cross / prp } else { rz_next / rz };
+            let beta = if let Some(debug)=scalar_debug.as_mut(){let next=debug.dot(device,rigid.r.handle(),rigid.z.handle(),dim)?;let beta=(next/debug.rz) as f32;debug.rz=next;rz_f64=next;beta}else if let Some(cross) = cross { -cross / prp } else if dot64_active { (rz_next_f64 / rz_f64) as f32 } else { rz_next / rz };
+            if !mixed_fallback_done
+                && (rigid.mixed_schur_host.is_some()
+                    || rigid.mesh_amm_host.is_some()
+                    || rigid.body_full_host.is_some())
+                && (!rz_next_f64.is_finite() || rz_next_f64 <= 0.0 || !beta.is_finite())
+            {
+                fallback_custom_mixed_to_native!("nonpositive_rz_next", iteration, residual);
+                break;
+            }
             if arithmetic_active && (!rz_next.is_finite() || rz_next <= 0.0 || !beta.is_finite()) {
                 downgrade_and_restart!("flexible_direction", iteration, Some(residual));
                 continue;
@@ -8545,10 +10002,18 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 project_tangent!(rigid.p.handle());
             }
             rz = rz_next;
+            rz_f64 = rz_next_f64;
+        }
+        if retry_native {
+            loop_start = 1;
+            bad_res_streak = 0;
+            last_residual = 1.0;
+            continue;
         }
 
         let _ = work;
         finish!(Outcome::MaxIterations, max_iterations, 1.0);
+      }
     })();
     release_product_graph!();
     if ordered_tail_trace {

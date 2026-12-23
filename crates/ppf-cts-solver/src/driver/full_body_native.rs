@@ -202,13 +202,27 @@ impl Trial {
 /// Allocation storage for private trial products and joint previews. Every
 /// solve rebinds the joint banks and writes the live ranges before reading them.
 #[derive(Default)]
-pub(super) struct Scratch {
+pub(in crate::driver) struct Scratch {
     private: PrivateJoints,
     trial: Trial,
     capture: super::super::body_block_capture::CaptureScratch,
 }
 
 impl Scratch {
+    pub(in crate::driver) fn bind_private_joints(
+        &mut self,
+        device: &mut impl Device,
+        joints: super::super::joints::View,
+    ) -> Result<super::super::joints::View, Fault> {
+        self.private.bind(device, joints)
+    }
+
+    pub(in crate::driver) fn capture_scratch_mut(
+        &mut self,
+    ) -> &mut super::super::body_block_capture::CaptureScratch {
+        &mut self.capture
+    }
+
     pub(super) fn free(&mut self, device: &mut impl Device) -> Result<(), Fault> {
         let trial = self.trial.free(device);
         let private = self.private.free(device);
@@ -245,6 +259,221 @@ fn read_vector(device: &mut impl Device, handle: Handle, out: &mut [f32]) -> Res
     let byte_count = std::mem::size_of_val(out);
     let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), byte_count) };
     device.read(handle, 0, bytes)
+}
+
+pub(super) struct MixedBodyPrecond {
+    free: Vec<usize>,
+    factor: full_body_factor::Factor,
+    rhs: Vec<[f64; 6]>,
+    buf: Vec<f32>,
+}
+
+impl MixedBodyPrecond {
+    pub(super) unsafe fn try_build<D: Device>(
+        device: &mut D,
+        op: &Operator<'_>,
+        reduction: &mut super::super::pdrd::Reduction<'_>,
+        joints: super::super::joints::View,
+        roots: Option<super::super::roots::View>,
+        bodies: usize,
+        scratch: &mut Scratch,
+        symbolic: &mut full_body_factor::SymbolicCache,
+    ) -> Result<Option<Self>, Fault> {
+        use super::super::body_block_capture;
+        if roots.is_some_and(|r| r.object_motion.is_some()) {
+            return Ok(None);
+        }
+        let budget = limit_bytes();
+        let root_count = roots.map_or(0, |root| root.count as usize);
+        if budget / 4096 < bodies
+            || body_block_capture::host_sparse_plan_at_limit(
+                op, joints, bodies, 0, root_count, budget,
+            )
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(mut fixed) = reserve(bodies) else {
+            return Ok(None);
+        };
+        fixed.resize(bodies, false);
+        if let Some(root) = roots {
+            use crate::joint_root_motion_gpu::RootTargetGpu;
+            let Some(mut targets) = reserve::<RootTargetGpu>(root_count) else {
+                return Ok(None);
+            };
+            targets.resize(root_count, RootTargetGpu::default());
+            let byte_count = std::mem::size_of_val(targets.as_slice());
+            let bytes =
+                std::slice::from_raw_parts_mut(targets.as_mut_ptr().cast::<u8>(), byte_count);
+            if !bytes.is_empty() {
+                device.read(root.targets, 0, bytes)?;
+            }
+            for target in targets.into_iter().filter(|target| target.enabled != 0) {
+                let Some(body) = fixed.get_mut(target.body as usize) else {
+                    return Ok(None);
+                };
+                *body = true;
+            }
+        }
+        let free_count = fixed.iter().filter(|&&is_fixed| !is_fixed).count();
+        if free_count == 0 {
+            return Ok(None);
+        }
+        let Some(plan) = body_block_capture::host_sparse_plan_at_limit(
+            op, joints, bodies, free_count, root_count, budget,
+        ) else {
+            return Ok(None);
+        };
+        let Some(mut free) = reserve(free_count) else {
+            return Ok(None);
+        };
+        let Some(mut slots) = reserve(free_count * 6) else {
+            return Ok(None);
+        };
+        for (body, is_fixed) in fixed.into_iter().enumerate() {
+            if !is_fixed {
+                free.push(body);
+                slots.extend(6 * body..6 * body + 6);
+            }
+        }
+        let joints = match scratch.private.bind(device, joints) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        let matrix = match body_block_capture::capture_flat_quiet(
+            device,
+            op,
+            reduction,
+            joints,
+            &slots,
+            plan,
+            Some(&mut scratch.capture),
+        ) {
+            Ok(matrix) => matrix,
+            Err(_) => return Ok(None),
+        };
+        let budget_cfg = full_body_factor::Budget {
+            bytes: budget,
+            fill_blocks: MAX_FILL,
+        };
+        let factor = match full_body_factor::Factor::build_compact_flat(
+            free_count,
+            &matrix.blocks,
+            budget_cfg,
+            MAX_UPDATES,
+            symbolic,
+        ) {
+            Ok((factor, _hit)) => factor,
+            Err(_) => return Ok(None),
+        };
+        Ok(Some(Self {
+            rhs: vec![[0.0; 6]; free.len()],
+            buf: vec![0.0; 6 * bodies],
+            free,
+            factor,
+        }))
+    }
+
+    pub(super) fn solve_slice(&mut self, r_body: &[f32], z_body: &mut [f32]) -> bool {
+        let n = self.buf.len();
+        if r_body.len() != n || z_body.len() != n {
+            return false;
+        }
+        for (idx, &body) in self.free.iter().enumerate() {
+            for lane in 0..6 {
+                let v = r_body[6 * body + lane] as f64;
+                if !v.is_finite() {
+                    return false;
+                }
+                self.rhs[idx][lane] = v;
+            }
+        }
+        let Ok(sol) = self.factor.solve(&self.rhs) else {
+            return false;
+        };
+        z_body.fill(0.0);
+        for (idx, &body) in self.free.iter().enumerate() {
+            for lane in 0..6 {
+                let v = sol[idx][lane] as f32;
+                if !v.is_finite() {
+                    return false;
+                }
+                z_body[6 * body + lane] = v;
+            }
+        }
+        true
+    }
+
+    pub(super) fn apply<D: Device>(
+        &mut self,
+        device: &mut D,
+        r: Handle,
+        z: Handle,
+        body_base: usize,
+        bodies: usize,
+    ) -> Result<bool, Fault> {
+        let Some(n) = bodies.checked_mul(6) else {
+            return Ok(false);
+        };
+        if self.buf.len() != n {
+            return Ok(false);
+        }
+        let Some(end) = body_base.checked_add(n) else {
+            return Ok(false);
+        };
+        let Some(offset) = body_base.checked_mul(4) else {
+            return Ok(false);
+        };
+        if end > r.size as usize || end > z.size as usize {
+            return Ok(false);
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u8>(), 4 * n)
+        };
+        device.read(r, offset, bytes)?;
+        for (idx, &body) in self.free.iter().enumerate() {
+            for lane in 0..6 {
+                let v = self.buf[6 * body + lane] as f64;
+                if !v.is_finite() {
+                    return Ok(false);
+                }
+                self.rhs[idx][lane] = v;
+            }
+        }
+        let Ok(sol) = self.factor.solve(&self.rhs) else {
+            return Ok(false);
+        };
+        self.buf.fill(0.0);
+        for (idx, &body) in self.free.iter().enumerate() {
+            for lane in 0..6 {
+                let v = sol[idx][lane] as f32;
+                if !v.is_finite() {
+                    return Ok(false);
+                }
+                self.buf[6 * body + lane] = v;
+            }
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), 4 * n)
+        };
+        device.write(z, offset, bytes)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_test_precond(
+        bodies: usize,
+        free: Vec<usize>,
+        factor: full_body_factor::Factor,
+    ) -> Self {
+        Self {
+            rhs: vec![[0.0; 6]; free.len()],
+            buf: vec![0.0; 6 * bodies],
+            free,
+            factor,
+        }
+    }
 }
 
 pub(super) unsafe fn try_solve<D: Device>(

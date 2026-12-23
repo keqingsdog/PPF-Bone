@@ -17,6 +17,82 @@ pub const REASON_NONE: u32 = crate::data::RETRY_REASON_NONE;
 pub const REASON_PCG_CAP: u32 = crate::data::RETRY_REASON_PCG_MAX_ITERATIONS;
 pub const REASON_UNSUPPORTED: u32 = crate::data::RETRY_REASON_UNSUPPORTED_STATE;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KinematicsRetryPolicy {
+    Hybrid,
+    Legacy,
+}
+
+pub(crate) fn parse_kinematics_retry_policy(raw: Option<&str>) -> KinematicsRetryPolicy {
+    match raw {
+        Some("0" | "off" | "OFF" | "legacy" | "LEGACY") => KinematicsRetryPolicy::Legacy,
+        _ => KinematicsRetryPolicy::Hybrid,
+    }
+}
+
+pub(crate) fn kinematics_retry_policy() -> KinematicsRetryPolicy {
+    static POLICY: std::sync::OnceLock<KinematicsRetryPolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        parse_kinematics_retry_policy(
+            std::env::var("PPF_KINEMATICS_RETRY_POLICY").ok().as_deref(),
+        )
+    })
+}
+
+/// Compute the next strictly shorter step for `O::KinematicsShortened`.
+/// In `Hybrid` mode, after two consecutive crawls (`actual_h > 0.5 * prev_h`),
+/// clamp to `min(actual_h * 0.99, prev_h * 0.5)` so 16 retries cover true
+/// exponential halving while keeping fast `0.99 * actual_h` on isolated cuts.
+/// Returns `Some((next_h, used_half))` or `None` on invalid/underflowing steps.
+pub(crate) fn next_kinematics_h(
+    prev_h: f32,
+    actual_h: f32,
+    start: f64,
+    crawl_streak: &mut u32,
+    policy: KinematicsRetryPolicy,
+) -> Option<(f32, bool)> {
+    const KINEMATICS_RETRY_MARGIN: f32 = 0.99;
+    if !prev_h.is_finite()
+        || prev_h <= 0.0
+        || !actual_h.is_finite()
+        || actual_h <= 0.0
+        || actual_h >= prev_h
+        || !start.is_finite()
+        || start + f64::from(actual_h) <= start
+    {
+        return None;
+    }
+    let margin_h = actual_h * KINEMATICS_RETRY_MARGIN;
+    let (next_h, used_half) = match policy {
+        KinematicsRetryPolicy::Legacy => {
+            *crawl_streak = 0;
+            (margin_h, false)
+        }
+        KinematicsRetryPolicy::Hybrid => {
+            if actual_h > 0.5 * prev_h {
+                *crawl_streak = crawl_streak.saturating_add(1);
+            } else {
+                *crawl_streak = 0;
+            }
+            if *crawl_streak >= 2 {
+                let half_h = next_half_h(prev_h, start)?;
+                (margin_h.min(half_h), half_h <= margin_h)
+            } else {
+                (margin_h, false)
+            }
+        }
+    };
+    if !next_h.is_finite()
+        || next_h < f32::MIN_POSITIVE
+        || next_h >= prev_h
+        || start + f64::from(next_h) <= start
+        || !(start + f64::from(next_h)).is_finite()
+    {
+        return None;
+    }
+    Some((next_h, used_half))
+}
+
 #[cfg(test)]
 pub struct RetryAttempt {
     pub result: StepResult,
@@ -163,6 +239,8 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
       C:FnMut(u64)->Result<(),super::scene::Fatal>,F:FnMut()->Result<(),super::scene::Fatal> {
     use super::HostAdvanceOutcome as O;
     let mut h=initial_h;let mut remaining=budget;let mut token=0u64;let mut count=0u32;let mut events=Vec::new();
+    let mut kinematics_crawl_streak=0u32;
+    let kin_policy=kinematics_retry_policy();
     let mut fem_first:Option<String>=None;let mut fem_last:Option<String>=None;
     let mut swing_first:Option<String>=None;let mut swing_last:Option<String>=None;
     let mut chart_first:Option<String>=None;let mut chart_last:Option<String>=None;
@@ -173,22 +251,29 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
         }};
         token=0;
         match next {
-            O::KinematicsShortened { actual_h, continuation } => {
+            O::KinematicsShortened { actual_h, continuation, source } => {
                 let next_budget = remaining_after(remaining, 0, true);
                 if continuation == 0 || next_budget.is_none() || !actual_h.is_finite()
                     || actual_h <= 0.0 || actual_h >= h || start + f64::from(actual_h) <= start {
                     if continuation != 0 { cancel(continuation)?; }
-                    return Err(super::scene::Fatal::invariant("KINEMATICS_RETRY_UNRESOLVED: no strictly shorter valid step or retry budget exhausted"));
+                    return Err(super::scene::Fatal::invariant(format!(
+                        "KINEMATICS_RETRY_UNRESOLVED: source={source} no strictly shorter valid step or retry budget exhausted"
+                    )));
                 }
-                // Keep a small margin below the last CCD limit so floating-point
-                // rounding does not repeatedly reject an unchanged boundary.
-                const KINEMATICS_RETRY_MARGIN: f32 = 0.99;
-                h = actual_h * KINEMATICS_RETRY_MARGIN;
-                if h <= 0.0 || start + f64::from(h) <= start {
+                let Some((next_h, used_half)) =
+                    next_kinematics_h(h, actual_h, start, &mut kinematics_crawl_streak, kin_policy)
+                else {
                     cancel(continuation)?;
-                    return Err(super::scene::Fatal::invariant("KINEMATICS_RETRY_UNRESOLVED: margin underflow"));
-                }
-                remaining = next_budget.unwrap();
+                    return Err(super::scene::Fatal::invariant(format!(
+                        "KINEMATICS_RETRY_UNRESOLVED: source={source} margin underflow"
+                    )));
+                };
+                let new_budget = next_budget.unwrap();
+                ::log::info!(
+                    "KINEMATICS_RETRY attempt={count} source={source} policy={kin_policy:?} crawl={kinematics_crawl_streak} halved={used_half} start={start:.17e} prev_h={h:.9e} actual_h={actual_h:.9e} next_h={next_h:.9e} remaining={new_budget}"
+                );
+                h = next_h;
+                remaining = new_budget;
                 token = continuation;
                 count += 1;
             }
@@ -212,6 +297,7 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
             }
             O::OrdinaryRetry{result, continuation, failed_dt} |
             O::PcgCap{result,continuation,failed_dt} => {
+                kinematics_crawl_streak = 0;
                 let retry = half_retry(start, h, failed_dt, remaining, result.retry_rejections)
                     .filter(|_| continuation != 0);
                 let Some((new_h, new_budget)) = retry else {
@@ -222,6 +308,7 @@ where A:FnMut(f32,u32,u64,u32)->Result<super::HostAdvanceOutcome,super::scene::F
                 h=new_h;remaining=new_budget;token=continuation;count+=1;
             }
             O::PrescribedRejected{refusal, continuation} => {
+                kinematics_crawl_streak = 0;
                 let retry = half_retry(start, h, refusal.failed_dt, remaining, refusal.native_rejections)
                     .filter(|_| continuation != 0);
                 let Some((new_h, new_budget)) = retry else {
@@ -416,7 +503,7 @@ mod tests {
         let run = run_host_attempts(|h, index, token, remaining| {
             attempts.push((h, token, remaining));
             Ok(match index {
-                0 => O::KinematicsShortened { actual_h: 0.006, continuation: 7 },
+                0 => O::KinematicsShortened { actual_h: 0.006, continuation: 7, source: "test" },
                 1 => prescribed(0.004, 9, 1), // earlier key than requested
                 2 => {
                     let mut result = host_success();
@@ -605,6 +692,60 @@ mod tests {
         assert!(may_continue(REASON_PCG_CAP, 15, 16));
         assert!(!may_continue(REASON_PCG_CAP, 16, 16));
         assert!(!may_continue(REASON_UNSUPPORTED, 0, 16));
+    }
+
+    #[test]
+    fn kinematics_hybrid_retry_halves_after_two_crawls_and_respects_legacy_and_underflow() {
+        assert_eq!(parse_kinematics_retry_policy(None), KinematicsRetryPolicy::Hybrid);
+        assert_eq!(parse_kinematics_retry_policy(Some("hybrid")), KinematicsRetryPolicy::Hybrid);
+        assert_eq!(parse_kinematics_retry_policy(Some("1")), KinematicsRetryPolicy::Hybrid);
+        assert_eq!(parse_kinematics_retry_policy(Some("legacy")), KinematicsRetryPolicy::Legacy);
+        assert_eq!(parse_kinematics_retry_policy(Some("0")), KinematicsRetryPolicy::Legacy);
+        assert_eq!(parse_kinematics_retry_policy(Some("off")), KinematicsRetryPolicy::Legacy);
+
+        // Isolated small cut resets crawl streak and keeps 0.99 * actual_h.
+        let mut streak = 0u32;
+        let (h1, halved1) = next_kinematics_h(0.01, 0.0031, 6.0, &mut streak, KinematicsRetryPolicy::Hybrid).unwrap();
+        assert!(!halved1);
+        assert_eq!(streak, 0);
+        assert!((h1 - 0.0031 * 0.99).abs() < 1e-8);
+
+        // Repeated high-toi crawl (0.94 -> 0.93 -> 0.92) switches to true halving on 2nd crawl.
+        let (h2, halved2) = next_kinematics_h(0.01, 0.0094, 6.0, &mut streak, KinematicsRetryPolicy::Hybrid).unwrap();
+        assert!(!halved2);
+        assert_eq!(streak, 1);
+        assert!((h2 - 0.0094 * 0.99).abs() < 1e-8);
+
+        let (h3, halved3) = next_kinematics_h(h2, h2 * 0.93, 6.0, &mut streak, KinematicsRetryPolicy::Hybrid).unwrap();
+        assert!(halved3);
+        assert_eq!(streak, 2);
+        assert_eq!(h3, h2 * 0.5);
+
+        let (h4, halved4) = next_kinematics_h(h3, h3 * 0.92, 6.0, &mut streak, KinematicsRetryPolicy::Hybrid).unwrap();
+        assert!(halved4);
+        assert_eq!(streak, 3);
+        assert_eq!(h4, h3 * 0.5);
+
+        // Legacy keeps 0.99 * actual_h unconditionally.
+        let mut leg_streak = 5u32;
+        let (hl, hl_half) = next_kinematics_h(0.01, 0.0094, 6.0, &mut leg_streak, KinematicsRetryPolicy::Legacy).unwrap();
+        assert!(!hl_half);
+        assert_eq!(leg_streak, 0);
+        assert!((hl - 0.0094 * 0.99).abs() < 1e-8);
+
+        // Underflow / lost f64 clock progress fails closed.
+        assert_eq!(next_kinematics_h(1.0e-10, 0.9e-10, 1.0e30, &mut streak, KinematicsRetryPolicy::Hybrid), None);
+        assert_eq!(next_kinematics_h(0.01, 0.01, 1.0, &mut streak, KinematicsRetryPolicy::Hybrid), None);
+        assert_eq!(next_kinematics_h(0.01, f32::NAN, 1.0, &mut streak, KinematicsRetryPolicy::Hybrid), None);
+        assert_eq!(next_kinematics_h(f32::MIN_POSITIVE, f32::MIN_POSITIVE * 0.9, 0.0, &mut streak, KinematicsRetryPolicy::Hybrid), None);
+
+        // 16 consecutive 0.94 crawls under Hybrid must shrink by < 1e-4 (vs Legacy ~0.37).
+        let mut cur = 0.01_f32;
+        let mut s = 0u32;
+        for _ in 0..16 {
+            cur = next_kinematics_h(cur, cur * 0.94, 6.0, &mut s, KinematicsRetryPolicy::Hybrid).unwrap().0;
+        }
+        assert!(cur / 0.01 < 1.0e-4, "hybrid did not achieve exponential halving: ratio={}", cur / 0.01);
     }
 }
 
