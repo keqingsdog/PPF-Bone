@@ -40,7 +40,7 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 本次更新
 
-- **全路径稳定高速版（CPU / CUDA，零内核改动）**：混合刚柔耦合 `f64` 精确 Schur 补 + Fail-Closed 安全回退、缩步重试修复、自适应纯网格 Cholesky、CPU 壳/四面体零误差并行（0-ULP 复用 `ftt_embed` 机器指令）、帧写盘异步化及 `B31`/`C2`/`PE` 零内核优化；全量 205/205 单元测试通过，物理公式与 `0.001`/`0.01` 容差零放宽。`24×32` 深压堆（240 帧，严格 `0.001`）CPU **`200.77 s`（相对首代 `4.51×`）** / CUDA **`90.00 s`（相对首代 `3.94×`）**；`Suzanne` 179 帧 CUDA **`63.3–77.2 s`** / CPU **`94.79 s`**。[Windows 求解器 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
+- **全路径稳定高速版（CPU / CUDA，零内核改动）**：新增混合刚柔耦合 `f64` 精确 Schur 补预条件器与安全回退、修复自适应缩步重试、新增自适应纯网格 Cholesky 预条件器、并行化 CPU 壳/四面体弹性装配（复用串行 `ftt_embed` 路径，逐位一致），并优化帧写盘异步化、`B31` 证书复用及接触热路径。全量 205/205 单元测试通过，原生物理公式与 0.001/0.01 容差保持不变。768 刚体 / 744 球铰深压堆（严格 `0.001`，240 帧）CPU 提速至 **4.56×**（**198.21 s**，较 `2026.12.20` `-39.1%`）、CUDA 提速至 **3.91×**（**90.82 s**，较 `2026.12.20` `-21.0%`）；`Suzanne` 179 帧 CPU **94.79 s**、CUDA **63.3–77.2 s**。[Windows 求解器 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
 - 沿用支持混合网格材质分区与局部软体参与权重的 [Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)。
 
 [下载 2026.12.23 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.23.zip)。
@@ -63,7 +63,7 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ### What's new
 
-- **Full-path stable high-speed release (CPU / CUDA, zero kernel changes)**: `f64` exact Schur complement for coupled rigid-deformable solves with Fail-Closed safety fallbacks, adaptive retry fixes, adaptive pure-mesh Cholesky preconditioning, zero-error CPU shell/tet parallelism (reusing compiled `ftt_embed` instructions for 0-ULP parity), asynchronous frame output, and zero-kernel `B31`/`C2`/`PE` optimizations. All 205/205 unit tests pass with physics formulas and `0.001`/`0.01` tolerances unchanged. On `24×32` deep pile (240 frames, strict `0.001`): CPU **`200.77 s` (`4.51×` vs first build)**, CUDA **`90.00 s` (`3.94×` vs first build)**; `Suzanne` 179 frames: CUDA **`63.3–77.2 s`**, CPU **`94.79 s`**. [Windows solver 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
+- **Full-path stable high-speed release (CPU / CUDA, zero kernel changes)**: Added an `f64` exact Schur complement preconditioner with safe fallback for coupled rigid-deformable solves, fixed adaptive step retry edge cases, added adaptive pure-mesh Cholesky preconditioning, parallelized CPU shell/tet elastic assembly (reusing the serial `ftt_embed` path for bitwise parity), and optimized asynchronous frame output, `B31` certificate reuse, and contact hot paths. All 205/205 unit tests pass with physics formulas and 0.001/0.01 tolerances unchanged. On the 768-rigid / 744-ball-joint deep pile benchmark (strict `0.001`, 240 frames), runtime reaches **198.21 s** on CPU (**4.56×** vs first build, `-39.1%` vs `2026.12.20`) and **90.82 s** on CUDA (**3.91×** vs first build, `-21.0%` vs `2026.12.20`); `Suzanne` 179 frames runs in **94.79 s** on CPU and **63.3–77.2 s** on CUDA. [Windows solver 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
 - Uses the existing [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76) with mixed-mesh material regions and local participation weights.
 
 [Download the 2026.12.23 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.23.zip).
