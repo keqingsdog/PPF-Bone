@@ -1,3 +1,7 @@
+
+
+
+
 # PPF-Bone
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
@@ -10,7 +14,7 @@
 
 768 rigid bodies connected by 744 ball joints.
 
-https://github.com/user-attachments/assets/6ff0f4b6-5ce9-4477-97aa-34cf6faca2d1
+https://github.com/user-attachments/assets/0496bc09-6e9d-458d-bee0-cc0ffd84d75d
 
 ### 机械传动 · Torque-driven puzzle car
 
