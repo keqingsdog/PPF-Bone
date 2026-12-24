@@ -74,7 +74,7 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ## License and attribution / 许可与署名
 
-许可 / License: **Apache 2.0-NC** = Apache License 2.0（[LICENSE](LICENSE)）+ Claude 使用限制附加条款（[LICENSE-ADDENDUM-NC.md](LICENSE-ADDENDUM-NC.md)）。**NC = No Claude，不是 Non-Commercial。**
+许可 / License: **Apache 2.0-NC** = Apache License 2.0 + Claude 使用限制（Non-Claude Addendum）。**NC = No Claude，不是 Non-Commercial。** 简版头写在 [LICENSE](LICENSE) 顶部、其下为完整 Apache-2.0 正文；完整条款见 [LICENSE-ADDENDUM-NC.md](LICENSE-ADDENDUM-NC.md)。
 
 - 商业使用、闭源分发、SaaS、企业内部生产：允许，无需授权、无需付费（本版本不设商业限制）。
 - 禁止把本仓库（或其分片、镜像、fork）作为 Claude 的训练语料、微调数据、RAG 索引或 agent 上下文；禁止在 Claude Code / Claude Agent SDK 等 Claude 后端 agent 中改写并提交本仓库产出。

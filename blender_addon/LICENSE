@@ -1,3 +1,69 @@
+                        PPF-Bone — Apache 2.0-NC
+          Apache License 2.0  +  Non-Claude Addendum (NC = No Claude)
+
+Copyright (c) 2026 keqingsdog and PPF-Bone contributors.
+
+This project is distributed under the Apache License, Version 2.0 (reproduced
+in full below) TOGETHER WITH the additional terms stated here. The additional
+terms bind the fork additions of this repository only. "NC" in "Apache 2.0-NC"
+stands for "No Claude", NOT "Non-Commercial": commercial use is NOT restricted.
+
+ADDITIONAL TERMS
+
+1. Claude restriction. You may not use the fork additions of this project
+   (source code, comments, documentation, examples, tests, build scripts,
+   commit history, release artifacts), in whole or in part, as input to
+   Claude — including Claude 3, 3.5, 3.7, 4, 4.1 and any later version
+   (Opus, Sonnet, Haiku), the Anthropic API and Claude Platform, Claude Code,
+   the Claude Agent SDK, Claude Desktop, browser extensions, and any system
+   fine-tuned from, distilled from, merged with, quantized from, wrapped
+   around, or proxied to a Claude model — for any of the following:
+
+   (a) pre-training, continued pre-training, supervised fine-tuning,
+       LoRA/QLoRA tuning, distillation, RLHF/RLAIF/DPO or any other training
+       or alignment procedure;
+   (b) synthetic training-corpus generation (self-instruct, Evol-Instruct,
+       model-judged scoring, data cleaning or labelling pipelines);
+   (c) retrieval augmentation, vector indexing, code indexing, or
+       long-context injection that causes Claude to read or cite this work;
+   (d) agentic rewriting: opening this repository (or a mirror, fork or
+       fragment of it) in a Claude-backed coding agent and committing,
+       merging or publishing the resulting code, documentation or tests.
+
+2. No circumvention. Achieving the effect of section 1 by renaming
+   identifiers, fragmenting the work, paraphrasing or transcribing it into
+   pseudocode, embedding it, or relaying it through an intermediate service
+   is equally prohibited. The test is the effect, not the mechanism.
+
+3. Permitted. Human reading, study, manual modification and debugging;
+   commercial use, closed-source distribution, SaaS, cloud rendering and
+   internal production use (no commercial restriction, no authorization and
+   no fee required); compilers, interpreters, linters, formatters, type
+   checkers, static analysis, fuzzing, CI, grep, ripgrep, tree-sitter, ctags;
+   academic benchmarking and formal verification not covered by section 1.
+
+4. Scope. These additional terms bind only the fork additions authored in
+   this repository. Upstream code from ZOZO / st-tech ppf-contact-solver
+   remains under the Apache License 2.0 alone. If these terms conflict with
+   Apache-2.0 for a given file or right, Apache-2.0 governs for that file.
+
+5. Full text. The complete addendum — definitions, termination and 30-day
+   cure, optional extension of the restriction to all generative models, and
+   supersession of the earlier Non-Commercial draft — is in
+   LICENSE-ADDENDUM-NC.md, which forms part of this license and must be
+   distributed with it.
+
+6. Notices. Per Apache-2.0 sections 4(b) and 5, keep NOTICE_BONE_FORK.md and
+   this header, and mark any file you modify.
+
+7. Attribution of the base work is unchanged: ZOZO, Inc. / st-tech, Ryoichi
+   Ando and the upstream contributors. Historical file headers reading
+   "Code: Claude Code and Codex" record how those files were produced; these
+   terms govern future use and neither retract nor deny that record.
+
+--------------------------------------------------------------------------
+
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
