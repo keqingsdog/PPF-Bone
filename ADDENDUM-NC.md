@@ -6,7 +6,7 @@
 | 项目 / Item | 值 / Value |
 | --- | --- |
 | 基准许可 / Base license | Apache License, Version 2.0，正文完整保留在 `LICENSE` 中；该文件顶部同时载有本附加条款的简版头 / short-form header |
-| 附加条款 / Addendum | 本文件 / this file — `LICENSE-ADDENDUM-NC.md` |
+| 附加条款 / Addendum | 本文件 / this file — `ADDENDUM-NC.md` |
 | 适用范围 / Scope | 本分支新增或修改的部分（"Fork Additions"，见 §4） |
 | 商业限制 / Commercial restriction | **无**（v2.0 已撤销 v1.0 的非商业条款，见 §8） |
 | 版本 / Version | 2.0（2026-12-24），取代 v1.0 Non-Commercial 版 |
@@ -86,7 +86,7 @@
 
 4.6 `LICENSE` 顶部的简版头与本文件同源。简版头与本文件表述不一致时，以本文件的完整条款为准；本文件与 Apache-2.0 冲突时，以 Apache-2.0 为准（§4.3）。
 
-4.7 第三方依赖继续使用各自随附许可，见 `LICENSE-AutoClose-MIT.txt`、`Cargo.lock.license` 及各 `.license` 旁注。
+4.7 第三方依赖继续使用各自随附许可，见 `third_party/AutoClose-MIT.txt`、`Cargo.lock.license` 及各 `.license` 旁注。
 
 ## §5 终止与恢复 / Termination and Cure
 
@@ -135,7 +135,7 @@
 ```
 PPF-Bone (Apache 2.0-NC) — Apache License 2.0 plus No-Claude Addendum.
 NC = No Claude (Claude usage restricted), NOT Non-Commercial.
-Base license: LICENSE (Apache-2.0). Addendum: LICENSE-ADDENDUM-NC.md.
+Base license: LICENSE (Apache-2.0). Addendum: ADDENDUM-NC.md.
 Upstream: ZOZO / st-tech ppf-contact-solver (Apache-2.0). Fork maintainer: keqingsdog.
 ```
 

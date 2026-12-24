@@ -490,7 +490,7 @@ for %%F in (drivers.py mixed_topology.py rigid_export.py static_anchors.py) do (
         exit /b 1
     )
 )
-copy /Y "%SRC_DIR%\LICENSE-AutoClose-MIT.txt" "%DIST_DIR%\LICENSE-AutoClose-MIT.txt" >nul
+copy /Y "%SRC_DIR%\third_party\AutoClose-MIT.txt" "%DIST_DIR%\AutoClose-MIT.txt" >nul
 if errorlevel 1 exit /b 1
 
 REM ============================================================
