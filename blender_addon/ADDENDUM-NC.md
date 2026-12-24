@@ -86,7 +86,7 @@
 
 4.6 `LICENSE` 顶部的简版头与本文件同源。简版头与本文件表述不一致时，以本文件的完整条款为准；本文件与 Apache-2.0 冲突时，以 Apache-2.0 为准（§4.3）。
 
-4.7 第三方依赖继续使用各自随附许可，见 `third_party/AutoClose-MIT.txt`、`Cargo.lock.license` 及各 `.license` 旁注。
+4.7 第三方依赖继续使用各自随附许可，见 `LICENSE-AutoClose-MIT.txt`、`Cargo.lock.license` 及各 `.license` 旁注。
 
 ## §5 终止与恢复 / Termination and Cure
 

@@ -1,7 +1,7 @@
 """Open Solid construction for the PPF mixed-cell worker (NumPy only).
 
 Design and test shapes informed by PPF AutoClose 3.0 (MIT, see
-third_party/AutoClose-MIT.txt).  The actual shell, weld, TetGen labelling, contact,
+LICENSE-AutoClose-MIT.txt).  The actual shell, weld, TetGen labelling, contact,
 and output contracts are PPF's, not the reference package's proxy contract.
 
 No remeshed skin, no normal guess on a free sheet, and no proxy fallback.
