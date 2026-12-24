@@ -74,4 +74,10 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ## License and attribution / 许可与署名
 
-许可 / License: Apache-2.0 — [LICENSE](LICENSE). 原项目署名 / Original project credits: ZOZO, st-tech, Ryoichi Ando. 来源与署名 / Provenance and attribution: [NOTICE](NOTICE_BONE_FORK.md).
+许可 / License: **Apache 2.0-NC** = Apache License 2.0（[LICENSE](LICENSE)）+ 非商业附加条款（[LICENSE-ADDENDUM-NC.md](LICENSE-ADDENDUM-NC.md)）。
+
+- 个人学习、学术研究、非营利与不收费教学：免费使用。 / Free for personal, academic, non-profit and unpaid teaching use.
+- 商业使用（含收费插件、付费课程、SaaS、云渲染、客户交付项目、企业内部生产）：需取得书面商业授权，联系 `[COMMERCIAL_CONTACT_EMAIL]`。
+- 上游 Apache-2.0 代码的许可不受附加条款影响，冲突时以上游 Apache-2.0 为准（见附加条款 §3）。
+
+原项目署名 / Original project credits: ZOZO, st-tech, Ryoichi Ando. 来源与署名 / Provenance and attribution: [NOTICE](NOTICE_BONE_FORK.md).
