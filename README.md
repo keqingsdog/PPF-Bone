@@ -4,10 +4,6 @@
 
 # PPF-Bone
 
-[![License: Apache 2.0-NC](https://img.shields.io/badge/license-Apache%202.0--NC-blue)](LICENSE)
-[![Claude: restricted](https://img.shields.io/badge/Claude-restricted-critical)](ADDENDUM-NC.md)
-[![Commercial use](https://img.shields.io/badge/commercial%20use-unrestricted-brightgreen)](LICENSE)
-
 > **许可注释 / License note** — `Apache 2.0-NC` 里的 **NC = No Claude**，**不是 Non-Commercial**。禁止把本仓库用作 Claude 的训练/微调/蒸馏语料、合成数据源、RAG 索引，禁止在 Claude Code / Claude Agent SDK 等 Claude 后端 agent 中改写并提交本仓库产出；**商业使用、闭源分发、SaaS、内部生产不设任何限制**。条款见 [ADDENDUM-NC.md](ADDENDUM-NC.md)；[LICENSE](LICENSE) 保持标准 Apache-2.0 原文不动。
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
