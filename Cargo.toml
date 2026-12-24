@@ -1,7 +1,7 @@
 # File: Cargo.toml
 # Code: Claude Code and Codex
 # Review: Ryoichi Ando (ryoichi.ando@zozo.com)
-# License: Apache 2.0-NC (Apache-2.0 + No-Claude Addendum, see ADDENDUM-NC.md)
+# License: Apache-2.0 + No-Claude Addendum (see ADDENDUM-NO-CLAUDE.md)
 
 [workspace]
 # Edition 2021 implies resolver = 2 for workspaces with a [package],
@@ -45,7 +45,7 @@ exclude = ["eigsys/eig-rust"]
 version = "0.1.0"
 edition = "2021"
 # Cargo/crates.io 只接受 SPDX 表达式，LicenseRef-* 无法发布；因此这里保留基准
-# 许可标识，Claude 使用限制由根目录 ADDENDUM-NC.md 承载，随源码一同分发。
+# 许可标识，Claude 使用限制由根目录 ADDENDUM-NO-CLAUDE.md 承载，随源码一同分发。
 license = "Apache-2.0"
 
 [workspace.dependencies]

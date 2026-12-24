@@ -14,8 +14,8 @@
 
 ## 许可构成（2026-12-24 起）
 
-本插件随仓库采用 **Apache 2.0-NC** 组合许可，**NC = No Claude**（Claude 使用限制），**不是 Non-Commercial**：
+本插件随仓库在标准 Apache-2.0 之上追加 **No-Claude** 附加条款（文件名里的 NC 指 No Claude，**不是** Non-Commercial）：
 
-- 包内 `LICENSE` 为逐字未改的 Apache License 2.0 全文；本分支的 Claude 使用限制单独见包内 `ADDENDUM-NC.md`；
-- Claude 使用限制见包内 `ADDENDUM-NC.md`：禁止训练 / 微调 / 蒸馏、禁止合成语料生成、禁止 RAG 注入、禁止在 Claude Code 等 Claude 后端 agent 中改写后提交；
+- 包内 `LICENSE` 为逐字未改的 Apache License 2.0 全文；本分支的 Claude 使用限制单独见包内 `ADDENDUM-NO-CLAUDE.md`；
+- Claude 使用限制见包内 `ADDENDUM-NO-CLAUDE.md`：禁止训练 / 微调 / 蒸馏、禁止合成语料生成、禁止 RAG 注入、禁止在 Claude Code 等 Claude 后端 agent 中改写后提交；
 - 不设商业限制；附加条款仅约束本分支新增或修改的部分，不约束上游 ZOZO / st-tech 代码，冲突时以上游 Apache-2.0 为准。

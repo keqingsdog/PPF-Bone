@@ -14,10 +14,10 @@
 
 ## 许可构成（2026-12-24 起）
 
-自本日期起，本仓库采用 **Apache 2.0-NC** 组合许可，其中 **NC = No Claude**（Claude 使用限制），**不是 Non-Commercial**：
+自本日期起，本仓库在标准 Apache-2.0 之上追加 **No-Claude** 附加条款（文件名里的 NC 指 No Claude，**不是** Non-Commercial）：
 
-- 根目录 `LICENSE` 为逐字未改的 Apache License 2.0 全文（故 GitHub 侧栏正常显示 **Apache License 2.0**）；本分支的 Claude 使用限制不在其中，单独见 `ADDENDUM-NC.md`；
-- Claude 使用限制见 [`ADDENDUM-NC.md`](ADDENDUM-NC.md)：禁止训练 / 微调 / 蒸馏、禁止合成语料生成、禁止 RAG 与向量索引注入、禁止在 Claude Code 等 Claude 后端 agent 中改写并提交本仓库；
+- 根目录 `LICENSE` 为逐字未改的 Apache License 2.0 全文（故 GitHub 侧栏正常显示 **Apache License 2.0**）；本分支的 Claude 使用限制不在其中，单独见 `ADDENDUM-NO-CLAUDE.md`；
+- Claude 使用限制见 [`ADDENDUM-NO-CLAUDE.md`](ADDENDUM-NO-CLAUDE.md)：禁止训练 / 微调 / 蒸馏、禁止合成语料生成、禁止 RAG 与向量索引注入、禁止在 Claude Code 等 Claude 后端 agent 中改写并提交本仓库；
 - **不设商业限制**：商业使用、闭源分发、SaaS、企业内部生产均可直接依 Apache-2.0 进行；
 - 附加条款**仅**约束本分支新增或修改的部分（Fork Additions），**不**约束上游 ZOZO / st-tech 代码；冲突时以上游 Apache-2.0 授权为准（附加条款 §4）；
 - 各源文件头部的 `License: Apache v2.0` 注释属于上游既有标注，与本构成一致，不视为冲突；

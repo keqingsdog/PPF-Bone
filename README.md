@@ -4,7 +4,7 @@
 
 # PPF-Bone
 
-> **许可注释 / License note** — `Apache 2.0-NC` 里的 **NC = No Claude**，**不是 Non-Commercial**。禁止把本仓库用作 Claude 的训练/微调/蒸馏语料、合成数据源、RAG 索引，禁止在 Claude Code / Claude Agent SDK 等 Claude 后端 agent 中改写并提交本仓库产出；**商业使用、闭源分发、SaaS、内部生产不设任何限制**。条款见 [ADDENDUM-NC.md](ADDENDUM-NC.md)；[LICENSE](LICENSE) 保持标准 Apache-2.0 原文不动。
+> **许可注释 / License note** — 本仓库在标准 Apache-2.0 之上追加 **No-Claude** 条款（文件名里的 NC 指 No Claude，**不是** Non-Commercial）。禁止把本仓库用作 Claude 的训练/微调/蒸馏语料、合成数据源、RAG 索引，禁止在 Claude Code / Claude Agent SDK 等 Claude 后端 agent 中改写并提交本仓库产出；**商业使用、闭源分发、SaaS、内部生产不设任何限制**。条款见 [ADDENDUM-NO-CLAUDE.md](ADDENDUM-NO-CLAUDE.md)；[LICENSE](LICENSE) 保持标准 Apache-2.0 原文不动。
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
 
@@ -76,7 +76,7 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ## License and attribution / 许可与署名
 
-许可 / License: **Apache 2.0-NC** = Apache License 2.0 + Claude 使用限制（Non-Claude Addendum）。**NC = No Claude，不是 Non-Commercial。** [LICENSE](LICENSE) 是逐字未改的 Apache License 2.0 全文（GitHub 侧栏因此正常显示 Apache License 2.0）；Claude 使用限制单独写在 [ADDENDUM-NC.md](ADDENDUM-NC.md)。
+许可 / License: **Apache License 2.0 + No-Claude 附加条款**。`LICENSE` 是逐字未改的 Apache License 2.0 全文（GitHub 侧栏因此正常显示 Apache License 2.0）；Claude 使用限制单独写在 [ADDENDUM-NO-CLAUDE.md](ADDENDUM-NO-CLAUDE.md)（文件名里的 NC 指 No Claude，不是 Non-Commercial）。
 
 - 商业使用、闭源分发、SaaS、企业内部生产：允许，无需授权、无需付费（本版本不设商业限制）。
 - 禁止把本仓库（或其分片、镜像、fork）作为 Claude 的训练语料、微调数据、RAG 索引或 agent 上下文；禁止在 Claude Code / Claude Agent SDK 等 Claude 后端 agent 中改写并提交本仓库产出。

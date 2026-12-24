@@ -1,17 +1,17 @@
 # Claude 使用限制附加条款 / No-Claude Addendum
 
-**组合许可称谓 / Composite license name:** `Apache 2.0-NC`
-**NC 的含义 / What NC stands for:** **N**o **C**laude —— 限制 Claude 使用，**不是** Non-Commercial。本版本不设任何商业限制。
+**许可 / License:** Apache License 2.0 + 本附加条款（No-Claude Addendum） / Apache-2.0 plus this No-Claude Addendum
+**文件名中的 NC / The NC in this filename:** 指 **No Claude**（限制 Claude 使用），**不是** Non-Commercial。全文不设任何商业限制。
 
 | 项目 / Item | 值 / Value |
 | --- | --- |
 | 基准许可 / Base license | Apache License, Version 2.0，`LICENSE` 为逐字未改的原文 / verbatim, unmodified |
-| 附加条款 / Addendum | 本文件 / this file — `ADDENDUM-NC.md` |
+| 附加条款 / Addendum | 本文件 / this file — `ADDENDUM-NO-CLAUDE.md` |
 | 适用范围 / Scope | 本分支新增或修改的部分（"Fork Additions"，见 §4） |
 | 商业限制 / Commercial restriction | **无**（v2.0 已撤销 v1.0 的非商业条款，见 §8） |
 | 版本 / Version | 2.0（2026-12-24），取代 v1.0 Non-Commercial 版 |
 
-`Apache 2.0-NC` 不是 OSI 认证许可，也不是 SPDX 标准标识符。它是「Apache-2.0 正文 + Claude 使用限制」的组合，按 Apache-2.0 §4(b) 与 §5 的要求随源码一同分发。
+「Apache-2.0 + No-Claude 附加条款」这一组合不是 OSI 认证许可，也不是 SPDX 标准标识符；它按 Apache-2.0 §4(b) 与 §5 的要求随源码一同分发。
 
 ---
 
@@ -133,14 +133,14 @@
 ## 引用方式 / How to reference
 
 ```
-PPF-Bone (Apache 2.0-NC) — Apache License 2.0 plus No-Claude Addendum.
+PPF-Bone — Apache License 2.0 plus No-Claude Addendum (file name: ADDENDUM-NO-CLAUDE.md).
 NC = No Claude (Claude usage restricted), NOT Non-Commercial.
-Base license: LICENSE (Apache-2.0). Addendum: ADDENDUM-NC.md.
+Base license: LICENSE (Apache-2.0). Addendum: ADDENDUM-NO-CLAUDE.md (NC = No Claude).
 Upstream: ZOZO / st-tech ppf-contact-solver (Apache-2.0). Fork maintainer: keqingsdog.
 ```
 
 SPDX 单行写法（工具链兼容用，`LicenseRef-` 仅在本仓库内有效）：
 
 ```
-SPDX-License-Identifier: LicenseRef-Apache-2.0-NC
+SPDX-License-Identifier: LicenseRef-No-Claude-Addendum
 ```

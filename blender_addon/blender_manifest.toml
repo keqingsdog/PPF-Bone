@@ -7,7 +7,7 @@ maintainer = "keqingsdog"
 type = "add-on"
 blender_version_min = "4.2.0"
 # Blender 扩展清单只接受 SPDX 标识符，无法表达 Claude 使用限制；基准许可仍为
-# Apache-2.0，附加条款见包内 ADDENDUM-NC.md。
+# Apache-2.0，附加条款见包内 ADDENDUM-NO-CLAUDE.md。
 license = ["SPDX:Apache-2.0"]
 platforms = ["linux-x64", "windows-x64"]
 
