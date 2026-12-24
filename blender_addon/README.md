@@ -3,7 +3,7 @@
 A Blender 5.0+ addon for physics-based contact simulation. Spawns the `ppf-cts-server` Rust binary (locally or on a remote host) and talks to it as a subprocess over TCP, transferring scene geometry and material parameters as CBOR envelopes (schema in `crates/ppf-cts-formats`), driving simulations, and fetching animation results back into Blender.
 
 **Package ID:** `ppf_contact_solver`
-**License:** Apache 2.0-NC (Apache-2.0 + Non-Commercial Addendum, see `LICENSE-ADDENDUM-NC.md`)
+**License:** Apache 2.0-NC (Apache-2.0 + No-Claude Addendum; NC = No Claude, not Non-Commercial; see `LICENSE-ADDENDUM-NC.md`)
 **GitHub:** https://github.com/st-tech/ppf-contact-solver
 
 ---

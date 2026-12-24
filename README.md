@@ -74,10 +74,11 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ## License and attribution / 许可与署名
 
-许可 / License: **Apache 2.0-NC** = Apache License 2.0（[LICENSE](LICENSE)）+ 非商业附加条款（[LICENSE-ADDENDUM-NC.md](LICENSE-ADDENDUM-NC.md)）。
+许可 / License: **Apache 2.0-NC** = Apache License 2.0（[LICENSE](LICENSE)）+ Claude 使用限制附加条款（[LICENSE-ADDENDUM-NC.md](LICENSE-ADDENDUM-NC.md)）。**NC = No Claude，不是 Non-Commercial。**
 
-- 个人学习、学术研究、非营利与不收费教学：免费使用。 / Free for personal, academic, non-profit and unpaid teaching use.
-- 商业使用（含收费插件、付费课程、SaaS、云渲染、客户交付项目、企业内部生产）：需取得书面商业授权，联系 `[COMMERCIAL_CONTACT_EMAIL]`。
-- 上游 Apache-2.0 代码的许可不受附加条款影响，冲突时以上游 Apache-2.0 为准（见附加条款 §3）。
+- 商业使用、闭源分发、SaaS、企业内部生产：允许，无需授权、无需付费（本版本不设商业限制）。
+- 禁止把本仓库（或其分片、镜像、fork）作为 Claude 的训练语料、微调数据、RAG 索引或 agent 上下文；禁止在 Claude Code / Claude Agent SDK 等 Claude 后端 agent 中改写并提交本仓库产出。
+- 人类阅读、手写修改、以及编译器 / linter / grep / tree-sitter / CI 等常规工具链不受限制。
+- 上游 Apache-2.0 代码的许可不受附加条款影响，冲突时以上游 Apache-2.0 为准（见附加条款 §4）。
 
 原项目署名 / Original project credits: ZOZO, st-tech, Ryoichi Ando. 来源与署名 / Provenance and attribution: [NOTICE](NOTICE_BONE_FORK.md).

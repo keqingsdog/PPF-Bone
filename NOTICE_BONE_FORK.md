@@ -14,12 +14,13 @@
 
 ## 许可构成（2026-12-24 起）
 
-自本日期起，本仓库采用 **Apache 2.0-NC** 组合许可：
+自本日期起，本仓库采用 **Apache 2.0-NC** 组合许可，其中 **NC = No Claude**（Claude 使用限制），**不是 Non-Commercial**：
 
 - 基准许可仍为根目录 `LICENSE` 携带的 Apache License 2.0 全文，未作任何改动；
-- 非商业附加条款见 [`LICENSE-ADDENDUM-NC.md`](LICENSE-ADDENDUM-NC.md)；
-- 附加条款**仅**约束本分支新增或修改的部分（Fork Additions），**不**约束上游 ZOZO / st-tech 代码；二者冲突时以上游 Apache-2.0 授权为准（附加条款 §3）；
-- 商业使用需事先取得书面授权，联系 `[COMMERCIAL_CONTACT_EMAIL]`；
-- 各源文件头部的 `License: Apache v2.0` 注释属于上游既有标注，与上述构成一致，不视为冲突。
+- Claude 使用限制见 [`LICENSE-ADDENDUM-NC.md`](LICENSE-ADDENDUM-NC.md)：禁止训练 / 微调 / 蒸馏、禁止合成语料生成、禁止 RAG 与向量索引注入、禁止在 Claude Code 等 Claude 后端 agent 中改写并提交本仓库；
+- **不设商业限制**：商业使用、闭源分发、SaaS、企业内部生产均可直接依 Apache-2.0 进行；
+- 附加条款**仅**约束本分支新增或修改的部分（Fork Additions），**不**约束上游 ZOZO / st-tech 代码；冲突时以上游 Apache-2.0 授权为准（附加条款 §4）；
+- 各源文件头部的 `License: Apache v2.0` 注释属于上游既有标注，与本构成一致，不视为冲突；
+- 部分源文件头标注 `Code: Claude Code and Codex` 属于既成生成记录，本条款只约束今后的使用，不追溯、不否认该署名。
 
 上游原文档、文件头与 `LICENSE` 继续保留，本分支不改变上游对这些材料的授权状态。
