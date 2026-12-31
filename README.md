@@ -37,20 +37,21 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 安装和使用
 
-**当前下载**　Blender 插件 **1.0.76**，Windows x64 求解器 **2026.12.23**。插件和求解器分别发版。
+**当前下载**　Blender 插件 **1.1.0**，Windows x64 求解器 **2027.01.01**。插件和求解器分别发版，请下载下面两个 ZIP。
 
-1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.23/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.23.zip)，其中包含便携 Python。
-2. 下载 [Blender 插件 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向解压得到的 `Runtime` 文件夹。
-3. 配置骨骼代理和连接，传输场景并运行模拟，再获取结果和烘焙动画。
+1. 下载 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2027.01.01/PPF-Bone-Windows-x64-CPU-CUDA-2027.01.01.zip)，完整解压到可写的短路径，例如 `D:\PPF`。求解器已包含便携 Python。
+2. 下载 [Blender 插件 1.1.0 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.1.0/PPF-Bone-Blender-1.1.0.zip)。在 Blender 4.2 或更高版本中停用旧版插件，选择“从磁盘安装”，直接选择插件 ZIP。
+3. 在插件中选择 Windows 原生后端，将求解器路径指向第一步解压得到的 `Runtime` 文件夹，选择 CPU 或 GPU。升级前请保留原工程和缓存，升级后重新传输场景并从头运行，再取回和烘焙动画。
 
-本分支发布的预编译求解器仅支持 Windows x64，目前没有 Linux 或 macOS 的预编译求解器。
+本分支提供 Windows x64 预编译求解器。CUDA 设备代码覆盖计算能力 6.1、7.5、8.6、8.9、9.0、10.0、12.0，实机测试使用 RTX 4070 Ti SUPER。计算能力 7.0、8.0 的显卡请使用 CPU 后端。
 
 ### 本次更新
 
-- **全路径稳定高速版（CPU / CUDA，零内核改动）**：新增混合刚柔耦合 `f64` 精确 Schur 补预条件器与安全回退、修复自适应缩步重试、新增自适应纯网格 Cholesky 预条件器、并行化 CPU 壳/四面体弹性装配（复用串行 `ftt_embed` 路径，逐位一致），并优化帧写盘异步化、`B31` 证书复用及接触热路径。全量 205/205 单元测试通过，原生物理公式与 0.001/0.01 容差保持不变。768 刚体 / 744 球铰深压堆（严格 `0.001`，240 帧）CPU 提速至 **4.56×**（**198.21 s**，较 `2026.12.20` `-39.1%`）、CUDA 提速至 **3.91×**（**90.82 s**，较 `2026.12.20` `-21.0%`）；`Suzanne` 179 帧 CPU **94.79 s**、CUDA **63.3–77.2 s**。[Windows 求解器 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
-- 沿用支持混合网格材质分区与局部软体参与权重的 [Blender 插件 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76)。
+- [Blender 插件 1.1.0](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.1.0) 新增毛发曲线、背景风、风嘴和流场预览，支持用顶点组控制 Static 软限位，改善骨骼动画取回与播放响应。
+- [求解器 2027.01.01](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2027.01.01) 修复部分骨骼动作缩步后停止、细长三角面误报以及 Rod 与静态三角面初始交叉漏检，优化全刚体场景的 CUDA 线性求解。
+- 场景配置中的「允许穿透」默认关闭。开启后可暂时放行局部接触，分离后恢复碰撞。持续挤压可能留下穿插，开启时暂不支持续算或延长动画。
 
-[下载 2026.12.23 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.23.zip)。
+[下载 2027.01.01 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2027.01.01.zip)。
 
 ## English
 
@@ -60,20 +61,21 @@ In Blender, create rigid or soft proxies for individual bones, connect bone chai
 
 ### Installation and use
 
-**Current downloads:** Blender add-on **1.0.76** and Windows x64 solver **2026.12.23**. The add-on and solver have separate releases.
+**Current downloads**　Blender add-on **1.1.0** and Windows x64 solver **2027.01.01**. The add-on and solver have separate releases. Download both ZIP files below.
 
-1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.12.23/PPF-Bone-Windows-x64-CPU-CUDA-2026.12.23.zip), which includes portable Python.
-2. Download the [Blender add-on 1.0.76 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.76/PPF-Bone-Blender-1.0.76.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the extracted `Runtime` folder.
-3. Configure bone proxies and connections, transfer the scene and run the simulation, then fetch the results and bake animation.
+1. Download the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2027.01.01/PPF-Bone-Windows-x64-CPU-CUDA-2027.01.01.zip) and extract it to a short, writable path such as `D:\PPF`. The solver includes portable Python.
+2. Download the [Blender add-on 1.1.0 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.1.0/PPF-Bone-Blender-1.1.0.zip). In Blender 4.2 or later, disable the previous add-on, choose **Install from Disk** and select the add-on ZIP directly.
+3. Select the Windows native backend, set the solver path to the extracted `Runtime` folder and choose CPU or GPU. Keep the original project and caches when upgrading. Transfer the scene again and restart the simulation before fetching and baking the animation.
 
-Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Linux or macOS solver is provided by this fork.
+Prebuilt solvers are available for Windows x64. CUDA device code covers compute capabilities 6.1, 7.5, 8.6, 8.9, 9.0, 10.0 and 12.0. Hardware testing used an RTX 4070 Ti SUPER. Use the CPU backend for compute capabilities 7.0 and 8.0.
 
 ### What's new
 
-- **Full-path stable high-speed release (CPU / CUDA, zero kernel changes)**: Added an `f64` exact Schur complement preconditioner with safe fallback for coupled rigid-deformable solves, fixed adaptive step retry edge cases, added adaptive pure-mesh Cholesky preconditioning, parallelized CPU shell/tet elastic assembly (reusing the serial `ftt_embed` path for bitwise parity), and optimized asynchronous frame output, `B31` certificate reuse, and contact hot paths. All 205/205 unit tests pass with physics formulas and 0.001/0.01 tolerances unchanged. On the 768-rigid / 744-ball-joint deep pile benchmark (strict `0.001`, 240 frames), runtime reaches **198.21 s** on CPU (**4.56×** vs first build, `-39.1%` vs `2026.12.20`) and **90.82 s** on CUDA (**3.91×** vs first build, `-21.0%` vs `2026.12.20`); `Suzanne` 179 frames runs in **94.79 s** on CPU and **63.3–77.2 s** on CUDA. [Windows solver 2026.12.23](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.12.23)
-- Uses the existing [Blender add-on 1.0.76](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.76) with mixed-mesh material regions and local participation weights.
+- [Blender add-on 1.1.0](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.1.0) adds hair curves, background wind, jets and airflow previews. It supports vertex groups for Static compliance and improves bone animation retrieval and playback.
+- [Solver 2027.01.01](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2027.01.01) fixes some stops after time step reduction, false contacts on thin triangles and missed initial intersections between rods and static triangles. It also optimizes the CUDA linear solve for all-rigid scenes.
+- **Allow Penetration** is off by default. Enabling it can temporarily release local contacts and restore them after separation. Intersections may remain after sustained compression. Resume and extension are unavailable in this mode.
 
-[Download the 2026.12.23 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.12.23.zip).
+[Download the 2027.01.01 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2027.01.01.zip).
 
 ## License and attribution / 许可与署名
 
