@@ -8,7 +8,7 @@
 
 上游项目 / Upstream · [st-tech/ppf-contact-solver](https://github.com/st-tech/ppf-contact-solver)
 
-本项目赞助可于爱发电(https://afdian.com/a/20250618ly)或者github→
+本项目赞助可于爱发电(https://afdian.com/a/20250618ly) 或者github→
 ## 功能演示 · Quick Look
 
 ### 骨骼链 · Skeletal chains
