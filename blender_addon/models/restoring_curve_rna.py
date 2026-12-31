@@ -55,7 +55,7 @@ def migrate_legacy_tiers(scenes=None):
     if scenes is None:
         scenes = bpy.data.scenes
     for scene in scenes:
-        owner = getattr(scene, 'ppf_restoring_curves', None)
+        owner = getattr(scene, 's1_restoring_curves', None)
         if owner is None:
             continue
         tier = _legacy_tier_for(owner)
@@ -68,7 +68,7 @@ def migrate_legacy_tiers(scenes=None):
                 continue
 
 @persistent
-def _migrate_legacy_tiers_on_load(_unused):
+def _migrate_legacy_tiers_on_load(*_args):
     migrate_legacy_tiers()
 
 def _migrate_legacy_tiers_after_register():
@@ -77,22 +77,21 @@ def _migrate_legacy_tiers_after_register():
     return None
 
 def register():
+    from ..core.handler_utils import register_handler
     for cls in CLASSES:_ppf_i18n.register_class(cls)
-    bpy.types.Scene.ppf_restoring_curves=PointerProperty(type=PPF_PG_RestoringCurves)
-    handlers = bpy.app.handlers.load_post
-    for handler in list(handlers):
-        if getattr(handler, '__name__', '') == '_migrate_legacy_tiers_on_load':
-            handlers.remove(handler)
-    handlers.append(_migrate_legacy_tiers_on_load)
+    bpy.types.Scene.s1_restoring_curves=PointerProperty(type=PPF_PG_RestoringCurves)
+    register_handler(bpy.app.handlers.load_post, _migrate_legacy_tiers_on_load)
     if not bpy.app.timers.is_registered(_migrate_legacy_tiers_after_register):
         bpy.app.timers.register(_migrate_legacy_tiers_after_register, first_interval=0.1)
 
 def unregister():
+    from ..core.handler_utils import unregister_handler
     if bpy.app.timers.is_registered(_migrate_legacy_tiers_after_register):
         bpy.app.timers.unregister(_migrate_legacy_tiers_after_register)
-    handlers = bpy.app.handlers.load_post
-    for handler in list(handlers):
-        if getattr(handler, '__name__', '') == '_migrate_legacy_tiers_on_load':
-            handlers.remove(handler)
-    del bpy.types.Scene.ppf_restoring_curves
-    for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)
+    unregister_handler(bpy.app.handlers.load_post, _migrate_legacy_tiers_on_load)
+    del bpy.types.Scene.s1_restoring_curves
+    for cls in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

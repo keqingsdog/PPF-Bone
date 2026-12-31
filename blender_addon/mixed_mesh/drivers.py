@@ -70,7 +70,7 @@ def snapshot(context, obj):
     if np.intersect1d(result["group_3"], result["group_4"]).size:
         raise ValueError("同一点不能同时标记为 PPF Static 和 PPF Fixed")
     for i, (name, key) in enumerate(zip(NAMES, SLOTS)):
-        driver = getattr(cfg, "ppfmix_drive_" + key)
+        driver = getattr(cfg, "s1mix_drive_" + key)
         if not driver:
             if result[f"source_group_{i}"].size:
                 raise ValueError(f"{name} 缺少绑定，请在高级中恢复驱动或移除旧驱动组")

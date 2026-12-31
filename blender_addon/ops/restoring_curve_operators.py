@@ -19,7 +19,7 @@ def _read_document(raw):
 
 
 def read_state(scene):
-    owner = scene.ppf_restoring_curves
+    owner = scene.s1_restoring_curves
     raw = owner.document_json
     return {'mode': owner.mode, 'document': _read_document(raw) if raw else None}
 
@@ -44,7 +44,7 @@ def _anchor_curve_index(raw):
 
 def anchor_curve_index(scene):
     """Read immutable display data keyed by the current document contents."""
-    owner = scene.ppf_restoring_curves
+    owner = scene.s1_restoring_curves
     if owner.mode == 'LEGACY':
         return None
     raw = owner.document_json
@@ -52,11 +52,81 @@ def anchor_curve_index(scene):
 
 
 def write_state(scene,state):
-    owner=scene.ppf_restoring_curves
+    owner=scene.s1_restoring_curves
     raw=model._json_bytes(state['document']).decode('utf-8') if state['document'] is not None else ''
     # All validation precedes these two RNA writes. Blender operator Undo owns
     # both fields; no property update callback can emit partially applied data.
     owner.document_json=raw;owner.mode=state['mode'];owner.requested_mode=state['mode']
+
+
+def prune_orphan_entries(scene, state, *, keep_joint_ids=(), keep_pair_ids=()):
+    """Drop JOINT/STITCH_PAIR bindings no longer alive in scene, plus orphan tables/stitch_pairs."""
+    if state is None or state.get('document') is None:
+        return state
+    doc = state['document']
+    bindings = doc.get('bindings')
+    if not isinstance(bindings, list) or not bindings:
+        return state
+
+    live_joints = {jid for jid in keep_joint_ids if jid}
+    for obj in getattr(scene, 'objects', ()):
+        if getattr(obj, 'type', None) != 'ARMATURE':
+            continue
+        arm_data = getattr(obj, 'data', None)
+        if arm_data is None:
+            continue
+        for bone in getattr(arm_data, 'bones', ()):
+            settings = getattr(bone, 's1_bone_physics', None)
+            jid = getattr(settings, 'joint_uuid', '') if settings is not None else ''
+            if jid:
+                live_joints.add(jid)
+
+    from ..models.groups import get_addon_data
+    live_pairs = {pid for pid in keep_pair_ids if pid}
+    addon_data = get_addon_data(scene)
+    merge_pairs = getattr(getattr(addon_data, 'state', None), 'merge_pairs', ())
+    for pair in merge_pairs:
+        pid = getattr(pair, 'pair_id', '')
+        if pid:
+            live_pairs.add(pid)
+
+    def _is_live(binding):
+        target = binding.get('target') if isinstance(binding, dict) else None
+        if not isinstance(target, dict):
+            return True
+        kind = target.get('kind')
+        if kind == 'JOINT':
+            return target.get('joint_uuid') in live_joints
+        if kind == 'STITCH_PAIR':
+            return target.get('pair_id') in live_pairs
+        return True
+
+    new_bindings = [b for b in bindings if _is_live(b)]
+    used_tables = {b['table_id'] for b in new_bindings if isinstance(b, dict) and 'table_id' in b}
+    used_pairs = {
+        b['target']['pair_id']
+        for b in new_bindings
+        if isinstance(b, dict)
+        and isinstance(b.get('target'), dict)
+        and b['target'].get('kind') == 'STITCH_PAIR'
+    }
+    tables = doc.get('tables', ())
+    stitch_pairs = doc.get('stitch_pairs', ())
+    new_tables = [t for t in tables if isinstance(t, dict) and t.get('table_id') in used_tables]
+    new_stitch_pairs = [p for p in stitch_pairs if isinstance(p, dict) and p.get('pair_id') in used_pairs]
+
+    if (len(new_bindings) == len(bindings)
+            and len(new_tables) == len(tables)
+            and len(new_stitch_pairs) == len(stitch_pairs)):
+        return state
+
+    cleaned = {
+        'version': doc.get('version', model.VERSION),
+        'tables': new_tables,
+        'bindings': new_bindings,
+        'stitch_pairs': new_stitch_pairs,
+    }
+    return {'mode': state['mode'], 'document': model.validate_author_map(cleaned)}
 
 
 def retire_joint_or_pair(state, *, joint_ids=(), pair_ids=()):
@@ -79,7 +149,7 @@ def prepare_bone_copy(context,active,bones):
     arm=context.object
     state=read_state(context.scene)
     if state['document'] is None:return None
-    source_id=active.ppf_bone_physics.joint_uuid
+    source_id=active.s1_bone_physics.joint_uuid
     bindings=[b for b in state['document']['bindings'] if b['target']['kind']=='JOINT' and b['target']['joint_uuid']==source_id]
     if not bindings:return None
     for bone in [active,*bones]:validate_proxy_owner(arm,bone)
@@ -88,9 +158,9 @@ def prepare_bone_copy(context,active,bones):
     document={'version':1,'bindings':bindings,'tables':[t for t in state['document']['tables'] if t['table_id'] in used],'stitch_pairs':[]}
     preset=presets.named_preset('Copied bone settings',document)
     for bone in bones:
-        s=bone.ppf_bone_physics
+        s=bone.s1_bone_physics
         if (not s.enabled or not s.proxy or not bone.parent
-                or not (bone.parent.ppf_bone_physics.enabled
+                or not (bone.parent.s1_bone_physics.enabled
                         or getattr(s, 'auto_follow_parent', True) and s.root_mode == 'FREE')):
             raise ValueError(iface('{name}: create its body and parent joint before copying curves').format(name=bone.name))
         if s.joint_mode in {'HINGE','D6'}:raise ValueError(iface('{name}: curves require a compliant joint').format(name=bone.name))
@@ -149,7 +219,7 @@ def restore_rna(owner,snapshot):
 def live_target(context, *, create_pair_id=False, scope='AUTO'):
     from ..models.bone_bindings import active_armature,active_bone,validate_proxy_owner
     from ..models.groups import get_addon_data
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     if scope not in ('AUTO','BONE','STITCH'):raise ValueError('Invalid restoring panel scope')
     channel='stitch' if scope=='STITCH' else owner.joint_channel if scope=='BONE' else owner.channel
     if channel=='stitch':
@@ -163,9 +233,9 @@ def live_target(context, *, create_pair_id=False, scope='AUTO'):
         return {'kind':'STITCH_PAIR','pair_id':pair.pair_id}
     arm=active_armature(context);bone=active_bone(context)
     if not arm or not bone:raise ValueError(iface('Select a physical bone first'))
-    s=bone.ppf_bone_physics
+    s=bone.s1_bone_physics
     if (not s.enabled or not s.proxy or not bone.parent
-            or not (bone.parent.ppf_bone_physics.enabled
+            or not (bone.parent.s1_bone_physics.enabled
                     or getattr(s, 'auto_follow_parent', True) and s.root_mode == 'FREE')):
         raise ValueError(iface('This curve needs a created body and physical parent joint'))
     validate_proxy_owner(arm,bone)
@@ -176,13 +246,13 @@ def live_target(context, *, create_pair_id=False, scope='AUTO'):
 
 def draft_matches(context,scope):
     """Read-only panel check; draw never changes selection, drafts or author."""
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     try:return owner.editor_target_json==model._json_bytes(live_target(context,scope=scope)).decode('utf-8')
     except ValueError:return False
 
 
 def draft_label(context):
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     try:target=json.loads(owner.editor_target_json)
     except (ValueError,TypeError):return iface('No current curve draft')
     if not isinstance(target,dict):return iface('Curve draft target is no longer available')
@@ -192,7 +262,7 @@ def draft_label(context):
         for arm in context.scene.objects:
             if arm.type!='ARMATURE':continue
             for bone in arm.data.bones:
-                if bone.ppf_bone_physics.joint_uuid==target.get('joint_uuid'):
+                if bone.s1_bone_physics.joint_uuid==target.get('joint_uuid'):
                     return iface('Bone: {armature} / {bone} / {channel}').format(armature=arm.name,bone=bone.name,channel=iface(captions[target['channel']]))
     elif target.get('kind')=='STITCH_PAIR':
         from ..models.groups import get_addon_data
@@ -233,7 +303,7 @@ def fill_editor(owner,target,document):
 
 
 def editor_document(context,target):
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     table=editor_table(owner)
     binding={'target':target,'enabled':owner.enabled,'table_id':'editor','mode':owner.policy}
     if owner.policy=='AUTO_FREQUENCY':binding.update(frequency_hz=owner.frequency_hz,damping_ratio=owner.damping_ratio,coordinate_scale=owner.coordinate_scale,mass_policy='LOCAL_REST_V1')
@@ -252,11 +322,11 @@ class CurveOperator:
 
 
 class PPF_OT_RestoringEditBegin(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_edit_begin';bl_label='Load Current Curve'
+    bl_idname='s1_ppf.restoring_edit_begin';bl_label='Load Current Curve'
     stitch:BoolProperty(default=False,options={'HIDDEN'})
     scope:EnumProperty(items=PANEL_SCOPES,default='AUTO',options={'HIDDEN'})
     def perform(self,context):
-        owner=context.scene.ppf_restoring_curves
+        owner=context.scene.s1_restoring_curves
         state=read_state(context.scene);document=state['document']
         target=live_target(context,create_pair_id=True,scope='STITCH' if self.stitch and self.scope=='AUTO' else self.scope)
         if document is None or not any(model.target_key(b['target'])==model.target_key(target) for b in document['bindings']):
@@ -265,10 +335,10 @@ class PPF_OT_RestoringEditBegin(CurveOperator,bpy.types.Operator):
 
 
 class PPF_OT_RestoringEditApply(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_edit_apply';bl_label='Apply Edited Curve'
+    bl_idname='s1_ppf.restoring_edit_apply';bl_label='Apply Edited Curve'
     scope:EnumProperty(items=PANEL_SCOPES,default='AUTO',options={'HIDDEN'})
     def perform(self,context):
-        owner=context.scene.ppf_restoring_curves;target=live_target(context,scope=self.scope)
+        owner=context.scene.s1_restoring_curves;target=live_target(context,scope=self.scope)
         if model._json_bytes(target).decode('utf-8')!=owner.editor_target_json:
             raise ValueError(iface('Selection or channel changed; load its curve before Apply'))
         document=editor_document(context,target)
@@ -281,11 +351,11 @@ class PPF_OT_RestoringEditApply(CurveOperator,bpy.types.Operator):
 
 
 class PPF_OT_RestoringModeSet(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_mode_set';bl_label='Apply Restoring Mode'
+    bl_idname='s1_ppf.restoring_mode_set';bl_label='Apply Restoring Mode'
     stitch:BoolProperty(default=False,options={'HIDDEN'})
     scope:EnumProperty(items=PANEL_SCOPES,default='AUTO',options={'HIDDEN'})
     def perform(self,context):
-        state=read_state(context.scene);owner=context.scene.ppf_restoring_curves
+        state=read_state(context.scene);owner=context.scene.s1_restoring_curves
         scope='STITCH' if self.stitch and self.scope=='AUTO' else self.scope
         if scope!='AUTO':live_target(context,scope=scope)
         if state['document'] is None and owner.requested_mode!='LEGACY':
@@ -296,7 +366,7 @@ class PPF_OT_RestoringModeSet(CurveOperator,bpy.types.Operator):
 
 
 class PPF_OT_RestoringReset(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_reset';bl_label='Reset Current Curve'
+    bl_idname='s1_ppf.restoring_reset';bl_label='Reset Current Curve'
     scope:EnumProperty(items=PANEL_SCOPES,default='AUTO',options={'HIDDEN'})
     def perform(self,context):
         state=read_state(context.scene)
@@ -304,16 +374,16 @@ class PPF_OT_RestoringReset(CurveOperator,bpy.types.Operator):
         document=author.common_document([target],pair_map(context.scene,[target]))
         preset=presets.named_preset('Common defaults',document)
         author.apply_preset(state,preset,[{'source':target,'destination':target}],[target],document['stitch_pairs'])
-        if context.scene.ppf_restoring_curves.mode=='ADVANCED':state['mode']='ADVANCED'
-        write_state(context.scene,state);fill_editor(context.scene.ppf_restoring_curves,target,state['document'])
+        if context.scene.s1_restoring_curves.mode=='ADVANCED':state['mode']='ADVANCED'
+        write_state(context.scene,state);fill_editor(context.scene.s1_restoring_curves,target,state['document'])
 
 
 class PPF_OT_RestoringNode(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_node';bl_label='Edit Curve Nodes'
+    bl_idname='s1_ppf.restoring_node';bl_label='Edit Curve Nodes'
     action:EnumProperty(items=[('ADD','Add',''),('REMOVE','Remove','')],default='ADD',options=set())
     scope:EnumProperty(items=PANEL_SCOPES,default='AUTO',options={'HIDDEN'})
     def perform(self,context):
-        owner=context.scene.ppf_restoring_curves
+        owner=context.scene.s1_restoring_curves
         if self.scope!='AUTO' and not draft_matches(context,self.scope):raise ValueError(iface('Selection or channel changed; load its curve before Apply'))
         if self.action=='ADD':
             if len(owner.nodes)>=64:raise ValueError(iface('At most 64 curve nodes'))
@@ -325,11 +395,11 @@ class PPF_OT_RestoringNode(CurveOperator,bpy.types.Operator):
 
 
 class PPF_OT_RestoringPreset(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_preset';bl_label='Restoring Preset'
+    bl_idname='s1_ppf.restoring_preset';bl_label='Restoring Preset'
     action:EnumProperty(items=[('LOAD','Load','Select file without applying'),('SAVE','Save','Save current target author preset'),('APPLY','Apply','Apply selected preset to current target')],default='LOAD',options=set())
     scope:EnumProperty(items=PANEL_SCOPES,default='AUTO',options={'HIDDEN'})
     def perform(self,context):
-        owner=context.scene.ppf_restoring_curves
+        owner=context.scene.s1_restoring_curves
         if self.scope!='AUTO':live_target(context,scope=self.scope)
         if self.action=='LOAD':
             preset=presets.load_preset(bpy.path.abspath(owner.preset_path))
@@ -362,10 +432,10 @@ class PPF_OT_RestoringPreset(CurveOperator,bpy.types.Operator):
 
 def _chain_target_for_bone(arm,bone):
     from ..models.bone_bindings import validate_proxy_owner
-    settings=bone.ppf_bone_physics
+    settings=bone.s1_bone_physics
     if not settings.enabled or not settings.proxy or bone.parent is None:
         return None
-    parent=bone.parent.ppf_bone_physics
+    parent=bone.parent.s1_bone_physics
     if not (parent.enabled or getattr(settings,'auto_follow_parent',True) and settings.root_mode=='FREE'):
         return None
     validate_proxy_owner(arm,bone)
@@ -461,11 +531,11 @@ def _apply_chain_document(context,preset,targets):
 
 
 class PPF_OT_RestoringChainPreset(CurveOperator,bpy.types.Operator):
-    bl_idname='ppf.restoring_chain_preset';bl_label='Restoring Chain Preset'
+    bl_idname='s1_ppf.restoring_chain_preset';bl_label='Restoring Chain Preset'
     action:EnumProperty(items=[('SAVE','Save','Save all configured restoring channels for the active physical joint'),('LOAD','Load','Select a chain preset without applying'),('APPLY','Apply','Apply the selected channels to the current physical-joint range')],default='LOAD',options=set())
     def perform(self,context):
         from . import restoring_curve_presets as chain_presets
-        owner=context.scene.ppf_restoring_curves
+        owner=context.scene.s1_restoring_curves
         if self.action=='LOAD':
             checked=chain_presets.load_chain_preset(bpy.path.abspath(owner.preset_path))
             owner.preset_json=model._json_bytes(checked).decode('utf-8')
@@ -488,4 +558,8 @@ CLASSES=(PPF_OT_RestoringEditBegin,PPF_OT_RestoringEditApply,PPF_OT_RestoringMod
 def register():
     for cls in CLASSES:_ppf_i18n.register_class(cls)
 def unregister():
-    for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)
+    for cls in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

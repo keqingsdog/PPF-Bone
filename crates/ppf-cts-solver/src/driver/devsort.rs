@@ -78,6 +78,22 @@ impl SortScratch {
         source: Handle,
         count: usize,
     ) -> Result<(Handle, Handle), Fault> {
+        self.sort_low(device, region, source, count, u32::BITS)
+    }
+
+    /// [`Self::sort`] by the lowest `bits` bits of a key alone, for keys that
+    /// are ordered by them, in as many passes as those bits need.
+    ///
+    /// # Safety
+    /// As [`Self::sort`].
+    pub unsafe fn sort_low<D: Device>(
+        &mut self,
+        device: &mut D,
+        region: &'static str,
+        source: Handle,
+        count: usize,
+        bits: u32,
+    ) -> Result<(Handle, Handle), Fault> {
         let length = count.max(1);
         self.key.size(device, length, AllocLabel("devsort.key"))?;
         self.index.size(device, length, AllocLabel("devsort.index"))?;
@@ -90,7 +106,6 @@ impl SortScratch {
         // moved a block".
         const RADIX_BITS: u32 = 4;
         const RADIX_SIZE: u32 = 1 << RADIX_BITS;
-        const KEY_BITS: u32 = 32;
         let lanes = RADIX_LANES;
         let blocks = (length as u32).div_ceil(lanes);
         // ONE SLOT MORE THAN THE HISTOGRAM HAS COUNTS, because
@@ -176,7 +191,7 @@ impl SortScratch {
         let index_alt = &self.index_alt;
         device.run(region, |encoder| {
         let mut shift = 0u32;
-        while shift < KEY_BITS {
+        while shift < bits {
             let even = (shift / RADIX_BITS) % 2 == 0;
             let (keys_in, values_in, keys_out, values_out) = if even {
                 (key, permutation, key_alt.span(0, count),
@@ -272,6 +287,10 @@ impl SortScratch {
                     });
                 }
             }
+        }
+        // An odd number of passes leaves the answer in the other pair.
+        if bits.div_ceil(RADIX_BITS) % 2 == 1 {
+            return Ok((self.key_alt.span(0, count), self.index_alt.span(0, count)));
         }
         Ok((self.key.span(0, count), self.index.span(0, count)))
     }

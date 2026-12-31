@@ -1,5 +1,5 @@
 # Fork modification: changed from the upstream baseline.
-"""``_Solver``: top-level entry point for ZOZO's Contact Solver
+"""``_Solver``: top-level entry point for SHOWER1's Contact Solver
 scripting API.
 
 See :mod:`blender_addon.ops.api` for the package overview.
@@ -48,18 +48,18 @@ def _handler_result(handler, **kwargs) -> dict:
 
 @blender_api
 class _Solver:
-    """Top-level entry point for ZOZO's Contact Solver.
+    """Top-level entry point for SHOWER1's Contact Solver.
 
     Available as ``solver`` when imported via::
 
-        from bl_ext.user_default.ppf_contact_solver.ops.api import solver
+        from bl_ext.user_default.shower1_contact_solver.ops.api import solver
 
     Scene parameters are accessed via :attr:`param` (a
     :class:`SceneParam` proxy).  Groups, pins, and invisible colliders
     are created via the methods below.
 
     Unrecognized attribute access falls through to
-    ``bpy.ops.zozo_contact_solver.<name>()``, so every operator
+    ``bpy.ops.shower1_contact_solver.<name>()``, so every operator
     registered under that namespace (including every MCP handler)
     can be called as a method on ``solver``.
 
@@ -94,14 +94,14 @@ class _Solver:
             group = solver.create_group("Shirt", type="SHELL")
             group.add("Shirt")
         """
-        bpy.ops.zozo_contact_solver.create_group()
+        bpy.ops.shower1_contact_solver.create_group()
         uuid = get_addon_data(bpy.context.scene).state.current_group_uuid
         if name:
-            bpy.ops.zozo_contact_solver.set(
+            bpy.ops.shower1_contact_solver.set(
                 group_uuid=uuid, key="name", value=name
             )
         if type != "SOLID":
-            bpy.ops.zozo_contact_solver.set_group_type(
+            bpy.ops.shower1_contact_solver.set_group_type(
                 group_uuid=uuid, type=type
             )
         return _Group(uuid)
@@ -158,7 +158,7 @@ class _Solver:
 
             solver.delete_all_groups()
         """
-        bpy.ops.zozo_contact_solver.delete_all_groups()
+        bpy.ops.shower1_contact_solver.delete_all_groups()
         return self
 
     @blender_api
@@ -1268,6 +1268,6 @@ class _Solver:
     # -- Fallback ------------------------------------------------------------
 
     def __getattr__(self, name):
-        return getattr(bpy.ops.zozo_contact_solver, name)
+        return getattr(bpy.ops.shower1_contact_solver, name)
 
 solver = _Solver()

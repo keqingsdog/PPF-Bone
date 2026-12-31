@@ -383,9 +383,21 @@ class CommunicatorFacade:
                 continue
         return sorted(set(frames))
 
+    def validate_fetch_upload(self, context):
+        from .backends import uses_confirmed_upload_receipts
+        if not uses_confirmed_upload_receipts(self._runner.backend):
+            return
+        from .fetch_identity import require_scene_upload
+        require_scene_upload(context.scene, self.project_name, self._engine.state.server_upload_id)
+
     def fetch(self, context=None):
         from .bone_geometry_edit import assert_solver_available
         assert_solver_available()
+        from .backends import uses_confirmed_upload_receipts
+        if context is None and uses_confirmed_upload_receipts(self._runner.backend):
+            import bpy
+            context = bpy.context
+        self.validate_fetch_upload(context)
         if context:
             from ..models.groups import get_addon_data
             fetched = get_addon_data(context.scene).state.convert_fetched_frames_to_list()
@@ -744,6 +756,10 @@ def mark_addon_ready(ready: bool) -> None:
     _addon_ready = bool(ready)
     if not _addon_ready or runner.reload_retiring:
         _reset_idle_status_refresh()
+        _disarm_engine_timer()
+    elif _addon_ready:
+        # One-shot only: drains any pre-existing queued work, then stops.
+        _wake_engine()
 
 
 _last_tick_status = [None]
@@ -753,7 +769,9 @@ _last_tick_status = [None]
 # monotonic timestamp when the snapshot last advanced; if it sits longer
 # than _WATCHDOG_TIMEOUT_S we dispatch FetchFailed.
 _WATCHDOG_TIMEOUT_S = 30.0
-_TICK_INTERVAL_S = 0.25  # persistent-timer poll cadence
+_TICK_INTERVAL_S = 0.25  # persistent-timer poll cadence at rest
+_IDLE_TICK_INTERVAL_S = 0.5  # long cadence once the engine is fully idle
+_ACTIVE_TICK_INTERVAL_S = 0.08  # faster poll cadence during active solve/fetch
 _last_progress_key: tuple | None = None
 _stuck_since: float = 0.0
 
@@ -846,7 +864,10 @@ def _watchdog_check() -> None:
         _watchdog_reset()
         return
 
-    key = (s.activity, round(s.progress, 3))
+    # A new request gets its own timer. During download, successful byte
+    # progress matters even when no complete frame has advanced the UI bar.
+    heartbeat = runner.fetch_progress_token(s.fetch_request_id) if s.activity == Activity.FETCHING else None
+    key = (s.fetch_request_id, s.activity, round(s.progress, 3), heartbeat)
     now = _time.monotonic()
     if key != _last_progress_key:
         _last_progress_key = key
@@ -864,82 +885,131 @@ def _watchdog_check() -> None:
     _stuck_since = now
 
 
-def _persistent_tick() -> float:
-    """Blender persistent timer callback. Returns interval for next call."""
-    # If the addon isn't fully registered (startup, unregister, reload
-    # crossover), do nothing. Touching PropertyGroup state during an
-    # active reload can segfault Blender.
-    if not _addon_ready or runner.reload_retiring:
-        _reset_idle_status_refresh()
-        return _TICK_INTERVAL_S
+_tick_running = False
+
+
+def _has_active_work() -> bool:
+    """True while the engine, I/O worker, frame pump or batch has work."""
     try:
-        # Start the frame-pump modal whenever there is work for it, so
-        # apply_animation + MESH_CACHE heal run without user
-        # intervention after a file-open or reload teardown cancels it.
-        # ensure_modal_running is a no-op while the pump has nothing to
-        # do, which is what leaves Blender free to auto-save: Blender
-        # skips auto-save for as long as any modal handler is attached.
+        if engine.has_pending() or not _engine_is_idle():
+            return True
+    except Exception:
+        return True
+    try:
+        if runner.has_inflight_work():
+            return True
+    except Exception:
+        pass
+    try:
+        from . import frame_pump
+        if frame_pump.work_pending():
+            return True
+    except Exception:
+        pass
+    try:
+        from .capture_origin import is_timeline_batch_active
+        if is_timeline_batch_active():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _on_engine_state_change(_old, _new) -> None:
+    """Event-driven panel refresh; replaces the former idle polling loop."""
+    try:
+        from ..ui.main_panel import refresh_ssh_panel
+        refresh_ssh_panel()
+    except Exception:
+        pass
+    _redraw_if_status_changed()
+
+
+def _wake_engine() -> None:
+    """Arm the one-shot engine tick; may be called from any thread."""
+    if not _addon_ready or runner.reload_retiring or _tick_running:
+        return
+    from . import on_demand
+    on_demand.arm(_persistent_tick, 0.0)
+
+
+def _disarm_engine_timer() -> None:
+    from . import on_demand
+    on_demand.disarm(_persistent_tick)
+
+
+def _persistent_tick() -> float | None:
+    """One-shot event-driven engine tick; returns None when fully idle.
+
+    No timer stays registered at rest: dispatch(), state changes, worker
+    completions and explicit user actions re-arm :func:`_wake_engine`.
+    """
+    global _tick_running
+    if _tick_running:
+        return None
+    _tick_running = True
+    try:
+        if not _addon_ready or runner.reload_retiring:
+            _reset_idle_status_refresh()
+            return None
         try:
-            from . import frame_pump
-            frame_pump.ensure_modal_running()
+            from .capture_origin import is_timeline_batch_active
+            if is_timeline_batch_active():
+                return _IDLE_TICK_INTERVAL_S
         except Exception:
             pass
-        # Note: apply_animation() and heal_mesh_caches_if_stale() are NOT
-        # called here. Blender 5.x denies ID writes (State PropertyGroup,
-        # modifier.cache_format, scene.frame_start) from timer callbacks.
-        # Those are driven from PPF_OT_FramePump.modal() instead, whose
-        # modal-operator timer events run in a permissive context. This
-        # tick only does Python-side engine polling and event dispatch.
-        #
-        # Keep the SSH panel current. REMOTE_OT_Connect's modal finishes
-        # at the end of the handshake rather than holding a modal handler
-        # open for the connection's lifetime, which would stop Blender
-        # autosaving for the whole session, so this tick owns the refresh
-        # afterwards. It only tags a redraw when the watched status
-        # actually changed, and runs at the same 0.25s cadence the modal
-        # used, so it must sit ahead of the idle early-return below: a
-        # connection can come up and go down with the engine idle.
         try:
-            from ..ui.main_panel import refresh_ssh_panel
-            refresh_ssh_panel()
-        except Exception:
-            pass
-        if _idle_status_refresh_due():
-            from .effects import DoQuery
-            # EffectRunner routes empty queries to its one latest-wins poll
-            # slot, keeps command priority, and captures the current ticket.
-            runner.execute(DoQuery())
-        if _engine_is_idle():
+            # Start the frame-pump modal only when it actually has work, so
+            # apply_animation + MESH_CACHE heal run after a file-open or reload
+            # teardown cancels it, without keeping Blender awake at rest.
+            if _has_active_work():
+                from . import frame_pump
+                try:
+                    frame_pump.ensure_modal_running()
+                except Exception:
+                    pass
+                if not _engine_is_idle() or engine.has_pending():
+                    from .events import PollTick
+                    engine.dispatch(PollTick())
+                    tick()
+                    _watchdog_check()
+                else:
+                    _watchdog_reset()
+                try:
+                    from ..ui.main_panel import refresh_ssh_panel
+                    refresh_ssh_panel()
+                except Exception:
+                    pass
+                _redraw_if_status_changed()
+                return _ACTIVE_TICK_INTERVAL_S if _has_active_work() else None
             _watchdog_reset()
             _redraw_if_status_changed()
-            return _TICK_INTERVAL_S
-        from .events import PollTick
-        engine.dispatch(PollTick())
-        tick()
-        _watchdog_check()
-        _redraw_if_status_changed()
-    except Exception as e:
-        import logging
-        logging.error(f"Engine tick error: {e}")
-    return _TICK_INTERVAL_S  # Re-run every 0.25s
+            return None
+        except Exception as e:
+            import logging
+            logging.error(f"Engine tick error: {e}")
+            return _IDLE_TICK_INTERVAL_S  # Back off on errors, then stop when idle
+    finally:
+        _tick_running = False
 
 
 def ensure_engine_timer() -> None:
-    """Register the persistent Blender timer and revive the I/O worker.
+    """Revive the I/O worker and wire event-driven wake hooks.
 
     Called on every addon register() (startup and after disable→enable).
-
-    Also calls ``runner.restart()`` because ``cleanup()`` stops the
-    worker thread but the module-level singleton init only re-runs on
-    a full sys.modules reload — a plain Blender enable cycle leaves the
-    singleton cached with a dead worker, so commands queue forever.
+    No timer is registered here: the engine tick is armed only when an event
+    is dispatched (also from worker threads) or work exists, and it
+    self-terminates once idle.
     """
     global _persistent_timer_registered
     runner.restart()
-    if not _persistent_timer_registered:
-        import bpy  # pyright: ignore
-        bpy.app.timers.register(_persistent_tick, first_interval=_TICK_INTERVAL_S, persistent=True)
-        _persistent_timer_registered = True
+    _persistent_timer_registered = False
+    engine.on_dispatch = _wake_engine
+    try:
+        if _on_engine_state_change not in engine._listeners:
+            engine.on_change(_on_engine_state_change)
+    except Exception:
+        pass
 
 
 def cleanup() -> None:
@@ -956,6 +1026,11 @@ def cleanup() -> None:
         except ValueError:
             pass
     _persistent_timer_registered = False
+    engine.on_dispatch = None
+    try:
+        engine.remove_listener(_on_engine_state_change)
+    except Exception:
+        pass
     runner.stop()
 
 

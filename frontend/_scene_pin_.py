@@ -244,6 +244,8 @@ class PinData:
     # solver's to resolve, and a PULL pin holds only to the extent of its own
     # force, which is the case the issue singles out.
     allow_intersection: bool = False
+    # A tagged ordinary pull uses pull_weights as masses in kg.
+    loki_mass_mode: bool = False
 
 
 def _nested_bezier_handles(op_or_handles):
@@ -706,6 +708,16 @@ class PinHolder:
         self._data.pull_weights = w
         return self
 
+    def pull_loki_mass(self, masses_kg) -> "PinHolder":
+        """Use positive per-vertex masses for the quasistatic Loki objective."""
+        masses = np.asarray(masses_kg, dtype=np.float32)
+        if (self.additive_goal or masses.shape != (len(self.index),)
+                or not masses.size or not np.isfinite(masses).all() or np.any(masses <= 0.0)):
+            raise ValueError("Loki pull requires one positive mass per ordinary pin vertex.")
+        self.pull(1.0).pull_per_vertex(masses)
+        self._data.loki_mass_mode = True
+        return self
+
     def set_allow_intersection(self, allow: bool = True) -> "PinHolder":
         """Let the elements this pin fully covers pass through what they meet.
 
@@ -966,6 +978,10 @@ class PinHolder:
     @property
     def additive_goal(self) -> bool:
         return bool(getattr(self._data, "additive_goal", False))
+
+    @property
+    def loki_mass_mode(self) -> bool:
+        return bool(getattr(self._data, "loki_mass_mode", False))
 
     @property
     def rest_shape_track(self) -> bool:

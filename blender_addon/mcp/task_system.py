@@ -165,6 +165,12 @@ def post_mcp_task(task_type, args, *, owner=None):
             task["owner"] = owner
         _mcp_task_queue.append(task)
 
+    # Wake the main thread's one-shot console/MCP drain. No persistent timer.
+    try:
+        from ..ui.console import wake as _wake_console
+        _wake_console()
+    except Exception:
+        pass
     return task_id
 
 

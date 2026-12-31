@@ -41,6 +41,7 @@ from ...core.utils import (
     eval_deform_local_positions,
     is_deforming_static_object,
     redraw_all_areas,
+    redraw_progress_ui,
 )
 from .utils import get_group_from_index
 
@@ -183,6 +184,11 @@ def _collect_influencing_actions(obj, _seen=None) -> list:
     parent = getattr(obj, "parent", None)
     if parent is not None:
         out.extend(_collect_influencing_actions(parent, _seen))
+    # A Hair Curves object follows the surface it is attached to, which is
+    # usually its parent as well but does not have to be.
+    surface = getattr(data, "surface", None) if data is not None else None
+    if surface is not None:
+        out.extend(_collect_influencing_actions(surface, _seen))
     for mod in getattr(obj, "modifiers", []) or []:
         target = getattr(mod, "object", None)
         if target is not None:
@@ -438,19 +444,20 @@ def _start_job(context, entries: list, *, _joint_owner=None) -> tuple[bool, str]
     return True, ""
 
 
-def _tick_job(context, *, budget_ms: int = 40) -> bool:
-    from ...core.capture_origin import require_origin, sampling_targets
+def _tick_job(context, *, budget_ms: int = 100) -> bool:
+    from ...core.capture_origin import require_origin, sampling_targets, timeline_batch
     require_origin(_capture_job, context)
     from ...core.capture_origin import require_capture_ranges
     require_capture_ranges(context.scene, _capture_job["objects"])
     token = _capture_job.get("token")
     sampling_targets(_capture_job, _capture_job["objects"])
-    more = _tick_sampling(context, budget_ms=budget_ms, token=token)
+    with timeline_batch():
+        more = _tick_sampling(context, budget_ms=budget_ms, token=token)
     require_capture_ranges(context.scene, _capture_job["objects"])
     return more
 
 
-def _tick_sampling(context, *, budget_ms: int = 40, token=None) -> bool:
+def _tick_sampling(context, *, budget_ms: int = 100, token=None) -> bool:
     """Capture frames until the per-tick budget expires. Returns ``True``
     if more frames remain, ``False`` when complete or aborted/failed."""
     from ...core.capture_origin import require_origin
@@ -609,7 +616,7 @@ class _ModalCaptureBase:
                     self.report({"INFO"}, iface_("Capture aborted"))
                 return {"CANCELLED"}
             more = _tick_job(context)
-            redraw_all_areas(context)
+            redraw_progress_ui(context)
             if not more and not _capture_job["aborted"]:
                 n_objs, n_frames = _finalize_job(context)
                 self._teardown(context)
@@ -651,7 +658,7 @@ class OBJECT_OT_CaptureStaticDeformation(_ModalCaptureBase, Operator):
     store it as a static-deform cache the solver consumes as kinematic
     collider geometry"""
 
-    bl_idname = "object.capture_static_deformation"
+    bl_idname = "s1_object.capture_static_deformation"
     bl_label = "Capture Deformation"
     bl_options = {"UNDO"}
 
@@ -692,7 +699,7 @@ class OBJECT_OT_CaptureStaticDeformation(_ModalCaptureBase, Operator):
 class OBJECT_OT_ClearStaticDeformation(Operator):
     """Delete this object's static-deform cache (PC2 file + in-memory copy)"""
 
-    bl_idname = "object.clear_static_deformation"
+    bl_idname = "s1_object.clear_static_deformation"
     bl_label = "Clear Deformation Cache"
     bl_options = {"UNDO"}
 
@@ -738,7 +745,7 @@ class OBJECT_OT_ClearStaticDeformation(Operator):
 class SOLVER_OT_CaptureAbort(Operator):
     """Abort the running Capture Deformation job"""
 
-    bl_idname = "solver.capture_abort"
+    bl_idname = "s1_solver.capture_abort"
     bl_label = "Abort"
     bl_options = {"INTERNAL"}
 
@@ -999,4 +1006,7 @@ def unregister():
     from ...core.capture_origin import cancel_capture_jobs
     cancel_capture_jobs()
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

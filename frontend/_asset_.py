@@ -6,6 +6,7 @@
 import numpy as np
 
 from . import _rust  # type: ignore[attr-defined]
+from ._validation_reports_ import validate_indices
 
 
 class AssetManager:
@@ -165,7 +166,7 @@ class AssetUploader:
         """Initialize the uploader bound to ``manager``."""
         self._manager = manager
 
-    def check_bounds(self, V: np.ndarray, E: np.ndarray):
+    def check_bounds(self, V: np.ndarray, E: np.ndarray, *, name="输入网格", kind="E"):
         """Check that every index in ``E`` refers to a valid row of ``V``.
 
         Args:
@@ -188,7 +189,11 @@ class AssetUploader:
                 F = np.array([[0, 1, 2]], dtype=np.uint32)
                 app.asset.add.check_bounds(V, F)
         """
-        _rust.check_bounds(E, V.shape[0])
+        validate_indices(name, kind, V, E, upper=False)
+        try:
+            _rust.check_bounds(E, V.shape[0])
+        except ValueError as exc:
+            raise ValueError(f"'{name}' 的 {kind} 顶点索引越界（index out of bounds）: {exc}") from exc
 
     def tri(self, name: str, V: np.ndarray, F: np.ndarray):
         """Upload a triangle mesh to the asset manager.
@@ -223,10 +228,10 @@ class AssetUploader:
             # Extract xyz and UV coordinates
             V_xyz = V[:, :3].copy()
             V_uv = V[:, 3:5].copy()
-            self.check_bounds(V_xyz, F)
+            self.check_bounds(V_xyz, F, name=name, kind="F")
             self._manager._registry.add_tri(name, V_xyz, F, V_uv)
         else:
-            self.check_bounds(V, F)
+            self.check_bounds(V, F, name=name, kind="F")
             # Copy so later caller mutation doesn't reach the manager.
             self._manager._registry.add_tri(name, V.copy(), F, None)
 
@@ -257,8 +262,8 @@ class AssetUploader:
         _rust.check_cols(V, "V", 3)
         _rust.check_cols(F, "F", 3)
         _rust.check_cols(T, "T", 4)
-        self.check_bounds(V, F)
-        self.check_bounds(V, T)
+        self.check_bounds(V, F, name=name, kind="F")
+        self.check_bounds(V, T, name=name, kind="T")
         self._manager._registry.add_tet(name, V, F, T)
 
     def rod(self, name: str, V: np.ndarray, E: np.ndarray):
@@ -285,7 +290,7 @@ class AssetUploader:
                 E = np.array([[i, i + 1] for i in range(len(V) - 1)], dtype=np.uint32)
                 app.asset.add.rod("strand", V, E)
         """
-        self.check_bounds(V, E)
+        self.check_bounds(V, E, name=name, kind="E")
         self._manager._registry.add_rod(name, V, E)
 
     def points(self, name: str, V: np.ndarray):

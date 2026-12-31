@@ -326,6 +326,10 @@
 // part of the entry's signature.
 #include "contact/contact_narrow.entry.cpp"
 
+// Contact narrow phase split into pair listing and per-pair assembly,
+// including the edge-edge cache passes.
+#include "contact/contact_pairs.entry.cpp"
+
 // The three static-collision-mesh visitors. Each names only the arrays its own
 // pass reads, which is why the collider side appears in three shapes: its
 // faces for M2C, its vertices for C2M, its edges for edge-edge.
@@ -507,6 +511,7 @@
 #include "zz_device_tree_factor/body_factor.entry.cpp"
 #include "zz_joint_batch8_fault/joint_batch8_fault.entry.cpp"
 #include "contact/aabb_refit_siblings.entry.cpp"
+#include "contact/aabb_quality.entry.cpp"
 #include "zz_object_motion/object_motion.entry.cpp"
 
 #include "contact/friction_memory.entry.cpp"
@@ -517,3 +522,21 @@
 #include "zz_mesh_rank3/mesh_rank3.entry.cpp"
 #include "zz_xcomp/pcg_xcomp.entry.cpp"
 #include "zz_xcomp/mesh_rank3_xcomp.entry.cpp"
+
+#include "fluid/fluid_advect.entry.cpp"
+#include "fluid/fluid_ask.entry.cpp"
+#include "fluid/fluid_band.entry.cpp"
+#include "fluid/fluid_beside.entry.cpp"
+#include "fluid/fluid_emit.entry.cpp"
+#include "fluid/fluid_grid.entry.cpp"
+#include "fluid/fluid_hair.entry.cpp"
+#include "fluid/fluid_pocket.entry.cpp"
+#include "fluid/fluid_pressure.entry.cpp"
+#include "fluid/fluid_refine.entry.cpp"
+#include "fluid/fluid_report.entry.cpp"
+#include "fluid/fluid_rub.entry.cpp"
+#include "fluid/fluid_solid.entry.cpp"
+#include "fluid/fluid_surface.entry.cpp"
+#include "fluid/fluid_tree.entry.cpp"
+#include "fluid/fluid_vorticity.entry.cpp"
+#include "fluid/fluid_wall.entry.cpp"

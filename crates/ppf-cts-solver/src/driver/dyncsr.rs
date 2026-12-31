@@ -186,6 +186,65 @@ where
     Ok(())
 }
 
+/// Dynamic blocks an embed reserves for each contact pair and each slot of the
+/// friction record. THE MOST ONE CAN STAGE, not an estimate: a pair has at most
+/// four vertices, all different, and offers the upper triangle of its blocks
+/// once, 4 * 5 / 2 of them. So a reserve cannot be outgrown, however crowded the
+/// contact is.
+pub const BLOCKS_PER_PAIR: usize = 10;
+
+/// What bounds the staging of one pass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StagingLimits {
+    /// The most blocks the slab may hold.
+    pub blocks: usize,
+    /// The pairs of one batch, once a pass is split.
+    pub batch: usize,
+}
+
+impl Default for StagingLimits {
+    fn default() -> Self {
+        Self {
+            // CUDA and ROCm arenas address at most 4 GiB. The block array
+            // (nine f32s per slot) reaches that byte limit before either index.
+            blocks: u32::MAX as usize / std::mem::size_of::<Block>(),
+            // 20 Mi blocks, 0.75 GB.
+            batch: 2 << 20,
+        }
+    }
+}
+
+impl StagingLimits {
+    /// How many of `remaining` pairs the next dispatch takes, with `staged`
+    /// blocks already in a slab of `held` and `each` reserved for a pair. Zero
+    /// when the slab has no room left.
+    ///
+    /// ALL OF THEM WHENEVER THE WHOLE RESERVE FITS, so a pass is split only
+    /// where one dispatch cannot run at all. What fits is what a growth can
+    /// allocate with its quarter of headroom. Once split, the slab follows the
+    /// blocks really staged, read back after each batch, plus one batch's
+    /// reserve, instead of `each` for every pair of the scene.
+    ///
+    /// NO ROOM MEANS BELOW A 64TH OF A BATCH, not below one pair: a batch must
+    /// fit the reserve for it, so on a nearly full slab the batches would
+    /// shrink to single pairs and the pass would crawl for millions of them.
+    pub(crate) fn pairs(&self, staged: usize, held: usize, remaining: usize, each: usize) -> usize {
+        let whole = staged + each * remaining;
+        if whole <= held || whole + whole / 4 <= self.blocks {
+            return remaining;
+        }
+        // Buffer::size adds a quarter even on a split allocation. A prior
+        // reservation already has its headroom and can be reused in full.
+        // Invert n + floor(n/4) <= blocks, including the last partial group.
+        let usable = held.max((self.blocks * 4 + 3) / 5);
+        let room = usable.saturating_sub(staged) / each;
+        if room < remaining.min((self.batch / 64).max(1)) {
+            return 0;
+        }
+        remaining.min(self.batch).min(room)
+    }
+}
+
 /// A symmetric block-sparse matrix whose pattern is discovered per step.
 #[derive(Debug, Default)]
 pub struct DynCsrMat {
@@ -249,6 +308,8 @@ pub struct DynCsrMat {
     /// Added to the host-staged count, so the two paths can coexist while the
     /// remaining callers convert.
     staged_on_device: usize,
+    /// The bounds the contact embed splits itself against, in pairs per batch.
+    pub(crate) staging_limits: StagingLimits,
 
     /// Blocks the last step handed on, which with the staged count bounds the
     /// slab this step can possibly need.
@@ -398,20 +459,10 @@ impl DynCsrMat {
         // claimed to the running total.
         let base = self.stage_row.len() + self.staged_on_device;
         let total = base + capacity;
-        // THE SLAB IS NOT SIZED HERE. `Buffer::size` ends in `fill_zero` over
-        // the WHOLE allocation, so it zeroes on every call and not only when it
-        // grows; resizing from a later chunk would wipe every block the earlier
-        // chunks staged. That is the defect `plastic` found, a non-SPD matrix
-        // at frame 22.
-        //
-        // `reserve_device_staging` does the sizing ONCE per step, before any
-        // chunk runs, and this only hands out the next span. A span past the
-        // end is refused rather than served.
+        // Only reserve_device_staging may grow the slab and carry its prefix.
         if total > self.stage_row_device.len() {
             return Err(Fatal::invariant(format!(
-                "the dynamic staging slab holds {} blocks and this chunk needs {total}. It is \
-                 sized once per step by reserve_device_staging, because resizing it zeroes it \
-                 and would discard everything staged so far",
+                "the dynamic staging slab holds {} blocks and this chunk needs {total}",
                 self.stage_row_device.len()
             )));
         }
@@ -428,14 +479,8 @@ impl DynCsrMat {
         })
     }
 
-    /// Size the device staging for a WHOLE step, before any chunk stages into
-    /// it.
-    ///
-    /// SEPARATE FROM `device_staging` ON PURPOSE. `Buffer::size` zeroes the
-    /// whole allocation on every call, so the slab can only be sized while it
-    /// is empty; a resize from inside the chunk loop discards what the earlier
-    /// chunks staged, which is silent and leaves a matrix missing Hessian
-    /// couplings. Call this once, then hand out spans.
+    /// Reserve space for the next batch. Growing preserves the earlier
+    /// device deposits, including their displacement by the host prefix.
     pub fn reserve_device_staging<D: Device>(
         &mut self,
         device: &mut D,
@@ -476,6 +521,22 @@ impl DynCsrMat {
         grow_keeping(&mut self.stage_column_device, device, want, carry_len, AllocLabel("csr.dyn_stage_column"))?;
         grow_keeping(&mut self.stage_block_device, device, 9 * want, 9 * carry_len, AllocLabel("csr.dyn_stage_block"))?;
         Ok(())
+    }
+
+    /// The number of pairs the next dispatch of an embed takes, of the
+    /// `remaining` ones, at `each` reserved blocks a pair; see
+    /// [`StagingLimits::pairs`]. A slab with no room left is fatal.
+    pub fn staging_batch(&self, remaining: usize, each: usize) -> FatalResult<usize> {
+        let staged = self.staged();
+        let pairs = self.staging_limits.pairs(staged, self.stage_row_device.len(), remaining, each);
+        if pairs == 0 && remaining > 0 {
+            return Err(Fatal::out_of_memory(format!(
+                "solver driver: the contacts of this step staged {staged} dynamic matrix blocks \
+                 and {remaining} pairs are left, but one allocation holds at most {} blocks",
+                self.staging_limits.blocks
+            )));
+        }
+        Ok(pairs)
     }
 
     /// Read the cursor back and add what a kernel appended to the staged count.
@@ -1223,6 +1284,71 @@ mod tests {
 
     fn block(v: f32) -> Block {
         [v; 9]
+    }
+
+    /// A pass whose reserve fits, on top of what is staged, is one dispatch.
+    #[test]
+    fn a_contact_pass_that_fits_is_one_dispatch() {
+        let limits = StagingLimits::default();
+        for (staged, pairs) in [(0usize, 1usize), (0, 9_500_000), (40_000_000, 5_500_000)] {
+            assert_eq!(limits.pairs(staged, 0, pairs, BLOCKS_PER_PAIR), pairs);
+        }
+        // Also where the slab a former step grew already holds it.
+        assert_eq!(limits.pairs(0, limits.blocks.min(112_000_000), 11_200_000, BLOCKS_PER_PAIR), 11_200_000);
+    }
+
+    /// A contact pass too large for one allocation is split into batches, and a
+    /// slab with no room left reports zero rather than a sub-one-pair reserve.
+    #[test]
+    fn a_contact_pass_too_large_for_one_allocation_is_split() {
+        let limits = StagingLimits::default();
+        let pairs = 56_700_000usize;
+        // One pair an edge fits in one dispatch, within a buffer's headroom.
+        assert_eq!(limits.pairs(0, 0, 9_500_000, BLOCKS_PER_PAIR), 9_500_000);
+        assert_eq!(limits.pairs(0, 0, pairs, BLOCKS_PER_PAIR), limits.batch);
+        // The reserve is a worst case. A point pair with diagonal blocks
+        // in the fixed pattern actually stages only one dynamic block.
+        for actual in [0, 1] {
+            let (mut first, mut staged, mut batches) = (0, 0, 0);
+            while first < pairs {
+                let n = limits.pairs(staged, 0, pairs - first, BLOCKS_PER_PAIR);
+                assert!(n > 0 && n <= pairs - first);
+                let want = staged + BLOCKS_PER_PAIR * n;
+                assert!(want + want / 4 <= limits.blocks);
+                first += n;
+                staged += actual * n;
+                batches += 1;
+            }
+            assert_eq!(first, pairs);
+            assert!((2..50).contains(&batches));
+        }
+        let usable = (limits.blocks * 4 + 3) / 5;
+        assert!(usable + usable / 4 <= limits.blocks);
+        assert!(usable + 1 + (usable + 1) / 4 > limits.blocks);
+        assert_eq!(limits.pairs(usable - 9, 0, 1, BLOCKS_PER_PAIR), 0);
+        assert_eq!(limits.pairs(usable - 10, 0, 1, BLOCKS_PER_PAIR), 1);
+        // No room for one more pair is an answer of its own, never a reserve
+        // that is too small.
+        assert_eq!(limits.pairs(limits.blocks - 9, 0, 1, BLOCKS_PER_PAIR), 0);
+        let mut matrix = DynCsrMat::new(1);
+        matrix.staged_on_device = limits.blocks - 9;
+        let fault = matrix.staging_batch(1, BLOCKS_PER_PAIR).unwrap_err();
+        assert_eq!(fault.code, ppf_cts_formats::status::error_code::OOM);
+        assert!(fault.detail.contains(&(limits.blocks - 9).to_string()));
+        assert!(fault.detail.contains(&limits.blocks.to_string()));
+    }
+
+    #[test]
+    fn excess_device_claim_reports_the_actual_count_without_advancing() {
+        let mut device = host_device();
+        let mut matrix = DynCsrMat::new(2);
+        matrix.reserve_device_staging(&mut device, 3).unwrap();
+        let span = matrix.device_staging(&mut device, 3).unwrap();
+        device.write(span.claim, 0, &7u32.to_ne_bytes()).unwrap();
+        let fault = matrix.take_device_staged(&mut device, 3).unwrap_err();
+        assert!(fault.detail.contains("staged 7 blocks"), "{fault:?}");
+        assert!(fault.detail.contains("offered 3"), "{fault:?}");
+        assert_eq!(matrix.staged(), 0);
     }
 
     #[test]

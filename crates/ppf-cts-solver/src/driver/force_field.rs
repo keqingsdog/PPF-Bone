@@ -228,6 +228,11 @@ impl ForceField {
         Ok(())
     }
 
+    /// Whether a force field is currently installed on the device.
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
     /// The per-vertex acceleration the target adds beside gravity.
     pub fn acceleration(&self) -> Handle {
         self.acceleration.handle()

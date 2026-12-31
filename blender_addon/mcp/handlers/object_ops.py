@@ -873,7 +873,7 @@ def add_pin_keyframe(group_uuid: str, vertex_group_identifier: str):
     # The operator reads the pin off the group's selected row, so point the
     # row at this pin the way capture_static_deformation does.
     group.pin_vertex_groups_index = _resolve_pin_index(group, pin_item)
-    result = bpy.ops.object.make_pin_keyframe(
+    result = bpy.ops.s1_object.make_pin_keyframe(
         "EXEC_DEFAULT", group_index=get_group_index_by_uuid(group_uuid),
     )
     if "FINISHED" not in result:
@@ -954,7 +954,7 @@ def delete_pin_keyframes(group_uuid: str, vertex_group_identifier: str):
     )
 
     group.pin_vertex_groups_index = _resolve_pin_index(group, pin_item)
-    result = bpy.ops.object.delete_pin_keyframes(
+    result = bpy.ops.s1_object.delete_pin_keyframes(
         "EXEC_DEFAULT", group_index=get_group_index_by_uuid(group_uuid),
     )
     if "FINISHED" not in result:
@@ -2229,7 +2229,7 @@ def capture_static_deformation(group_uuid: str, object_name: str):
     group.assigned_objects_index = idx
 
     group_index = get_group_index_by_uuid(group_uuid)
-    bpy.ops.object.capture_static_deformation(
+    bpy.ops.s1_object.capture_static_deformation(
         "EXEC_DEFAULT", group_index=group_index,
     )
     return {
@@ -2266,7 +2266,7 @@ def clear_static_deformation(group_uuid: str, object_name: str):
     group.assigned_objects_index = idx
 
     group_index = get_group_index_by_uuid(group_uuid)
-    bpy.ops.object.clear_static_deformation(
+    bpy.ops.s1_object.clear_static_deformation(
         "EXEC_DEFAULT", group_index=group_index,
     )
     return {
@@ -2343,6 +2343,12 @@ def capture_pin_deformation(group_uuid: str, vertex_group_identifier: str):
     runs as a modal operator and continues after this call returns; poll
     ``get_pin_deformation_status`` until ``frame_count`` is non-zero.
 
+    It applies to a Hair Curves pin as well, and there it also records
+    motion of the whole object: hair is parented to the surface it is
+    attached to, so a head that only turns carries the roots with it, and
+    this recording is what makes the pinned points follow. A hair pin's
+    points take no keyframes, so this is the only way one moves.
+
     Press again any time the underlying animation changes. The recording
     does NOT update on its own. Refuses to start if the pin already
     carries manual Make-Keyframe vertex-co fcurves; clear those first.
@@ -2375,7 +2381,7 @@ def capture_pin_deformation(group_uuid: str, vertex_group_identifier: str):
 
     pin_index = _resolve_pin_index(group, pin_item)
     group_index = get_group_index_by_uuid(group_uuid)
-    bpy.ops.object.capture_pin_deformation(
+    bpy.ops.s1_object.capture_pin_deformation(
         "EXEC_DEFAULT",
         group_index=group_index,
         pin_index=pin_index,
@@ -2417,7 +2423,7 @@ def clear_pin_deformation(group_uuid: str, vertex_group_identifier: str):
     pin_item, obj_uuid, vg_name = _resolve_pin(group, vertex_group_identifier)
     pin_index = _resolve_pin_index(group, pin_item)
     group_index = get_group_index_by_uuid(group_uuid)
-    bpy.ops.object.clear_pin_deformation(
+    bpy.ops.s1_object.clear_pin_deformation(
         "EXEC_DEFAULT",
         group_index=group_index,
         pin_index=pin_index,
@@ -2813,7 +2819,7 @@ def recapture_all_deformations():
             "Re-capture applies to deforming STATIC colliders and animated "
             "pins in active groups."
         )
-    bpy.ops.solver.recapture_all_deformations()
+    bpy.ops.s1_solver.recapture_all_deformations()
     return {
         "message": (
             "Started Re-capture All Deformations. The captures run in the "
@@ -2839,5 +2845,5 @@ def clear_all_deformations():
             "No captured deformation cache to clear, or a capture or bake is "
             "already running."
         )
-    bpy.ops.solver.clear_all_deformations()
+    bpy.ops.s1_solver.clear_all_deformations()
     return {"message": "Cleared every captured deformation cache in the scene"}

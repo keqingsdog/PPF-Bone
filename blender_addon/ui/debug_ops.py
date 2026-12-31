@@ -34,7 +34,7 @@ test_data = None
 class DEBUG_OT_ExecuteServer(AsyncOperator):
     """Send a query through the solver server."""
 
-    bl_idname = "debug.execute_server"
+    bl_idname = "s1_debug.execute_server"
     bl_label = "Exec Command via Server"
 
     # A query can legitimately learn or clear the server-derived root (delete).
@@ -105,7 +105,7 @@ class DEBUG_OT_ExecuteServer(AsyncOperator):
 class DEBUG_OT_ExecuteShell(Operator):
     """Execute a shell command."""
 
-    bl_idname = "debug.execute_shell"
+    bl_idname = "s1_debug.execute_shell"
     bl_label = "Execute Shell Command on Remote"
 
     @classmethod
@@ -128,7 +128,7 @@ class DEBUG_OT_ExecuteShell(Operator):
 class DEBUG_OT_DataSend(AsyncOperator):
     """Send data to the remote server."""
 
-    bl_idname = "debug.data_send"
+    bl_idname = "s1_debug.data_send"
     bl_label = "Data Send"
 
     timeout: float = 300.0
@@ -169,7 +169,7 @@ class DEBUG_OT_DataSend(AsyncOperator):
 class DEBUG_OT_DataReceive(AsyncOperator):
     """Receive data from the remote server."""
 
-    bl_idname = "debug.data_receive"
+    bl_idname = "s1_debug.data_receive"
     bl_label = "Data Receive"
 
     timeout: float = 300.0
@@ -206,7 +206,7 @@ class DEBUG_OT_DataReceive(AsyncOperator):
 class DEBUG_OT_TransferWithoutBuild(TransferRequestMixin, AsyncOperator):
     """Transfer data and parameters without triggering a remote build."""
 
-    bl_idname = "debug.transfer_without_build"
+    bl_idname = "s1_debug.transfer_without_build"
     bl_label = "Transfer without Build"
 
     _mode = None
@@ -309,7 +309,7 @@ class DEBUG_OT_TransferWithoutBuild(TransferRequestMixin, AsyncOperator):
 class DEBUG_OT_Build(AsyncOperator):
     """Trigger a remote build without retransferring data."""
 
-    bl_idname = "debug.build"
+    bl_idname = "s1_debug.build"
     bl_label = "Build"
 
     timeout: float = 300.0
@@ -349,7 +349,7 @@ class DEBUG_OT_Build(AsyncOperator):
 class DEBUG_OT_GitPull(Operator):
     """Pull the latest changes from the Git repository."""
 
-    bl_idname = "debug.git_pull"
+    bl_idname = "s1_debug.git_pull"
     bl_label = "Git Pull"
 
     @classmethod
@@ -365,7 +365,7 @@ class DEBUG_OT_GitPull(Operator):
 class DEBUG_OT_Compile(Operator):
     """Compile the project."""
 
-    bl_idname = "debug.compile"
+    bl_idname = "s1_debug.compile"
     bl_label = "Compile"
 
     @classmethod
@@ -381,7 +381,7 @@ class DEBUG_OT_Compile(Operator):
 class DEBUG_OT_BrowseLogPath(Operator):
     """Pick a destination for the console log file (enables file logging)."""
 
-    bl_idname = "debug.browse_log_path"
+    bl_idname = "s1_debug.browse_log_path"
     bl_label = "Browse Log Path"
 
     filepath: StringProperty(subtype="FILE_PATH")  # pyright: ignore
@@ -409,7 +409,7 @@ class DEBUG_OT_BrowseLogPath(Operator):
 class DEBUG_OT_ClearLogPath(Operator):
     """Clear the log path (disables file logging)."""
 
-    bl_idname = "debug.clear_log_path"
+    bl_idname = "s1_debug.clear_log_path"
     bl_label = "Clear Log Path"
 
     @classmethod
@@ -425,7 +425,7 @@ class DEBUG_OT_ClearLogPath(Operator):
 class DEBUG_OT_DeleteLog(Operator):
     """Delete the log file specified in the export log path."""
 
-    bl_idname = "debug.delete_log"
+    bl_idname = "s1_debug.delete_log"
     bl_label = "Delete Log"
 
     @classmethod
@@ -457,7 +457,7 @@ class DEBUG_OT_DeleteLog(Operator):
 class DEBUG_OT_GitPullLocal(AsyncOperator):
     """Pull the latest changes from the local Git repository."""
 
-    bl_idname = "debug.git_pull_local"
+    bl_idname = "s1_debug.git_pull_local"
     bl_label = "Git Pull (Local)"
 
     timeout: float = 60.0
@@ -525,18 +525,18 @@ class DEBUG_OT_GitPullLocal(AsyncOperator):
 class WM_OT_OpenGitHubLink(Operator):
     """Open the GitHub repository link."""
 
-    bl_idname = "wm.open_github_link"
+    bl_idname = "s1_wm.open_github_link"
     bl_label = "Open GitHub Link"
 
     def execute(self, _):
-        webbrowser.open("https://github.com/st-tech/ppf-contact-solver/")
+        webbrowser.open("https://github.com/keqingsdog/PPF-Bone")
         return {"FINISHED"}
 
 
 class DEBUG_OT_RunUUIDMigration(Operator):
     """Migrate legacy name-based data to UUID-based identification"""
 
-    bl_idname = "debug.run_uuid_migration"
+    bl_idname = "s1_debug.run_uuid_migration"
     bl_label = "Run UUID Migration"
 
     def execute(self, context):
@@ -684,7 +684,7 @@ class DEBUG_OT_RenderAnimation(Operator):
     processed before the next frame is submitted.
     """
 
-    bl_idname = "debug.render_animation"
+    bl_idname = "s1_debug.render_animation"
     bl_label = "Render Animation"
     bl_options = {"REGISTER"}
 
@@ -768,7 +768,7 @@ class DEBUG_OT_StopRender(Operator):
     mid-frame cancel from Python.
     """
 
-    bl_idname = "debug.stop_render_animation"
+    bl_idname = "s1_debug.stop_render_animation"
     bl_label = "Stop"
 
     @classmethod

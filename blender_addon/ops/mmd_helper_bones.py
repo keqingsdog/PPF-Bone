@@ -4,10 +4,10 @@ from contextlib import contextmanager
 
 import bpy
 
-from ..core.compat import pose_bone_selected, set_pose_bone_selected
+from ..core.compat import pose_bone_selected, set_pose_bone_hidden, set_pose_bone_selected
 
 
-_SOURCE = "ppf_mmd_helper_source"
+_SOURCE = "s1_mmd_helper_source"
 
 
 def find(arm, original_bone_name, source):
@@ -79,6 +79,8 @@ def create(context, arm, sources):
             bone = arm.data.bones[name]
             bone[_SOURCE] = source
             bone.hide = True
+            if arm.pose is not None:
+                set_pose_bone_hidden(arm.pose.bones.get(name), True)
         context.view_layer.update()
     except Exception:
         remove(context, arm, created.values())

@@ -203,6 +203,10 @@ def _author_graph_updated(scene, graph):
     global _capture
     if _evaluating is not _idle:
         return
+    # No active/proof capture: walking every update to check dependency
+    # pointers cannot produce a result, so skip the per-update RNA walk.
+    if _capture is None and _pending is None:
+        return
     from .captured_bone_motion import irrelevant_object_shading
 
     for update in graph.updates:

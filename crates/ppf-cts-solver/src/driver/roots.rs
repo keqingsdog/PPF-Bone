@@ -48,16 +48,26 @@ pub struct Roots {
     retry_dt:Option<f32>,
     // Last uncommitted native duration, including event/final-clock shortening.
     trial_dt:Option<f32>,
+    // Sticky subdivision ceiling: after a root subdivision succeeds at a
+    // smaller dt, keep starting near that safe dt while tight contact persists
+    // and double back smoothly after 2 clean consecutive advances.
+    sticky_ceiling_dt:Option<f32>,
+    sticky_clean_streak:u32,
     pub curve_retry:bool,
     curve:CurveStaging,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct HardContext {pub body:u32,pub generation:u64,pub sequence:u64}
 impl Roots {
+    pub(crate) fn clear_sticky_ceiling(&mut self) {
+        self.sticky_ceiling_dt=None;
+        self.sticky_clean_streak=0;
+    }
     pub(crate) fn invalidate_trial_targets<D:Device>(&mut self,device:&mut D)->Result<(),Fault> {
         self.domain_tracker.published=false;
         self.records.clear();
         self.retry_step(None);
+        self.clear_sticky_ceiling();
         self.targets.free(device)
     }
     /// Guard the direct target-matrix branch of controlled_retract. The other
@@ -90,6 +100,8 @@ impl Roots {
     pub fn install<D:Device>(&mut self,device:&mut D,generation:u64,
                             roots:Vec<ValidatedRootMotion>,spans:Vec<(u32,u32)>)->Result<(),Fault> {
         self.domain_tracker.reinstall();
+        self.sticky_ceiling_dt=None;
+        self.sticky_clean_streak=0;
         if roots.is_empty() {self.transaction=None;self.records.clear();self.domain_tracker.published=true;return Ok(());}
         if roots.iter().any(|r|r.runtime_body_index as usize>=spans.len()) {return Err(fault("ROOT_MOTION_BODY_BINDING: span missing"));}
         let tx=RootState::new(generation,roots).map_err(fault)?;
@@ -107,8 +119,45 @@ impl Roots {
     }
     pub fn active(&self)->bool {self.transaction.as_ref().is_some_and(|s|!s.active_indices().is_empty())}
     pub fn plan_step(&self,time_s:f64,requested:f32)->Result<NativeStep,Fault> {
-        let requested=self.retry_dt.unwrap_or(requested);
+        let requested=match (self.retry_dt,self.active().then_some(self.sticky_ceiling_dt).flatten()) {
+            (Some(retry),_)=>retry,
+            (None,Some(ceil))=>requested.min(ceil),
+            (None,None)=>requested,
+        };
         match &self.transaction {Some(s)=>s.native_step(requested).map_err(fault),None=>native_step_before_key(time_s,requested,&[]).map_err(fault)}
+    }
+    pub fn observe_accepted_step(
+        &mut self,
+        rejections: u32,
+        requested_dt: Option<f32>,
+        actual_dt: f32,
+        nominal_dt: f32,
+        retry_growth: bool,
+    ) {
+        if rejections>0 {
+            if let Some(dt)=requested_dt.filter(|v|v.is_finite() && *v>0.0 && *v<nominal_dt) {
+                self.sticky_ceiling_dt=Some(dt);
+                self.sticky_clean_streak=0;
+            }
+        } else if let Some(ceil)=self.sticky_ceiling_dt {
+            if retry_growth && !(actual_dt.is_finite() && actual_dt > 0.0
+                && nominal_dt.is_finite() && nominal_dt > 0.0)
+            {
+                self.sticky_clean_streak = 0;
+                return;
+            }
+            self.sticky_clean_streak += 1;
+            let caught_up = !retry_growth || actual_dt >= 0.8 * ceil;
+            if self.sticky_clean_streak >= 2 && (caught_up || self.sticky_clean_streak >= 4) {
+                let raised=ceil*2.0;
+                if !raised.is_finite() || raised>=nominal_dt {
+                    self.sticky_ceiling_dt=None;
+                } else {
+                    self.sticky_ceiling_dt=Some(raised);
+                }
+                self.sticky_clean_streak=0;
+            }
+        }
     }
     /// Call after planning the physical endpoint and its rounded fp32 dt.
     /// Freeze one target for the whole attempt. On a shortened sweep refreeze;
@@ -162,6 +211,7 @@ impl Roots {
         for r in &mut self.records {if r.body==body {r.enabled=0;}}
         if !self.records.is_empty(){self.targets.write(device,0,&self.records)?;}
         self.domain_tracker.published=true;
+        self.clear_sticky_ceiling();
         Ok(())
     }
     pub fn takeover<D:Device>(&mut self,device:&mut D,body:u32,actual:RootPose,
@@ -175,7 +225,7 @@ impl Roots {
         if let Some(row)=self.records.iter_mut().find(|r|r.body==body){*row=record;}
         else {self.records.push(record);self.records.sort_by_key(|r|r.body);}
         self.targets.size(device,self.records.len(),AllocLabel("roots.targets"))?;
-        self.targets.write(device,0,&self.records)?;self.domain_tracker.published=true;Ok(())
+        self.targets.write(device,0,&self.records)?;self.domain_tracker.published=true;self.clear_sticky_ceiling();Ok(())
     }
     pub fn view(&mut self,map:&super::rigid_map::RigidMap)->Option<View> {
         let constraint_domain=self.domain_tracker.observe(&self.records);
@@ -318,7 +368,7 @@ pub unsafe fn gate_runtime(data:&crate::data::DataSet,state:&super::state::Solve
 /// Root member evidence only; transaction/time/accepted history remain untouched.
 pub enum CandidateCertification {
     Ready {actual:Vec<RootPose>,max_tol:f64},
-    NeedsRefinement(super::scene::Fatal),
+    NeedsRefinement {error:super::scene::Fatal,max_residual:f64},
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -344,18 +394,25 @@ pub unsafe fn certify_candidate<D:Device>(device:&mut D,data:&crate::data::DataS
         return Err(fault("ROOT_MOTION_COMMIT_MISMATCH: accepted clock/count/tolerance differs from frozen sweep").into());
     }
     let super::state::SolverState{rigid,rigid_staged,rigid_state,rigid_fit_scratch,pcg_rigid,eval_x,prop_vertex,roots,..}=state;
-    if !attempt.body_indices.is_empty(){
+    let fitted_all=if !attempt.body_indices.is_empty(){
         let list=rigid_staged.vert_list.handle();let props=rigid_staged.body_prop.handle();let rest=rigid_staged.rest_centered.handle();
         let mut reduction=super::pdrd::Reduction{map:rigid,staged:rigid_staged};
         reduction.fit(device,list,prop_vertex.handle(),props,rest,eval_x.handle(),rigid_fit_scratch.handle(),rigid_state.handle(),data.pdrd_vert_list.size,&pcg_rigid.zero)?;
-    }
+        let mut fitted=vec![crate::data::PdrdRigidState::default();rigid_state.len()];
+        if !fitted.is_empty() {
+            rigid_state.read(device,0,&mut fitted)?;
+        }
+        fitted
+    } else {
+        Vec::new()
+    };
     eval_x.download(device)?;
     let list=super::scene::slice(&data.pdrd_vert_list);let rest=super::scene::slice(&data.pdrd_rest_centered);
     let vertex_props=super::scene::slice(&data.prop.vertex);
     let geometry_rest=root_geometry::rest_vectors(rest);
-    let mut actual=Vec::new();let mut max_tol=0.0_f64;let mut needs_refinement=None;
+    let mut actual=Vec::new();let mut max_tol=0.0_f64;let mut max_residual=0.0_f64;let mut needs_refinement=None;
     for (&body,&target) in attempt.body_indices.iter().zip(&attempt.target) {
-        let fitted=rigid_state.read_one(device,body as usize)?;
+        let fitted=*fitted_all.get(body as usize).ok_or_else(||fault("ROOT_MOTION_COMMIT_MISMATCH: fitted body index out of range"))?;
         let (start,count)=roots.spans[body as usize];
         if fitted.count!=count {return Err(fault("ROOT_MOTION_COMMIT_MISMATCH: fitted body count differs").into());}
         let geometry=root_geometry::fit_body(eval_x.host(),&geometry_rest,list,body,start,count,1.0,
@@ -371,13 +428,18 @@ pub unsafe fn certify_candidate<D:Device>(device:&mut D,data:&crate::data::DataS
         let world=target.center_world_m.iter().chain(center.iter()).map(|v|v.abs()).fold(1.0,f64::max);
         let tol=(32.0*f64::from(f32::EPSILON)*radius).max(8.0*f64::from(f32::EPSILON)*(world+radius));
         max_tol=max_tol.max(tol);
+        if geometry.max_component_residual.is_finite() {
+            max_residual=max_residual.max(geometry.max_component_residual);
+        }
         if geometry.max_component_residual>tol && needs_refinement.is_none() {
-            needs_refinement=Some(super::scene::Fatal::from(fault("ROOT_MOTION_COMMIT_MISMATCH: actual root geometry is not representable within native tolerance")));
+            needs_refinement=Some(super::scene::Fatal::from(fault(format!("ROOT_MOTION_COMMIT_MISMATCH: body {body} actual root geometry residual {:.3e} > tol {:.3e}", geometry.max_component_residual, tol))));
         }
         for i in start as usize..(start+count) as usize {
             let rotated=crate::joint_root_motion_wire::rotate_world(target.rotation_world_wxyz,std::array::from_fn(|a|f64::from(rest[i][a])));
             let v=list[i] as usize;
             for a in 0..3 {let want=target.center_world_m[a]+rotated[a];let got=f64::from(eval_x.host()[3*v+a]);
+                let diff=(want-got).abs();
+                if diff.is_finite() {max_residual=max_residual.max(diff);}
                 match classify_root_component(want,got,tol) {
                     RootComponentCertification::Invalid=>return Err(fault(format!("ROOT_MOTION_COMMIT_MISMATCH: body {body} vertex {v} axis {a}, expected {want}, actual {got}, tolerance {tol}")).into()),
                     RootComponentCertification::NeedsRefinement=>{
@@ -398,7 +460,7 @@ pub unsafe fn certify_candidate<D:Device>(device:&mut D,data:&crate::data::DataS
             if needs_refinement.is_none(){needs_refinement=Some(fault(error).into());}
         },
     }
-    if let Some(error)=needs_refinement {return Ok(CandidateCertification::NeedsRefinement(error));}
+    if let Some(error)=needs_refinement {return Ok(CandidateCertification::NeedsRefinement{error,max_residual});}
     Ok(CandidateCertification::Ready{actual,max_tol})
 }
 
@@ -410,7 +472,7 @@ pub unsafe fn commit_candidate<D:Device>(device:&mut D,data:&crate::data::DataSe
     state:&mut super::state::SolverState,attempt:&Attempt)->super::scene::FatalResult<()> {
     let (actual,max_tol)=match certify_candidate(device,data,state,attempt)? {
         CandidateCertification::Ready{actual,max_tol}=>(actual,max_tol),
-        CandidateCertification::NeedsRefinement(error)=>return Err(error),
+        CandidateCertification::NeedsRefinement{error,..}=>return Err(error),
     };
     state.roots.transaction.as_mut().ok_or_else(||fault("ROOT_MOTION_COMMIT_MISMATCH: transaction absent"))?
         .commit(attempt,attempt.end_s,&actual,max_tol,1e-4).map_err(fault)?;
@@ -442,5 +504,106 @@ mod constraint_domain_tests {
   let mut t=DomainTracker::default();t.published=true;t.stamp.revision=u64::MAX;
   assert!(!t.observe(&[record(7,1)]).is_cacheable());
   assert!(!t.observe(&[]).is_cacheable());
+ }
+ #[test]
+ fn retry_growth_recovers_with_near_ceiling_progress_or_bounded_probe() {
+  let mut r = Roots::default();
+  r.observe_accepted_step(1, Some(0.125), 0.07, 1.0, true);
+  r.observe_accepted_step(0, None, 0.07, 1.0, true);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.125));
+  r.observe_accepted_step(0, None, 0.8 * 0.125, 1.0, true);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.25));
+  assert_eq!(r.sticky_clean_streak, 0);
+
+  for _ in 0..3 {
+   r.observe_accepted_step(0, None, 0.01, 1.0, true);
+   assert_eq!(r.sticky_ceiling_dt, Some(0.25));
+  }
+  r.observe_accepted_step(0, None, 0.01, 1.0, true);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.5));
+  assert_eq!(r.sticky_clean_streak, 0);
+
+  for _ in 0..2 {
+   r.observe_accepted_step(0, None, 0.5, 1.0, true);
+  }
+  assert_eq!(r.sticky_ceiling_dt, None);
+  assert_eq!(r.sticky_clean_streak, 0);
+ }
+
+ #[test]
+ fn retry_growth_requires_existing_ceiling_and_preserves_ordinary_recovery() {
+  let mut r = Roots::default();
+  for _ in 0..4 {
+   r.observe_accepted_step(0, None, 0.01, 1.0, true);
+  }
+  assert_eq!(r.sticky_ceiling_dt, None);
+  assert_eq!(r.sticky_clean_streak, 0);
+
+  r.observe_accepted_step(1, Some(0.25), 0.01, 1.0, false);
+  r.observe_accepted_step(0, None, 0.01, 1.0, false);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.25));
+  r.observe_accepted_step(0, None, 0.01, 1.0, false);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.5));
+ }
+
+ #[test]
+ fn retry_growth_invalid_steps_rejection_and_clear_interrupt_the_streak() {
+  let mut r = Roots::default();
+  r.observe_accepted_step(1, Some(0.25), 0.01, 1.0, true);
+  for dt in [f32::NAN, f32::INFINITY, 0.0, -0.1] {
+   r.observe_accepted_step(0, None, 0.25, 1.0, true);
+   r.observe_accepted_step(0, None, dt, 1.0, true);
+   assert_eq!(r.sticky_ceiling_dt, Some(0.25));
+   assert_eq!(r.sticky_clean_streak, 0);
+  }
+  r.observe_accepted_step(0, None, 0.25, 1.0, true);
+  r.observe_accepted_step(0, None, 0.25, f32::NAN, true);
+  assert_eq!(r.sticky_clean_streak, 0);
+  r.observe_accepted_step(0, None, 0.25, 1.0, true);
+  r.observe_accepted_step(1, Some(0.125), 0.11, 1.0, true);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.125));
+  assert_eq!(r.sticky_clean_streak, 0);
+  r.observe_accepted_step(0, None, 0.125, 1.0, true);
+  assert_eq!(r.sticky_ceiling_dt, Some(0.125));
+  r.clear_sticky_ceiling();
+  assert_eq!(r.sticky_ceiling_dt, None);
+  assert_eq!(r.sticky_clean_streak, 0);
+ }
+
+ #[test]
+ fn sticky_root_ceiling_clamps_and_recovers() {
+  use crate::joint_root_motion_wire::{NormalizedKey,RootMotionMode,ValidatedRootMotion};
+  let mut r=Roots::default();
+  let pose=RootPose{center_world_m:[0.0;3],rotation_world_wxyz:[1.0,0.0,0.0,0.0]};
+  let root=ValidatedRootMotion{scene_uuid:"s".into(),body_uuid:"b0".into(),runtime_body_index:0,
+   mode:RootMotionMode::Kinematic,control_events:vec![],reference_transform:None,
+   keys:vec![NormalizedKey{time_s:0.0,pose},NormalizedKey{time_s:1.0,pose}]};
+  r.transaction=Some(RootState::new(1,vec![root]).unwrap());
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.004);
+  r.observe_accepted_step(1,Some(0.0005),0.000125,0.004, false);
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.0005);
+  // Even B3/rotation-TOI-shortened clean steps (rejections == 0) recover
+  // smoothly after 2 clean consecutive advances per doubling.
+  r.observe_accepted_step(0,None,0.000125,0.004, false);
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.0005);
+  r.observe_accepted_step(0,None,0.000125,0.004, false);
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.001);
+  // A fresh rejection resets the streak and re-clamps to the new safe dt.
+  r.observe_accepted_step(0,None,0.00025,0.004, false);
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.001);
+  r.observe_accepted_step(1,Some(0.0005),0.000125,0.004, false);
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.0005);
+  // 2 clean steps per doubling recover all the way back to nominal_dt.
+  for _ in 0..2 { r.observe_accepted_step(0,None,0.000125,0.004, false); }
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.001);
+  for _ in 0..2 { r.observe_accepted_step(0,None,0.00025,0.004, false); }
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.002);
+  for _ in 0..2 { r.observe_accepted_step(0,None,0.0005,0.004, false); }
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.004);
+  // When all roots are released, sticky ceiling is ignored and never stalls.
+  r.observe_accepted_step(1,Some(0.0005),0.0005,0.004, false);
+  r.transaction.as_mut().unwrap().release(0).unwrap();
+  assert!(!r.active());
+  assert_eq!(r.plan_step(0.0,0.004).unwrap().integration_dt_s,0.004);
  }
 }

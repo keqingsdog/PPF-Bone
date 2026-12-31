@@ -1,5 +1,14 @@
 use std::borrow::Cow;
 pub struct Lookup<'a> { pub mode: u32, pub offsets: Cow<'a, [u32]>, pub index: Cow<'a, [u32]> }
+
+pub(super) fn parse_codec_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.map_or(true, |v| v == "1")
+}
+
+pub(super) fn codec_enabled() -> bool {
+    parse_codec_enabled(std::env::var_os("PPF_START_LINK_CODEC").as_deref())
+}
+
 pub fn stage<'a>(offsets: &'a [u32], index: &'a [u32]) -> Option<Lookup<'a>> {
     if offsets.is_empty() || offsets[0] != 0 || *offsets.last()? as usize != index.len() ||
         offsets.windows(2).any(|w| w[0] > w[1]) { return None; }
@@ -45,6 +54,22 @@ mod tests {
   assert_eq!(stage(&[0,2], &[9,1]).unwrap().mode,1);
   assert_eq!(stage(&[0,2], &[1,9]).unwrap().mode,2);
   assert!(stage(&[0,3], &[1,2]).is_none());
+ }
+ #[test] fn default_on_with_escape_hatch() {
+  use std::ffi::OsStr;
+  assert!(parse_codec_enabled(None));
+  assert!(parse_codec_enabled(Some(OsStr::new("1"))));
+  assert!(!parse_codec_enabled(Some(OsStr::new("0"))));
+  assert!(!parse_codec_enabled(Some(OsStr::new("off"))));
+ }
+ #[test] fn empty_and_high_bit_boundaries() {
+  let empty = stage(&[0, 0, 0], &[]).unwrap();
+  assert_eq!(empty.mode, 2);
+  assert!(empty.index.is_empty());
+  let hi = stage(&[0, 6], &[0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFF]).unwrap();
+  assert_eq!(hi.mode, 3);
+  assert_eq!(&*hi.index, &[0x7FFFFFFF, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF]);
+  assert_eq!(&*hi.offsets, &[0, 2]);
  }
 }
 

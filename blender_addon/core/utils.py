@@ -7,6 +7,7 @@ from .frame_time import set_scene_frame
 # License: Apache v2.0
 
 import os
+import time
 
 import bpy  # pyright: ignore
 
@@ -16,7 +17,7 @@ from .transform import world_matrix
 
 def get_category_name():
     """Get the category name for the add-on."""
-    return "ZOZO's Contact Solver"
+    return "PPFbone"
 
 
 # Characters a shell would reinterpret in a connection path that is
@@ -657,6 +658,67 @@ def redraw_all_areas(context):
         area.tag_redraw()
 
 
+_progress_redraw_state = {"last": 0.0, "timer": None}
+
+
+def _tag_progress_regions():
+    """Tag only progress-bearing regions: VIEW_3D sidebar UI + PROPERTIES.
+
+    Never tags the VIEW_3D WINDOW (3D viewport main canvas) or OUTLINER, which
+    are the expensive redraw targets during modal/timer progress loops.
+    """
+    wm = getattr(bpy.context, 'window_manager', None)
+    if not wm:
+        return
+    for window in wm.windows:
+        screen = getattr(window, 'screen', None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                for region in area.regions:
+                    if region.type == 'UI':
+                        region.tag_redraw()
+            elif area.type == 'PROPERTIES':
+                for region in area.regions:
+                    if region.type in {'UI', 'WINDOW'}:
+                        region.tag_redraw()
+                area.tag_redraw()
+
+
+def _progress_redraw_tick():
+    _progress_redraw_state["timer"] = None
+    _progress_redraw_state["last"] = time.monotonic()
+    _tag_progress_regions()
+    return None
+
+
+def redraw_progress_ui(context=None, *, min_interval_s: float = 0.15):
+    """Throttled, tag-only progress redraw for modal/timer loops.
+
+    At most one timer is pending at any time. The timer only tags screen areas
+    for redraw (never writes scene/ID/PropertyGroup data), and the immediate
+    path does the same when the interval since the last redraw has elapsed.
+    Returns True when a redraw was issued synchronously.
+    """
+    now = time.monotonic()
+    last = _progress_redraw_state["last"]
+    if now - last >= min_interval_s:
+        _progress_redraw_tick()
+        return True
+    timer = _progress_redraw_state["timer"]
+    if timer is None or not bpy.app.timers.is_registered(timer):
+        _progress_redraw_state["timer"] = _progress_redraw_tick
+        try:
+            bpy.app.timers.register(
+                _progress_redraw_tick,
+                first_interval=max(0.01, min_interval_s - (now - last)),
+            )
+        except (RuntimeError, ValueError):
+            _progress_redraw_state["timer"] = None
+    return False
+
+
 def redraw_all_windows(area_type: str | None = None):
     """Tag areas across all windows for redraw, optionally by type.
 
@@ -703,13 +765,18 @@ def parse_vertex_index(data_path: str) -> int | None:
 
 
 def _get_fcurves(action):
-    """Get curves from layered Actions or legacy Action.fcurves."""
-    for layer in getattr(action,'layers',()):
-        for strip in layer.strips:
-            for bag in strip.channelbags:
-                if bag.fcurves:
-                    return bag.fcurves
-    return getattr(action,"fcurves",()) or []
+    """Get all curves from layered Actions across every slot or legacy Action.fcurves."""
+    if action is None:
+        return []
+    layers = getattr(action, "layers", ())
+    if layers:
+        curves = []
+        for layer in layers:
+            for strip in getattr(layer, "strips", ()):
+                for bag in getattr(strip, "channelbags", ()):
+                    curves.extend(bag.fcurves)
+        return curves
+    return list(getattr(action, "fcurves", ()) or ())
 
 
 _TRANSFORM_PATHS = (
@@ -866,6 +933,9 @@ def has_deforming_modifier_stack(obj) -> bool:
     writes vertex positions: the ubiquitous auto-added "Smooth by Angle"
     group moves nothing and must not be mistaken for a deformer.
     """
+    if obj is not None and obj.type == "CURVES":
+        from .hair_curves import has_deforming_modifier_stack as _hair_deforms
+        return _hair_deforms(obj)
     if obj is None or obj.type != "MESH":
         return False
     if not hasattr(obj, "modifiers"):
@@ -908,8 +978,10 @@ def eval_deform_local_positions(obj, context=None, exclude_modifier_name=None,
     modifier in a stack that changes the vertex count is a cut point, as it
     is for the cache placement.
 
-    Returns ``None`` in two cases: *obj* is not a mesh, or the cut stack
-    still changes the vertex count, which takes a modifier in front of the
+    A Hair Curves object is read the same way, point for vertex.
+
+    Returns ``None`` in two cases: *obj* is neither a mesh nor Hair Curves,
+    or the cut stack still changes the vertex count, which takes a modifier in front of the
     cut that changes it without being one the cache placement counts as
     topology-changing (a Fluid domain, an Ocean in Generate mode, a Mesh
     Sequence Cache whose topology differs from the mesh). A base
@@ -921,6 +993,15 @@ def eval_deform_local_positions(obj, context=None, exclude_modifier_name=None,
 
     from .pc2 import modifiers_after_cache_boundary
 
+    if obj is not None and obj.type == "CURVES":
+        # A Hair Curves object's points, read at the same cut. Where that cut
+        # falls is measured rather than read off modifier types
+        # (``hair_curves.cache_insertion_index``).
+        from .hair_curves import eval_local_positions
+        excluded = set(exclude_modifier_names)
+        if exclude_modifier_name:
+            excluded.add(exclude_modifier_name)
+        return eval_local_positions(obj, context, excluded)
     if obj is None or obj.type != "MESH":
         return None
     if context is None:
@@ -952,6 +1033,10 @@ def eval_deform_local_positions(obj, context=None, exclude_modifier_name=None,
 
     try:
         hide(m for m in obj.modifiers if m.name in excluded)
+        from .vertex_order import point_boundary
+        boundary = point_boundary(obj)
+        if boundary is not None:
+            hide(list(obj.modifiers)[boundary:])
         co = evaluate()
         if co is None:
             hide(modifiers_after_cache_boundary(obj))
@@ -1322,6 +1407,7 @@ def get_vertices_in_group(obj, vg) -> list[int]:
 
     For MESH objects, reads from Blender vertex groups.
     For CURVE objects, reads from custom property ``_pin_{vg.name}``.
+    For Hair Curves, reads the pin of that name (``hair_curves.pin_indices``).
 
     Args:
         obj: Blender object (MESH or CURVE).
@@ -1337,6 +1423,9 @@ def get_vertices_in_group(obj, vg) -> list[int]:
         if raw:
             return json.loads(raw)
         return []
+    if obj.type == "CURVES":
+        from .hair_curves import pin_indices
+        return pin_indices(obj, vg.name)
     indices = []
     if not hasattr(obj.data, "vertices"):
         return indices

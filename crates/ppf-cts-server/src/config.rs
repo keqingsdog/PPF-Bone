@@ -88,9 +88,13 @@ impl Default for HardwareInfo {
 pub struct EngineConfig {
     pub hardware: HardwareInfo,
     pub git_branch: String,
-    /// Monitor poll interval in milliseconds. Defaults to 250 (matches
-    /// server/monitor.py's `0.25` second tick).
+    /// Active monitor poll interval in milliseconds while the solver is
+    /// running or saving. Defaults to 50 (20 Hz) for low-latency live
+    /// preview frame detection without excessive Windows lock/rename churn.
     pub monitor_interval_ms: u64,
+    /// Idle monitor poll interval in milliseconds when no solver is active
+    /// (used for external-solver adoption checks). Defaults to 250 (4 Hz).
+    pub idle_monitor_interval_ms: u64,
     /// Solver startup grace period in milliseconds. Defaults to 3000
     /// (matches server/monitor.py's `SOLVER_STARTUP_GRACE = 3.0`
     /// seconds). Tests can lower this to keep wall-clock short.
@@ -130,7 +134,8 @@ impl Default for EngineConfig {
         Self {
             hardware: HardwareInfo::default(),
             git_branch: "unknown".into(),
-            monitor_interval_ms: 250,
+            monitor_interval_ms: 50,
+            idle_monitor_interval_ms: 250,
             solver_startup_grace_ms: 3000,
             accept_backoff_ms: 50,
             log_filenames: Vec::new(),

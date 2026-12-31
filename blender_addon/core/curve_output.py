@@ -19,10 +19,10 @@ class CurveOutputIdentityError(ValueError):
     input_preserved = False
 
 
-PROPERTY = '_ppf_curve_output_locator_v1'
-LEGACY_DETACHED_KEY = '_ppf_legacy_curve_detached_key_v1'
-LEGACY_RETAINED_LOCATOR = '_ppf_legacy_retained_locator_v1'
-LEGACY_RETAINED_PATHS = '_ppf_legacy_retained_paths_v1'
+PROPERTY = '_s1_curve_output_locator_v1'
+LEGACY_DETACHED_KEY = '_s1_legacy_curve_detached_key_v1'
+LEGACY_RETAINED_LOCATOR = '_s1_legacy_retained_locator_v1'
+LEGACY_RETAINED_PATHS = '_s1_legacy_retained_paths_v1'
 _live_paths = {}
 
 
@@ -32,6 +32,8 @@ def _pc2():
 
 
 def _identity(array):
+    if isinstance(array, _pc2()._Pc2Frames):
+        return array.identity()
     arr = np.ascontiguousarray(array, dtype='<f')
     if arr.ndim != 3 or arr.shape[2] != 3 or not arr.shape[0] or not arr.shape[1] or not np.isfinite(arr).all():
         raise ValueError('Curve output needs a nonempty finite frame/CV/XYZ array')
@@ -91,7 +93,7 @@ def note_loaded(key, path):
     _live_paths[key] = os.path.realpath(path)
     from .uuid_registry import get_object_by_uuid
     obj = get_object_by_uuid(key)
-    if obj is not None and obj.type == 'CURVE' and PROPERTY in obj:
+    if obj is not None and obj.type in ('CURVE', 'CURVES') and PROPERTY in obj:
         record = _record(obj)
         if record and record['status'] == 'detached' and obj.get(LEGACY_DETACHED_KEY) != key:
             # Only a uniquely owned target can clear its previous detach marker.
@@ -353,5 +355,7 @@ def migrate_outputs_after_save():
                     try:os.unlink(staged)
                     except OSError:pass
             _live_paths[record['key']] = os.path.realpath(target)
+            if obj.type == 'CURVES':
+                pc2.load_hair_cache(record['key'], filepath=target)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             pc2._log_curve_handler_error(f"Curve '{obj.name}' Save As output copy failed: {exc}. Saved locator retains original source; new project is not necessarily self-contained.")

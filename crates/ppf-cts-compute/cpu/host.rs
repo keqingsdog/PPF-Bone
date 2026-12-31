@@ -146,7 +146,7 @@ pub type Launch = unsafe fn(
 pub const MAX_BOUND_BUFFERS: usize = 32;
 // The largest mesh traversal with the friction record is 748 bytes. Keep
 // the checked stack allocation; no argument ABI layout changes here.
-pub const MAX_BOUND_ARGS: usize = 768;
+pub const MAX_BOUND_ARGS: usize = 1024;
 
 /// Arenas this target opens, the same number the arena ABI states so that a
 /// driver sized against one backend's binding budget is sized against every

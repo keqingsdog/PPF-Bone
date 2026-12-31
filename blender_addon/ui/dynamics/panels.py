@@ -53,7 +53,7 @@ def _draw_sand_creation(box, context, capabilities=None, conflict_check=None):
         conv_box.label(text="请统一半径后重新生成沙粒", icon="INFO")
     col = conv_box.column()
     col.enabled = supported and convertible
-    col.operator("ppf.convert_to_particle_mesh", text="从闭合网格生成沙粒",
+    col.operator("s1_ppf.convert_to_particle_mesh", text="从闭合网格生成沙粒",
                  icon="STICKY_UVS_DISABLE")
     if not supported:
         conv_box.label(text=detail, icon="INFO")
@@ -82,14 +82,14 @@ _pcg_tolerance_unlocked: set[int] = set()
 
 
 @persistent
-def _reset_pcg_tolerance_locks(_unused):
+def _reset_pcg_tolerance_locks(*_args):
     _pcg_tolerance_unlocked.clear()
 
 
 class PPF_OT_TogglePCGToleranceLock(Operator):
     """Allow editing the PCG tolerance or lock it again."""
 
-    bl_idname = "ppf.toggle_pcg_tolerance_lock"
+    bl_idname = "s1_ppf.toggle_pcg_tolerance_lock"
     bl_label = "Unlock PCG Tolerance"
 
     @classmethod
@@ -121,7 +121,7 @@ class PPF_OT_TogglePCGToleranceLock(Operator):
 
 
 class PPF_OT_ResetPCGTolerance(Operator):
-    bl_idname = "ppf.reset_pcg_tolerance"
+    bl_idname = "s1_ppf.reset_pcg_tolerance"
     bl_label = "Reset PCG Tolerance"
     bl_description = "Restore the PCG tolerance to 0.001."
     bl_options = {"UNDO"}
@@ -144,11 +144,11 @@ def _draw_pcg_tolerance(layout, context, params):
     tolerance_input.prop(params, "cg_tol")
     row.operator_context = "INVOKE_DEFAULT"
     row.operator(
-        "ppf.toggle_pcg_tolerance_lock",
+        "s1_ppf.toggle_pcg_tolerance_lock",
         text=iface_("Lock" if unlocked else "Unlock"),
         icon="UNLOCKED" if unlocked else "LOCKED",
     )
-    row.operator("ppf.reset_pcg_tolerance", text=iface_("Reset"), icon="LOOP_BACK")
+    row.operator("s1_ppf.reset_pcg_tolerance", text=iface_("Reset"), icon="LOOP_BACK")
     if unlocked:
         layout.label(text=iface_("Recommended PCG tolerance: 0.01 or less."), icon="INFO")
 
@@ -179,9 +179,9 @@ def _draw_velocity_keyframes(
     assigned = get_assigned_by_selection_uuid(group, "velocity_object_selection")
     copy_sub = row.row(align=True)
     copy_sub.enabled = assigned is not None and len(assigned.velocity_keyframes) > 0
-    op = copy_sub.operator("object.copy_velocity_keyframes", text="", icon="COPYDOWN")
+    op = copy_sub.operator("s1_object.copy_velocity_keyframes", text="", icon="COPYDOWN")
     op.group_index = actual_index
-    op = row.operator("object.paste_velocity_keyframes", text="", icon="PASTEDOWN")
+    op = row.operator("s1_object.paste_velocity_keyframes", text="", icon="PASTEDOWN")
     op.group_index = actual_index
     row.prop(group, "preview_velocity", text="", icon="HIDE_OFF" if group.preview_velocity else "HIDE_ON")
     row.prop(group, "velocity_object_selection", text="")
@@ -191,15 +191,15 @@ def _draw_velocity_keyframes(
 
     row = vel_box.row()
     row.template_list(
-        "OBJECT_UL_VelocityKeyframesList", "",
+        "SHOWER1_OBJECT_UL_VelocityKeyframesList", "",
         assigned, "velocity_keyframes",
         assigned, "velocity_keyframes_index",
         rows=2,
     )
     col = row.column(align=True)
-    add_op = col.operator("object.add_velocity_keyframe", icon="ADD", text="")
+    add_op = col.operator("s1_object.add_velocity_keyframe", icon="ADD", text="")
     add_op.group_index = actual_index
-    rm_op = col.operator("object.remove_velocity_keyframe", icon="REMOVE", text="")
+    rm_op = col.operator("s1_object.remove_velocity_keyframe", icon="REMOVE", text="")
     rm_op.group_index = actual_index
 
     if assigned.velocity_keyframes and 0 <= assigned.velocity_keyframes_index < len(assigned.velocity_keyframes):
@@ -347,26 +347,26 @@ def _draw_intersection_allowance(box, group, spec, actual_index):
     list_col.enabled = not applies_to_all
     row = list_col.row()
     row.template_list(
-        "OBJECT_UL_IntersectionAllowanceObjectsList", spec.key,
+        "SHOWER1_OBJECT_UL_IntersectionAllowanceObjectsList", spec.key,
         group, spec.objects_prop,
         group, spec.index_prop,
         rows=2,
     )
     buttons = row.column(align=True)
     add_op = buttons.operator(
-        "object.add_intersection_allowance_objects", icon="ADD", text="")
+        "s1_object.add_intersection_allowance_objects", icon="ADD", text="")
     add_op.group_index = actual_index
     add_op.allowance = spec.key
     remove = buttons.column(align=True)
     remove.enabled = 0 <= getattr(group, spec.index_prop) < len(collection)
     rm_op = remove.operator(
-        "object.remove_intersection_allowance_object", icon="REMOVE", text="")
+        "s1_object.remove_intersection_allowance_object", icon="REMOVE", text="")
     rm_op.group_index = actual_index
     rm_op.allowance = spec.key
     clear = buttons.column(align=True)
     clear.enabled = len(collection) > 0
     clear_op = clear.operator(
-        "object.clear_intersection_allowance_objects", icon="TRASH", text="")
+        "s1_object.clear_intersection_allowance_objects", icon="TRASH", text="")
     clear_op.group_index = actual_index
     clear_op.allowance = spec.key
 
@@ -468,7 +468,7 @@ def _draw_force_field_targets(layout, context, params, source, source_name):
     elif groups is None:
         # Drawn like the checkbox it stands in for: left-aligned, no emboss.
         row.alignment = "LEFT"
-        op = row.operator("scene.force_field_choose_groups",
+        op = row.operator("s1_scene.force_field_choose_groups",
                           text="Apply to All Groups", icon="CHECKBOX_HLT", emboss=False)
         op.source = source_name
     else:
@@ -477,12 +477,12 @@ def _draw_force_field_targets(layout, context, params, source, source_name):
         return
     list_row = layout.row()
     list_attr = "force_field_script_groups" if source == targets.SCRIPT else "groups"
-    list_row.template_list("SCENE_UL_ForceFieldGroups", f"ff_{source_name}",
+    list_row.template_list("SHOWER1_SCENE_UL_ForceFieldGroups", f"ff_{source_name}",
                            owner, list_attr, owner, index_attr, rows=2)
     col = list_row.column(align=True)
-    op = col.operator_menu_enum("scene.force_field_add_group", "group", text="", icon="ADD")
+    op = col.operator_menu_enum("s1_scene.force_field_add_group", "group", text="", icon="ADD")
     op.source = source_name
-    op = col.operator("scene.force_field_remove_group", text="", icon="REMOVE")
+    op = col.operator("s1_scene.force_field_remove_group", text="", icon="REMOVE")
     op.source = source_name
     if len(groups) == 0:
         layout.label(text="Choose at least one group", icon="ERROR")
@@ -550,8 +550,8 @@ def _draw_force_fields(layout, context, params):
     script_box.label(text="Script")
     row = script_box.row(align=True)
     row.prop(params, "force_field_script", text="")
-    row.operator("scene.force_field_new_script", text="", icon="ADD")
-    script_box.operator("scene.force_field_builtins", icon="HELP")
+    row.operator("s1_scene.force_field_new_script", text="", icon="ADD")
+    script_box.operator("s1_scene.force_field_builtins", icon="HELP")
     if params.force_field_script is not None:
         from ...models.force_field_targets import SCRIPT
 
@@ -559,7 +559,7 @@ def _draw_force_fields(layout, context, params):
     reason = check_unavailable_reason(context)
     check_row = script_box.row()
     check_row.enabled = reason == ""
-    check_row.operator("solver.force_field_check", icon="CHECKMARK")
+    check_row.operator("s1_solver.force_field_check", icon="CHECKMARK")
     text = params.force_field_script
     if reason:
         script_box.label(text=reason, icon="INFO")
@@ -571,18 +571,20 @@ def _draw_force_fields(layout, context, params):
         elif result is None:
             script_box.label(text="Not checked since the last edit", icon="INFO")
         elif result.get("ok"):
-            script_box.label(text=f"OK: {result.get('summary', '')}", icon="CHECKMARK")
+            script_box.label(text=iface_("OK: {summary}").format(summary=result.get('summary', '')), icon="CHECKMARK")
         else:
             line = result.get("line")
-            where = f"Line {line}: " if line else ""
-            script_box.label(text=f"{where}{result.get('error', '')}", icon="ERROR")
+            if line:
+                script_box.label(text=iface_("Line {line}: {error}").format(line=line, error=result.get('error', '')), icon="ERROR")
+            else:
+                script_box.label(text=result.get('error', ''), icon="ERROR")
 
     viz_box = box.box()
     viz_box.prop(params, "force_field_visualize")
     if params.force_field_visualize:
         viz_box.row().prop(params, "force_field_preview_resolution")
         pw, ph, pd = params.force_field_preview_resolution
-        viz_box.label(text=f"{pw * ph * pd} arrows at the current frame, drawing only",
+        viz_box.label(text=iface_("{count} arrows at the current frame, drawing only").format(count=pw * ph * pd),
                       icon="INFO")
 
 
@@ -637,7 +639,7 @@ def _draw_material_maps(param_box, group, actual_index):
     box.label(text="Spatial Material Maps", icon="GROUP_VERTEX")
     row = box.row()
     row.template_list(
-        "OBJECT_UL_MaterialMapsList",
+        "SHOWER1_OBJECT_UL_MaterialMapsList",
         "",
         group,
         "material_maps",
@@ -647,10 +649,10 @@ def _draw_material_maps(param_box, group, actual_index):
     )
     buttons = row.column(align=True)
     buttons.operator(
-        "object.ppf_add_material_map", text="", icon="ADD"
+        "s1_object.ppf_add_material_map", text="", icon="ADD"
     ).slot = actual_index
     buttons.operator(
-        "object.ppf_remove_material_map", text="", icon="REMOVE"
+        "s1_object.ppf_remove_material_map", text="", icon="REMOVE"
     ).slot = actual_index
     if group.object_type == "SOLID":
         box.label(
@@ -663,11 +665,14 @@ def _draw_material_maps(param_box, group, actual_index):
         detail.prop(selected, "source_type")
         detail.prop(selected, "source_name")
         detail.prop(selected, "target_value")
+        if group.object_type == "ROD":
+            box.label(text="Rod: static point weights only", icon="INFO")
+            return
         box.separator()
         box.label(text="The source above is the map at the start frame")
         sample_row = box.row()
         sample_row.template_list(
-            "OBJECT_UL_MaterialMapSamplesList",
+            "SHOWER1_OBJECT_UL_MaterialMapSamplesList",
             "",
             selected,
             "samples",
@@ -677,10 +682,10 @@ def _draw_material_maps(param_box, group, actual_index):
         )
         sample_buttons = sample_row.column(align=True)
         sample_buttons.operator(
-            "object.ppf_add_material_map_sample", text="", icon="ADD"
+            "s1_object.ppf_add_material_map_sample", text="", icon="ADD"
         ).slot = actual_index
         sample_buttons.operator(
-            "object.ppf_remove_material_map_sample", text="", icon="REMOVE"
+            "s1_object.ppf_remove_material_map_sample", text="", icon="REMOVE"
         ).slot = actual_index
         if 0 <= selected.samples_index < len(selected.samples):
             sample = selected.samples[selected.samples_index]
@@ -707,15 +712,15 @@ def _draw_collision_windows(param_box, group, actual_index):
 
     row = cw_box.row()
     row.template_list(
-        "OBJECT_UL_CollisionWindowsList", "",
+        "SHOWER1_OBJECT_UL_CollisionWindowsList", "",
         assigned, "collision_windows",
         assigned, "collision_windows_index",
         rows=2,
     )
     col = row.column(align=True)
-    add_op = col.operator("object.add_collision_window", icon="ADD", text="")
+    add_op = col.operator("s1_object.add_collision_window", icon="ADD", text="")
     add_op.group_index = actual_index
-    rm_op = col.operator("object.remove_collision_window", icon="REMOVE", text="")
+    rm_op = col.operator("s1_object.remove_collision_window", icon="REMOVE", text="")
     rm_op.group_index = actual_index
 
     if assigned.collision_windows and 0 <= assigned.collision_windows_index < len(assigned.collision_windows):
@@ -759,22 +764,22 @@ def _draw_static_ops(pin_box, group, actual_index):
 
     row = pin_box.row()
     row.template_list(
-        "OBJECT_UL_StaticOpsList", "",
+        "SHOWER1_OBJECT_UL_StaticOpsList", "",
         assigned, "static_ops",
         assigned, "static_ops_index",
         rows=3,
     )
     btn_col = row.column(align=True)
     add_op = btn_col.operator_menu_enum(
-        "object.add_static_op", "op_type", icon="ADD", text="",
+        "s1_object.add_static_op", "op_type", icon="ADD", text="",
     )
     add_op.group_index = actual_index
-    rm_op = btn_col.operator("object.remove_static_op", icon="REMOVE", text="")
+    rm_op = btn_col.operator("s1_object.remove_static_op", icon="REMOVE", text="")
     rm_op.group_index = actual_index
-    up_op = btn_col.operator("object.move_static_op", icon="TRIA_UP", text="")
+    up_op = btn_col.operator("s1_object.move_static_op", icon="TRIA_UP", text="")
     up_op.group_index = actual_index
     up_op.direction = -1
-    down_op = btn_col.operator("object.move_static_op", icon="TRIA_DOWN", text="")
+    down_op = btn_col.operator("s1_object.move_static_op", icon="TRIA_DOWN", text="")
     down_op.group_index = actual_index
     down_op.direction = 1
 
@@ -815,10 +820,10 @@ def _draw_pdrd_pins(pin_box, group, actual_index, context):
     col = pin_box.column()
     row = col.row()
     row.prop(group, "pin_vertex_group_items", text="")
-    add = row.operator("object.add_pin_vertex_group", icon="ADD", text="Add")
+    add = row.operator("s1_object.add_pin_vertex_group", icon="ADD", text="Add")
     add.group_index = actual_index
     create = row.operator(
-        "object.create_pin_vertex_group", icon="ADD", text="Create"
+        "s1_object.create_pin_vertex_group", icon="ADD", text="Create"
     )
     create.group_index = actual_index
 
@@ -828,26 +833,26 @@ def _draw_pdrd_pins(pin_box, group, actual_index, context):
     row = col.row(align=True)
     sub = row.row(align=True)
     sub.enabled = remove_enabled
-    rm = sub.operator("object.remove_pin_vertex_group", icon="REMOVE", text="Remove")
+    rm = sub.operator("s1_object.remove_pin_vertex_group", icon="REMOVE", text="Remove")
     rm.group_index = actual_index
     sub = row.row(align=True)
     sub.enabled = remove_enabled
     rn = sub.operator(
-        "object.rename_pin_vertex_group", icon="SORTALPHA", text="Rename"
+        "s1_object.rename_pin_vertex_group", icon="SORTALPHA", text="Rename"
     )
     rn.group_index = actual_index
 
     col.template_list(
-        "OBJECT_UL_PinVertexGroupsList", "",
+        "SHOWER1_OBJECT_UL_PinVertexGroupsList", "",
         group, "pin_vertex_groups",
         group, "pin_vertex_groups_index",
     )
     row = col.row(align=True)
     row.prop(group, "pin_overlay_size", text="Size")
-    up = row.operator("object.move_pin_vertex_group", icon="TRIA_UP", text="")
+    up = row.operator("s1_object.move_pin_vertex_group", icon="TRIA_UP", text="")
     up.group_index = actual_index
     up.direction = -1
-    dn = row.operator("object.move_pin_vertex_group", icon="TRIA_DOWN", text="")
+    dn = row.operator("s1_object.move_pin_vertex_group", icon="TRIA_DOWN", text="")
     dn.group_index = actual_index
     dn.direction = 1
 
@@ -858,14 +863,14 @@ def _draw_pdrd_pins(pin_box, group, actual_index, context):
 
     # Edit-mode Select/Deselect while the pin's own object is open in Edit Mode.
     _pin_obj_uuid = pin_item.object_uuid or ""
-    if (context.mode in ("EDIT_MESH", "EDIT_CURVE")
+    if (context.mode in ("EDIT_MESH", "EDIT_CURVE", "EDIT_CURVES")
             and context.edit_object is not None
             and _pin_obj_uuid
             and get_object_uuid(context.edit_object) == _pin_obj_uuid):
         srow = col.row(align=True)
-        s = srow.operator("object.select_pin_vertices", icon="RESTRICT_SELECT_OFF")
+        s = srow.operator("s1_object.select_pin_vertices", icon="RESTRICT_SELECT_OFF")
         s.group_index = actual_index
-        d = srow.operator("object.deselect_pin_vertices", icon="RESTRICT_SELECT_ON")
+        d = srow.operator("s1_object.deselect_pin_vertices", icon="RESTRICT_SELECT_ON")
         d.group_index = actual_index
 
     # A pin holds fixed; an optional release frame drops it mid-sim.
@@ -896,24 +901,24 @@ def _draw_pdrd_pins(pin_box, group, actual_index, context):
     col.separator()
     col.label(text="Motion steps (optional):")
     col.template_list(
-        "OBJECT_UL_PinOperationsList", "",
+        "SHOWER1_OBJECT_UL_PinOperationsList", "",
         pin_item, "operations",
         pin_item, "operations_index",
         rows=2,
     )
     row = col.row(align=True)
-    tr = row.operator("object.add_pin_operation", text="Translate", icon="ADD")
+    tr = row.operator("s1_object.add_pin_operation", text="Translate", icon="ADD")
     tr.group_index = actual_index
     tr.op_type = "MOVE_BY"
-    ro = row.operator("object.add_pin_operation", text="Rotate", icon="ADD")
+    ro = row.operator("s1_object.add_pin_operation", text="Rotate", icon="ADD")
     ro.group_index = actual_index
     ro.op_type = "SPIN"
-    rmop = row.operator("object.remove_pin_operation", text="Remove", icon="REMOVE")
+    rmop = row.operator("s1_object.remove_pin_operation", text="Remove", icon="REMOVE")
     rmop.group_index = actual_index
-    upop = row.operator("object.move_pin_operation", text="", icon="TRIA_UP")
+    upop = row.operator("s1_object.move_pin_operation", text="", icon="TRIA_UP")
     upop.group_index = actual_index
     upop.direction = -1
-    dnop = row.operator("object.move_pin_operation", text="", icon="TRIA_DOWN")
+    dnop = row.operator("s1_object.move_pin_operation", text="", icon="TRIA_DOWN")
     dnop.group_index = actual_index
     dnop.direction = 1
     if not pin_item.operations:
@@ -942,7 +947,7 @@ def _draw_pdrd_pins(pin_box, group, actual_index, context):
                 vrow = op_box.row(align=True)
                 vrow.prop(op, "spin_center_vertex")
                 pick = vrow.operator(
-                    "object.pick_vertex_center", icon="EYEDROPPER", text=""
+                    "s1_object.pick_vertex_center", icon="EYEDROPPER", text=""
                 )
                 pick.group_index = actual_index
                 pick.target = "spin"
@@ -1120,10 +1125,10 @@ def _draw_bend_reference(layout, group, actual_index):
     pick_row = ref_box.row(align=True)
     pick_row.enabled = assigned.bend_ref_enable
     pick_row.label(text=label, icon=icon)
-    op = pick_row.operator("object.pick_bend_reference", text="", icon="EYEDROPPER")
+    op = pick_row.operator("s1_object.pick_bend_reference", text="", icon="EYEDROPPER")
     op.group_index = actual_index
     op.object_uuid = assigned.uuid
-    clr = pick_row.operator("object.clear_bend_reference", text="", icon="X")
+    clr = pick_row.operator("s1_object.clear_bend_reference", text="", icon="X")
     clr.group_index = actual_index
     clr.object_uuid = assigned.uuid
 
@@ -1167,7 +1172,7 @@ class MAIN_PT_SceneConfiguration(Panel):
         return classic_visible(context) and cls.content_poll(context)
 
     bl_label = "Scene Configuration"
-    bl_idname = "SSH_PT_ObjectGroupsManager"
+    bl_idname = "S1_SSH_PT_ObjectGroupsManager"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = get_category_name()
@@ -1186,23 +1191,23 @@ class MAIN_PT_SceneConfiguration(Panel):
         if _profile_path_exists(params.scene_profile_path):
             profile_row.prop(params, "scene_profile_selection", text="Profile")
             profile_row.operator(
-                "scene.open_scene_profile", text="", icon="FILEBROWSER"
+                "s1_scene.open_scene_profile", text="", icon="FILEBROWSER"
             )
             profile_row.operator(
-                "scene.clear_scene_profile", text="", icon="X"
+                "s1_scene.clear_scene_profile", text="", icon="X"
             )
             profile_row.operator(
-                "scene.reload_scene_profile", text="", icon="FILE_REFRESH"
+                "s1_scene.reload_scene_profile", text="", icon="FILE_REFRESH"
             )
             profile_row.operator(
-                "scene.save_scene_profile", text="", icon="FILE_TICK"
+                "s1_scene.save_scene_profile", text="", icon="FILE_TICK"
             )
         else:
             profile_row.operator(
-                "scene.open_scene_profile", text="Open Profile", icon="FILEBROWSER"
+                "s1_scene.open_scene_profile", text="Open Profile", icon="FILEBROWSER"
             )
             profile_row.operator(
-                "scene.save_scene_profile", text="", icon="FILE_TICK"
+                "s1_scene.save_scene_profile", text="", icon="FILE_TICK"
             )
 
         # Always name the rate the solver will actually run at. The FPS field
@@ -1244,6 +1249,8 @@ class MAIN_PT_SceneConfiguration(Panel):
         layout.prop(params, "frame_count")
         layout.prop(params, "step_size")
         layout.prop(params, "min_newton_steps")
+        from ..escape_settings import draw_scene_penetration
+        draw_scene_penetration(layout, params)
         layout.prop(params, "air_density")
         layout.prop(params, "air_friction")
         layout.prop(params, "world_scaling")
@@ -1310,14 +1317,14 @@ class MAIN_PT_SceneConfiguration(Panel):
             row.label(text="Save Checkpoints", icon="KEYFRAME")
             if params.show_checkpoints:
                 cp_box.template_list(
-                    "SCENE_UL_SaveCheckpointFrames", "",
+                    "SHOWER1_SCENE_UL_SaveCheckpointFrames", "",
                     params, "save_checkpoint_frames",
                     params, "save_checkpoint_frames_index",
                     rows=3,
                 )
                 btn_row = cp_box.row(align=True)
                 btn_row.operator(
-                    "scene.add_save_checkpoint",
+                    "s1_scene.add_save_checkpoint",
                     text=iface_("Add Frame {frame}").format(frame=context.scene.frame_current),
                     icon="ADD",
                 )
@@ -1326,7 +1333,7 @@ class MAIN_PT_SceneConfiguration(Panel):
                     0 <= params.save_checkpoint_frames_index
                     < len(params.save_checkpoint_frames)
                 )
-                rm_row.operator("scene.remove_save_checkpoint", text="Remove", icon="REMOVE")
+                rm_row.operator("s1_scene.remove_save_checkpoint", text="Remove", icon="REMOVE")
 
         wind_box = layout.box()
         row = wind_box.row()
@@ -1369,19 +1376,19 @@ class MAIN_PT_SceneConfiguration(Panel):
             ic_box.label(text='解析墙/球不使用16层过滤或邻骨排除', icon='INFO')
             ic_box.label(text='按形状、接触参数、厚度和有效时段参与碰撞')
             ic_box.template_list(
-                "SCENE_UL_InvisibleCollidersList", "",
+                "SHOWER1_SCENE_UL_InvisibleCollidersList", "",
                 params, "invisible_colliders",
                 params, "invisible_colliders_index",
                 rows=2,
             )
             row = ic_box.row(align=True)
             row.operator_menu_enum(
-                "scene.add_invisible_collider", "collider_type",
+                "s1_scene.add_invisible_collider", "collider_type",
                 text="Add", icon="ADD",
             )
             rm_row = row.row()
             rm_row.enabled = 0 <= params.invisible_colliders_index < len(params.invisible_colliders)
-            rm_row.operator("scene.remove_invisible_collider", text="Remove", icon="REMOVE")
+            rm_row.operator("s1_scene.remove_invisible_collider", text="Remove", icon="REMOVE")
 
             ic_idx = params.invisible_colliders_index
             if 0 <= ic_idx < len(params.invisible_colliders):
@@ -1406,19 +1413,19 @@ class MAIN_PT_SceneConfiguration(Panel):
 
                 ic_box.separator()
                 ic_box.template_list(
-                    "SCENE_UL_ColliderKeyframesList", "",
+                    "SHOWER1_SCENE_UL_ColliderKeyframesList", "",
                     ic_item, "keyframes",
                     ic_item, "keyframes_index",
                     rows=2,
                 )
                 kf_row = ic_box.row(align=True)
-                kf_row.operator("scene.add_collider_keyframe", text="Add Keyframe", icon="ADD")
+                kf_row.operator("s1_scene.add_collider_keyframe", text="Add Keyframe", icon="ADD")
                 kf_rm = kf_row.row()
                 kf_rm.enabled = (
                     0 <= ic_item.keyframes_index < len(ic_item.keyframes)
                     and ic_item.keyframes_index > 0
                 )
-                kf_rm.operator("scene.remove_collider_keyframe", text="Remove", icon="REMOVE")
+                kf_rm.operator("s1_scene.remove_collider_keyframe", text="Remove", icon="REMOVE")
 
                 kf_idx = ic_item.keyframes_index
                 if 0 <= kf_idx < len(ic_item.keyframes):
@@ -1486,27 +1493,27 @@ def _bone_internal_group_uuids(scene):
     # Scene.objects resolves names by walking the scene. Index the names once
     # for this draw so every proxy membership check sees the same live objects.
     scene_object_names = {obj.name for obj in objects}
-    body_counts = Counter(uid for obj in objects if (uid := obj.get('_solver_uuid')))
+    body_counts = Counter(uid for obj in objects if (uid := obj.get('_s1_solver_uuid')))
     proxy_counts = Counter(
-        bone.ppf_bone_physics.proxy.as_pointer()
+        bone.s1_bone_physics.proxy.as_pointer()
         for arm in objects if arm.type == 'ARMATURE'
-        for bone in arm.data.bones if bone.ppf_bone_physics.proxy is not None)
+        for bone in arm.data.bones if bone.s1_bone_physics.proxy is not None)
     groups = {g.uuid: g for g in iterate_all_active_groups(scene)}
     for arm in objects:
         if arm.type != 'ARMATURE':
             continue
         for bone in arm.data.bones:
-            s = bone.ppf_bone_physics
+            s = bone.s1_bone_physics
             group = groups.get(s.group_uuid)
             proxy = s.proxy
             expected_type = 'SOLID' if s.physical_model == 'SOFT' else 'PDRD'
             if (s.enabled and group and group.object_type == expected_type and proxy
                     and proxy.name in scene_object_names
-                    and proxy.get('ppf_bone_proxy_owned')
-                    and proxy.get('_solver_uuid') == s.body_uuid
-                    and proxy.get('ppf_bone_uuid') == s.bone_uuid
-                    and proxy.get('ppf_armature_uuid') == arm.ppf_armature_uuid
-                    and s.body_uuid and s.bone_uuid and arm.ppf_armature_uuid
+                    and proxy.get('s1_bone_proxy_owned')
+                    and proxy.get('_s1_solver_uuid') == s.body_uuid
+                    and proxy.get('s1_bone_uuid') == s.bone_uuid
+                    and proxy.get('s1_armature_uuid') == arm.s1_armature_uuid
+                    and s.body_uuid and s.bone_uuid and arm.s1_armature_uuid
                     and body_counts[s.body_uuid] == 1
                     and proxy_counts[proxy.as_pointer()] == 1
                     and (proxy.parent is None or proxy.parent.type != 'ARMATURE' or proxy.parent == arm)
@@ -1515,6 +1522,59 @@ def _bone_internal_group_uuids(scene):
                     and group.assigned_objects[0].included):
                 result.add(group.uuid)
     return result
+
+
+_GROUPS_DRAW_CACHE: dict[str, object] = {"key": None, "ts": 0.0, "conflict": None, "internal": frozenset()}
+
+
+def _groups_panel_transform_active() -> bool:
+    """True while a modal pose/object transform is running (read-only check).
+
+    P5: the 0.25 s TTL rescan below walks every active group/assignment and
+    every bone of the rig. During an interactive transform Blender redraws
+    the N-panel on each mouse move, so a TTL expiry mid-drag stalls the
+    frame for the whole scan. The group membership cannot change while a
+    transform modal holds the window, so the last result stays valid and
+    is reused until the drag ends.
+    """
+    try:
+        from ...core import idle_guard
+        return bool(idle_guard.transform_active())
+    except Exception:
+        return False
+
+
+def _cached_groups_panel_scan(scene, context):
+    import time as _time
+    from ...core.uuid_registry import UUIDOwnershipError
+    ov = 0
+    if has_addon_data(scene):
+        try:
+            ov = int(get_addon_data(scene).state.overlay_version)
+        except Exception:
+            ov = 0
+    key = (scene.as_pointer(), len(bpy.data.objects), len(scene.objects), ov)
+    now = _time.monotonic()
+    playing = bool(getattr(getattr(context, "screen", None), "is_animation_playing", False))
+    if _GROUPS_DRAW_CACHE["key"] == key and (
+            playing or (now - _GROUPS_DRAW_CACHE["ts"]) < 0.25
+            or _groups_panel_transform_active()):
+        return _GROUPS_DRAW_CACHE["conflict"], _GROUPS_DRAW_CACHE["internal"]
+    conflict = None
+    from ._draw_identity import object_resolver
+    resolve = object_resolver()
+    try:
+        for group in iterate_all_active_groups(scene):
+            for assigned in group.assigned_objects:
+                resolve(assigned.uuid)
+    except UUIDOwnershipError:
+        conflict = (group.name, assigned.name)
+    internal = frozenset() if conflict is not None else frozenset(_bone_internal_group_uuids(scene))
+    _GROUPS_DRAW_CACHE["key"] = key
+    _GROUPS_DRAW_CACHE["ts"] = now
+    _GROUPS_DRAW_CACHE["conflict"] = conflict
+    _GROUPS_DRAW_CACHE["internal"] = internal
+    return conflict, internal
 
 
 class DYNAMICS_PT_Groups(Panel):
@@ -1528,7 +1588,7 @@ class DYNAMICS_PT_Groups(Panel):
         return True  # Preserve this legacy root's unconditional visibility.
 
     bl_label = "Dynamics Groups"
-    bl_idname = "DYNAMICS_PT_Groups"
+    bl_idname = "S1_DYNAMICS_PT_Groups"
     bl_order = 10
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -1539,25 +1599,20 @@ class DYNAMICS_PT_Groups(Panel):
 
         # Display uncertainty explicitly instead of feeding an unknown owner
         # to editable object fields, bake controls or downstream group draws.
-        from ...core.uuid_registry import get_object_by_uuid, UUIDOwnershipError
-        try:
-            for group in iterate_all_active_groups(context.scene):
-                for assigned in group.assigned_objects:
-                    get_object_by_uuid(assigned.uuid)
-        except UUIDOwnershipError:
+        conflict, internal_groups = _cached_groups_panel_scan(context.scene, context)
+        if conflict is not None:
             warning = layout.box()
             warning.alert = True
             warning.label(text="Object UUID conflict", icon="ERROR")
             warning.label(text="Group operations paused; identity unresolved.")
-            warning.label(text=f"{group.name}: {assigned.name}")
+            warning.label(text=f"{conflict[0]}: {conflict[1]}")
             warning.label(text="Resolve duplicate IDs before continuing.")
             return
 
         row = layout.row()
-        row.operator("object.create_group", icon="PLUS")
-        row.operator("object.delete_all_groups", icon="TRASH")
+        row.operator("s1_object.create_group", icon="PLUS")
+        row.operator("s1_object.delete_all_groups", icon="TRASH")
 
-        internal_groups = _bone_internal_group_uuids(context.scene)
         if internal_groups:
             layout.label(text=f'骨骼代理材质：{len(internal_groups)} 组（在骨骼物理中编辑）', icon='BONE_DATA')
         cards = [(number, slot, group)
@@ -1595,7 +1650,7 @@ class DYNAMICS_PT_Groups(Panel):
             row.label(text=group_label, icon=group_icon)
             if right_column is not None:
                 draw_move(row, context.scene, group, on_right, group.uuid in movable)
-            op = row.operator("object.duplicate_group", text="", icon="DUPLICATE")
+            op = row.operator("s1_object.duplicate_group", text="", icon="DUPLICATE")
             op.group_index = actual_index
 
             if group.show_group:
@@ -1615,7 +1670,7 @@ class DYNAMICS_PT_Groups(Panel):
                         row.prop(group, "color", text="")
                 box.prop(group, "sync_viewport_selection")
                 box.template_list(
-                    "OBJECT_UL_AssignedObjectsList",
+                    "SHOWER1_OBJECT_UL_AssignedObjectsList",
                     group.uuid,
                     group,
                     "assigned_objects",
@@ -1625,7 +1680,7 @@ class DYNAMICS_PT_Groups(Panel):
                 # First row: Add Selected + Remove Object
                 row = box.row()
                 add_op = row.operator(
-                    "object.add_objects_to_group",
+                    "s1_object.add_objects_to_group",
                     icon="ADD",
                 )
                 add_op.group_index = actual_index
@@ -1634,7 +1689,7 @@ class DYNAMICS_PT_Groups(Panel):
                     0 <= group.assigned_objects_index < len(group.assigned_objects)
                 )
                 remove_op = col.operator(
-                    "object.remove_object_from_group", icon="REMOVE"
+                    "s1_object.remove_object_from_group", icon="REMOVE"
                 )
                 remove_op.group_index = actual_index
 
@@ -1663,11 +1718,11 @@ class DYNAMICS_PT_Groups(Panel):
                         has_anim = _sel_obj is not None and has_mesh_cache(_sel_obj)
                     col = row.column()
                     col.enabled = has_anim and not _bake_active
-                    bake_op = col.operator("object.bake_animation", icon="ACTION")
+                    bake_op = col.operator("s1_object.bake_animation", icon="ACTION")
                     bake_op.group_index = actual_index
                     col = row.column()
                     col.enabled = has_anim and not _bake_active
-                    bake_frame_op = col.operator("object.bake_single_frame", icon="KEYFRAME")
+                    bake_frame_op = col.operator("s1_object.bake_single_frame", icon="KEYFRAME")
                     bake_frame_op.group_index = actual_index
 
                 # Capture Deformation row: only meaningful for STATIC
@@ -1723,14 +1778,14 @@ class DYNAMICS_PT_Groups(Panel):
                         and not _bake_active
                     )
                     cap_op = col.operator(
-                        "object.capture_static_deformation",
+                        "s1_object.capture_static_deformation",
                         icon="REC",
                     )
                     cap_op.group_index = actual_index
                     col = row.column()
                     col.enabled = _has_cache and not _capture_active
                     clr_op = col.operator(
-                        "object.clear_static_deformation",
+                        "s1_object.clear_static_deformation",
                         icon="X",
                     )
                     clr_op.group_index = actual_index
@@ -1778,7 +1833,7 @@ class DYNAMICS_PT_Groups(Panel):
 
                 # Third row: Delete Group button
                 row = box.row()
-                delete_op = row.operator("object.delete_group", icon="TRASH")
+                delete_op = row.operator("s1_object.delete_group", icon="TRASH")
                 delete_op.group_index = actual_index
 
                 pin_box = box.box()
@@ -1814,7 +1869,7 @@ class DYNAMICS_PT_Groups(Panel):
                     row = col.row()
                     row.prop(group, "pin_vertex_group_items", text="")
                     add_pin_op = row.operator(
-                        "object.add_pin_vertex_group",
+                        "s1_object.add_pin_vertex_group",
                         icon="ADD",
                         text="Add",
                     )
@@ -1828,26 +1883,26 @@ class DYNAMICS_PT_Groups(Panel):
                     sub = row.row()
                     sub.enabled = remove_enabled
                     remove_pin_op = sub.operator(
-                        "object.remove_pin_vertex_group",
+                        "s1_object.remove_pin_vertex_group",
                         icon="REMOVE",
                     )
                     remove_pin_op.group_index = actual_index
                     sub = row.row()
                     sub.enabled = remove_enabled
                     rename_pin_op = sub.operator(
-                        "object.rename_pin_vertex_group",
+                        "s1_object.rename_pin_vertex_group",
                         icon="SORTALPHA",
                         text="Rename",
                     )
                     rename_pin_op.group_index = actual_index
                     create_pin_op = row.operator(
-                        "object.create_pin_vertex_group",
+                        "s1_object.create_pin_vertex_group",
                         icon="ADD",
                         text="Create",
                     )
                     create_pin_op.group_index = actual_index
                     col.template_list(
-                        "OBJECT_UL_PinVertexGroupsList",
+                        "SHOWER1_OBJECT_UL_PinVertexGroupsList",
                         "",
                         group,
                         "pin_vertex_groups",
@@ -1860,11 +1915,11 @@ class DYNAMICS_PT_Groups(Panel):
                     row = col.row(align=True)
                     row.prop(group, "pin_overlay_size", text="Size")
                     up = row.operator(
-                        "object.move_pin_vertex_group", icon="TRIA_UP", text="")
+                        "s1_object.move_pin_vertex_group", icon="TRIA_UP", text="")
                     up.group_index = actual_index
                     up.direction = -1
                     down = row.operator(
-                        "object.move_pin_vertex_group", icon="TRIA_DOWN", text="")
+                        "s1_object.move_pin_vertex_group", icon="TRIA_DOWN", text="")
                     down.group_index = actual_index
                     down.direction = 1
                     # Resolve selected pin's object UUID for edit-mode gating.
@@ -1874,7 +1929,7 @@ class DYNAMICS_PT_Groups(Panel):
                     if 0 <= _pin_idx < len(group.pin_vertex_groups):
                         _pin_obj_uuid = group.pin_vertex_groups[_pin_idx].object_uuid or ""
                     _editing_pin_obj = False
-                    if context.mode in ("EDIT_MESH", "EDIT_CURVE") and context.edit_object:
+                    if context.mode in ("EDIT_MESH", "EDIT_CURVE", "EDIT_CURVES") and context.edit_object:
                         _editing_pin_obj = (
                             _pin_obj_uuid != ""
                             and get_object_uuid(context.edit_object) == _pin_obj_uuid
@@ -1882,9 +1937,9 @@ class DYNAMICS_PT_Groups(Panel):
                     if _editing_pin_obj or group.object_type == "MIXED":
                         row = col.row(align=True)
                         row.enabled = _editing_pin_obj
-                        sel_op = row.operator("object.select_pin_vertices", icon="RESTRICT_SELECT_OFF")
+                        sel_op = row.operator("s1_object.select_pin_vertices", icon="RESTRICT_SELECT_OFF")
                         sel_op.group_index = actual_index
-                        desel_op = row.operator("object.deselect_pin_vertices", icon="RESTRICT_SELECT_ON")
+                        desel_op = row.operator("s1_object.deselect_pin_vertices", icon="RESTRICT_SELECT_ON")
                         desel_op.group_index = actual_index
                         if group.object_type == "MIXED" and 0 <= _pin_idx < len(group.pin_vertex_groups):
                             item = group.pin_vertex_groups[_pin_idx]
@@ -1896,10 +1951,10 @@ class DYNAMICS_PT_Groups(Panel):
                             if item.mixed_follow_owner:
                                 continue
                         row = col.row(align=True)
-                        row.enabled = _editing_pin_obj
-                        mk_op = row.operator("object.make_pin_keyframe", icon="KEYFRAME")
+                        row.enabled = _editing_pin_obj and context.mode != "EDIT_CURVES"
+                        mk_op = row.operator("s1_object.make_pin_keyframe", icon="KEYFRAME")
                         mk_op.group_index = actual_index
-                        dk_op = row.operator("object.delete_pin_keyframes", icon="KEYFRAME_HLT")
+                        dk_op = row.operator("s1_object.delete_pin_keyframes", icon="KEYFRAME_HLT")
                         dk_op.group_index = actual_index
                     pin_idx = group.pin_vertex_groups_index
                     if 0 <= pin_idx < len(group.pin_vertex_groups):
@@ -1921,7 +1976,7 @@ class DYNAMICS_PT_Groups(Panel):
                                 pin_object_supports_capture as _pin_supports_cap,
                             )
                             from ...core.uuid_registry import (
-                                resolve_pin as _resolve_pin,
+                                resolve_pin_readonly as _resolve_pin,
                             )
                             try:
                                 _pin_obj = _resolve_pin(pin_item)
@@ -1929,10 +1984,17 @@ class DYNAMICS_PT_Groups(Panel):
                                 _pin_obj = None
                             _pin_can_capture = (
                                 _pin_obj is not None
-                                and _pin_obj.type == "MESH"
+                                and _pin_obj.type in ("MESH", "CURVES")
                                 and _pin_supports_cap(_pin_obj, pin_item)
                             )
-                            _pin_has_cache = _pin_has_cap(pin_item)
+                            if _pin_obj is not None and _pin_obj.type == "CURVES":
+                                from ...core.hair_curves import pin_is_weighted
+                                from ...core.pin_reference import decode_stored_pin_identifier
+                                _, hair_name = decode_stored_pin_identifier(pin_item.name)
+                                col.label(text="Hair Curves · Roots / Point Attributes", icon="CURVES_DATA")
+                                if pin_is_weighted(_pin_obj, hair_name):
+                                    col.label(text="Weighted Pin: Pull scales by point weight", icon="INFO")
+                            _pin_has_cache = _pin_has_cap(pin_item, readonly=True)
                             _pin_capture_active = _is_pin_capture_running()
                             row = col.row(align=True)
                             sub = row.column()
@@ -1941,7 +2003,7 @@ class DYNAMICS_PT_Groups(Panel):
                                 and not _pin_capture_active
                             )
                             cap_op = sub.operator(
-                                "object.capture_pin_deformation",
+                                "s1_object.capture_pin_deformation",
                                 icon="REC",
                             )
                             cap_op.group_index = actual_index
@@ -1951,13 +2013,13 @@ class DYNAMICS_PT_Groups(Panel):
                                 _pin_has_cache and not _pin_capture_active
                             )
                             clr_op = sub.operator(
-                                "object.clear_pin_deformation",
+                                "s1_object.clear_pin_deformation",
                                 icon="X",
                             )
                             clr_op.group_index = actual_index
                             clr_op.pin_index = pin_idx
                             if _pin_has_cache:
-                                n = _pin_cap_count(pin_item)
+                                n = _pin_cap_count(pin_item, readonly=True)
                                 col.label(
                                     text=iface_("Pin cache: {count} frame(s)").format(count=n),
                                     icon="FILE_CACHE",
@@ -2006,7 +2068,7 @@ class DYNAMICS_PT_Groups(Panel):
                                 pin_item, "track_rest_pose_deformation"
                             )
                             refresh_op = row.operator(
-                                "object.refresh_full_pin_state",
+                                "s1_object.refresh_full_pin_state",
                                 text="",
                                 icon="FILE_REFRESH",
                             )
@@ -2086,9 +2148,9 @@ class DYNAMICS_PT_Groups(Panel):
                         col.separator()
                         ops_row = col.row()
                         ops_row.label(text="Operations:")
-                        op = ops_row.operator("object.copy_pin_ops", text="", icon="COPYDOWN")
+                        op = ops_row.operator("s1_object.copy_pin_ops", text="", icon="COPYDOWN")
                         op.group_index = actual_index
-                        op = ops_row.operator("object.paste_pin_ops", text="", icon="PASTEDOWN")
+                        op = ops_row.operator("s1_object.paste_pin_ops", text="", icon="PASTEDOWN")
                         op.group_index = actual_index
                         # Pin operations profile
                         pin_prof_row = col.row(align=True)
@@ -2097,50 +2159,50 @@ class DYNAMICS_PT_Groups(Panel):
                                 group, "pin_profile_selection", text="Profile"
                             )
                             op = pin_prof_row.operator(
-                                "object.open_pin_profile", text="", icon="FILEBROWSER"
+                                "s1_object.open_pin_profile", text="", icon="FILEBROWSER"
                             )
                             op.group_index = actual_index
                             op = pin_prof_row.operator(
-                                "object.clear_pin_profile", text="", icon="X"
+                                "s1_object.clear_pin_profile", text="", icon="X"
                             )
                             op.group_index = actual_index
                             op = pin_prof_row.operator(
-                                "object.reload_pin_profile", text="", icon="FILE_REFRESH"
+                                "s1_object.reload_pin_profile", text="", icon="FILE_REFRESH"
                             )
                             op.group_index = actual_index
                             op = pin_prof_row.operator(
-                                "object.save_pin_profile", text="", icon="FILE_TICK"
+                                "s1_object.save_pin_profile", text="", icon="FILE_TICK"
                             )
                             op.group_index = actual_index
                         else:
                             op = pin_prof_row.operator(
-                                "object.open_pin_profile",
+                                "s1_object.open_pin_profile",
                                 text="Open Profile",
                                 icon="FILEBROWSER",
                             )
                             op.group_index = actual_index
                             op = pin_prof_row.operator(
-                                "object.save_pin_profile", text="", icon="FILE_TICK"
+                                "s1_object.save_pin_profile", text="", icon="FILE_TICK"
                             )
                             op.group_index = actual_index
                         col.template_list(
-                            "OBJECT_UL_PinOperationsList", "",
+                            "SHOWER1_OBJECT_UL_PinOperationsList", "",
                             pin_item, "operations",
                             pin_item, "operations_index",
                             rows=2,
                         )
                         row = col.row(align=True)
                         add_op = row.operator_menu_enum(
-                            "object.add_pin_operation", "op_type",
+                            "s1_object.add_pin_operation", "op_type",
                             text="Add", icon="ADD",
                         )
                         add_op.group_index = actual_index
-                        rm_op = row.operator("object.remove_pin_operation", text="Remove", icon="REMOVE")
+                        rm_op = row.operator("s1_object.remove_pin_operation", text="Remove", icon="REMOVE")
                         rm_op.group_index = actual_index
-                        up_op = row.operator("object.move_pin_operation", text="", icon="TRIA_UP")
+                        up_op = row.operator("s1_object.move_pin_operation", text="", icon="TRIA_UP")
                         up_op.group_index = actual_index
                         up_op.direction = -1
-                        dn_op = row.operator("object.move_pin_operation", text="", icon="TRIA_DOWN")
+                        dn_op = row.operator("s1_object.move_pin_operation", text="", icon="TRIA_DOWN")
                         dn_op.group_index = actual_index
                         dn_op.direction = 1
 
@@ -2160,7 +2222,7 @@ class DYNAMICS_PT_Groups(Panel):
                                 if op.spin_center_mode == "ABSOLUTE":
                                     op_box.prop(op, "spin_center")
                                     pick = op_box.operator(
-                                        "object.pick_center_from_selected",
+                                        "s1_object.pick_center_from_selected",
                                         icon="EYEDROPPER",
                                     )
                                     pick.group_index = actual_index
@@ -2172,7 +2234,7 @@ class DYNAMICS_PT_Groups(Panel):
                                     row = op_box.row(align=True)
                                     row.prop(op, "spin_center_vertex")
                                     pick = row.operator(
-                                        "object.pick_vertex_center",
+                                        "s1_object.pick_vertex_center",
                                         icon="EYEDROPPER",
                                         text="",
                                     )
@@ -2192,7 +2254,7 @@ class DYNAMICS_PT_Groups(Panel):
                                 if op.scale_center_mode == "ABSOLUTE":
                                     op_box.prop(op, "scale_center")
                                     pick = op_box.operator(
-                                        "object.pick_center_from_selected",
+                                        "s1_object.pick_center_from_selected",
                                         icon="EYEDROPPER",
                                     )
                                     pick.group_index = actual_index
@@ -2204,7 +2266,7 @@ class DYNAMICS_PT_Groups(Panel):
                                     row = op_box.row(align=True)
                                     row.prop(op, "scale_center_vertex")
                                     pick = row.operator(
-                                        "object.pick_vertex_center",
+                                        "s1_object.pick_vertex_center",
                                         icon="EYEDROPPER",
                                         text="",
                                     )
@@ -2263,9 +2325,9 @@ class DYNAMICS_PT_Groups(Panel):
                     icon_only=True,
                 )
                 row.label(text="Material Params", icon="MATERIAL")
-                op = row.operator("object.copy_material_params", text="", icon="COPYDOWN")
+                op = row.operator("s1_object.copy_material_params", text="", icon="COPYDOWN")
                 op.group_index = actual_index
-                op = row.operator("object.paste_material_params", text="", icon="PASTEDOWN")
+                op = row.operator("s1_object.paste_material_params", text="", icon="PASTEDOWN")
                 op.group_index = actual_index
                 # Bundled material presets, filtered by this group's Type.
                 # Shown only for types that have presets (SHELL/SOLID); other
@@ -2284,30 +2346,30 @@ class DYNAMICS_PT_Groups(Panel):
                         group, "material_profile_selection", text="Profile"
                     )
                     op = mat_profile_row.operator(
-                        "object.open_material_profile", text="", icon="FILEBROWSER"
+                        "s1_object.open_material_profile", text="", icon="FILEBROWSER"
                     )
                     op.group_index = actual_index
                     op = mat_profile_row.operator(
-                        "object.clear_material_profile", text="", icon="X"
+                        "s1_object.clear_material_profile", text="", icon="X"
                     )
                     op.group_index = actual_index
                     op = mat_profile_row.operator(
-                        "object.reload_material_profile", text="", icon="FILE_REFRESH"
+                        "s1_object.reload_material_profile", text="", icon="FILE_REFRESH"
                     )
                     op.group_index = actual_index
                     op = mat_profile_row.operator(
-                        "object.save_material_profile", text="", icon="FILE_TICK"
+                        "s1_object.save_material_profile", text="", icon="FILE_TICK"
                     )
                     op.group_index = actual_index
                 else:
                     op = mat_profile_row.operator(
-                        "object.open_material_profile",
+                        "s1_object.open_material_profile",
                         text="Open Profile",
                         icon="FILEBROWSER",
                     )
                     op.group_index = actual_index
                     op = mat_profile_row.operator(
-                        "object.save_material_profile", text="", icon="FILE_TICK"
+                        "s1_object.save_material_profile", text="", icon="FILE_TICK"
                     )
                     op.group_index = actual_index
                 if group.show_parameters:
@@ -2328,7 +2390,7 @@ class DYNAMICS_PT_Groups(Panel):
 
                         # Contact Gap Settings Box
                         contact_box = param_box.box()
-                        contact_box.prop(group, "use_group_bounding_box_diagonal")
+                        contact_box.prop(group, "contact_distance_mode")
                         if group.use_group_bounding_box_diagonal:
                             _material_prop(contact_box, group, "contact_gap_rat")
                             _material_prop(contact_box, group, "contact_offset_rat")
@@ -2373,7 +2435,7 @@ class DYNAMICS_PT_Groups(Panel):
 
                         # Contact Gap Settings Box
                         contact_box = param_box.box()
-                        contact_box.prop(group, "use_group_bounding_box_diagonal")
+                        contact_box.prop(group, "contact_distance_mode")
                         if group.use_group_bounding_box_diagonal:
                             _material_prop(contact_box, group, "contact_gap_rat")
                             _material_prop(contact_box, group, "contact_offset_rat")
@@ -2389,7 +2451,7 @@ class DYNAMICS_PT_Groups(Panel):
                             missing_uv = group_missing_uv_object(group)
                             if missing_uv is not None:
                                 param_box.label(
-                                    text=f"{missing_uv.name} has no UV map",
+                                    text=iface_("{name} has no UV map").format(name=missing_uv.name),
                                     icon="ERROR",
                                 )
                         row = param_box.row(align=True)
@@ -2499,7 +2561,7 @@ class DYNAMICS_PT_Groups(Panel):
                                 sub.prop(hinge_assigned, "pdrd_hinge_axis")
 
                         contact_box = param_box.box()
-                        contact_box.prop(group, "use_group_bounding_box_diagonal")
+                        contact_box.prop(group, "contact_distance_mode")
                         if group.use_group_bounding_box_diagonal:
                             _material_prop(contact_box, group, "contact_gap_rat")
                             _material_prop(contact_box, group, "contact_offset_rat")
@@ -2574,10 +2636,27 @@ class DYNAMICS_PT_Groups(Panel):
                         soft_box = param_box.box()
                         soft_box.prop(group, "enable_soft_constraint")
                         if group.enable_soft_constraint:
-                            soft_box.prop(group, "soft_constraint_stiffness")
+                            loki_selected = False
+                            if has_selection:
+                                from ...core.uuid_registry import resolve_assigned
+                                assigned = group.assigned_objects[group.assigned_objects_index]
+                                static_obj = resolve_assigned(assigned)
+                                if static_obj is not None and static_obj.type == "MESH":
+                                    loki_selected = assigned.static_soft_loki_mode
+                                    soft_box.prop(assigned, "static_soft_loki_mode")
+                                    soft_box.prop_search(
+                                        assigned, "static_soft_compliance_group",
+                                        static_obj, "vertex_groups",
+                                    )
+                                    if loki_selected:
+                                        soft_box.prop(assigned, "static_soft_surface_density")
+                                    elif assigned.static_soft_compliance_group:
+                                        soft_box.prop(assigned, "static_soft_area_weighted")
+                            if not loki_selected:
+                                soft_box.prop(group, "soft_constraint_stiffness")
 
                         contact_box = param_box.box()
-                        contact_box.prop(group, "use_group_bounding_box_diagonal")
+                        contact_box.prop(group, "contact_distance_mode")
                         if group.use_group_bounding_box_diagonal:
                             _material_prop(contact_box, group, "contact_gap_rat")
                             _material_prop(contact_box, group, "contact_offset_rat")
@@ -2596,13 +2675,45 @@ class DYNAMICS_PT_Groups(Panel):
                         ff_row = param_box.row()
                         ff_row.prop(group, "force_field_weight", icon="FORCE_FORCE")
 
+                    # Two-way fluid simulator binding (available to all types except SAND)
+                    if group.object_type != "SAND":
+                        fl_box = param_box.box()
+                        fl_row = fl_box.row(align=True)
+                        fl_row.prop_search(
+                            group, "fluid_sim", state, "fluid_sims",
+                            text="流体模拟器", icon="MOD_FLUIDSIM",
+                        )
+                        if group.fluid_sim:
+                            op_clr = fl_row.operator(
+                                "s1_object.group_clear_fluid_sim", text="", icon="X"
+                            )
+                            op_clr.group_index = actual_index
+                            if group.fluid_sim not in state.fluid_sims:
+                                warn = fl_box.row()
+                                warn.alert = True
+                                warn.label(
+                                    text=f"未找到流体模拟器 '{group.fluid_sim}'",
+                                    icon="ERROR",
+                                )
+                            elif group.object_type in ("ROD", "MIXED"):
+                                fl_box.prop(group, "fluid_strand_diameter")
+                                try:
+                                    from ...models.fluid_sim import compute_strand_summary
+                                    n_strands, bundled_mm = compute_strand_summary(
+                                        group.rod_density, group.fluid_strand_diameter
+                                    )
+                                    fl_box.label(
+                                        text=f"每根杆约含 {n_strands:.0f} 根细丝，等效束径 {bundled_mm:.2f} mm",
+                                        icon="INFO",
+                                    )
+                                except Exception:
+                                    pass
+
                     # The map list is drawn by the SOLID and SHELL branches
                     # above. A group whose type was changed afterwards keeps
                     # its rows, and they still reach the encoder, so they are
                     # drawn here too rather than becoming unreachable state.
-                    if group.object_type not in ("SOLID", "SHELL") and len(
-                        group.material_maps
-                    ):
+                    if group.object_type == "ROD" or (group.object_type not in ("SOLID", "SHELL") and len(group.material_maps)):
                         _draw_material_maps(param_box, group, actual_index)
 
 
@@ -2613,7 +2724,7 @@ class SNAPMERGE_PT_SnapAndMerge(Panel):
         return classic_visible(context) and cls.content_poll(context)
 
     bl_label = "Snap and Merge"
-    bl_idname = "SNAPMERGE_PT_SnapAndMerge"
+    bl_idname = "S1_SNAPMERGE_PT_SnapAndMerge"
     bl_order = 20
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -2631,24 +2742,26 @@ class SNAPMERGE_PT_SnapAndMerge(Panel):
         snap_box = layout.box()
         snap_box.label(text="Snap To Nearby Vertices")
 
-        # Object A dropdown
-        col = snap_box.column(align=True)
-        col.label(text="Object A (moves):")
-        row = col.row(align=True)
-        row.prop(get_addon_data(context.scene).state, "snap_object_a", text="")
-        op = row.operator("object.pick_snap_object", text="", icon="EYEDROPPER")
-        op.target = "A"
+        from ..state import snap_items_scope
+        with snap_items_scope(context):
+            # Object A dropdown
+            col = snap_box.column(align=True)
+            col.label(text="Object A (moves):")
+            row = col.row(align=True)
+            row.prop(get_addon_data(context.scene).state, "snap_object_a", text="")
+            op = row.operator("s1_object.pick_snap_object", text="", icon="EYEDROPPER")
+            op.target = "A"
 
-        # Object B dropdown
-        col.label(text="Object B (target):")
-        row = col.row(align=True)
-        row.prop(get_addon_data(context.scene).state, "snap_object_b", text="")
-        op = row.operator("object.pick_snap_object", text="", icon="EYEDROPPER")
-        op.target = "B"
+            # Object B dropdown
+            col.label(text="Object B (target):")
+            row = col.row(align=True)
+            row.prop(get_addon_data(context.scene).state, "snap_object_b", text="")
+            op = row.operator("s1_object.pick_snap_object", text="", icon="EYEDROPPER")
+            op.target = "B"
 
-        # Snap button
-        row = snap_box.row()
-        row.operator("object.snap_to_vertices", icon="SNAP_ON")
+            # Snap button
+            row = snap_box.row()
+            row.operator("s1_object.snap_to_vertices", icon="SNAP_ON")
 
         # Merge pairs and explicit snap-authored stitch anchors
         state = get_addon_data(context.scene).state
@@ -2657,7 +2770,7 @@ class SNAPMERGE_PT_SnapAndMerge(Panel):
             merge_box.label(text="Merge Pairs")
 
             merge_box.template_list(
-                "OBJECT_UL_MergePairsList",
+                "SHOWER1_OBJECT_UL_MergePairsList",
                 "",
                 state,
                 "merge_pairs",
@@ -2667,10 +2780,10 @@ class SNAPMERGE_PT_SnapAndMerge(Panel):
 
             row = merge_box.row()
             row.enabled = 0 <= state.merge_pairs_index < len(state.merge_pairs)
-            row.operator("object.resnap_merge_pair", icon="FILE_REFRESH")
+            row.operator("s1_object.resnap_merge_pair", icon="FILE_REFRESH")
             row = merge_box.row()
             row.enabled = 0 <= state.merge_pairs_index < len(state.merge_pairs)
-            row.operator("object.remove_merge_pair", icon="REMOVE")
+            row.operator("s1_object.remove_merge_pair", icon="REMOVE")
 
             # Every supported pair is a soft, mass-scaled stitch now, so the
             # stitch stiffness applies to all of them (shell-shell, rod-rod,
@@ -2709,7 +2822,7 @@ class UTILITY_PT_UtilityTools(Panel):
         return classic_visible(context) and cls.content_poll(context)
 
     bl_label = "Utility Tools"
-    bl_idname = "UTILITY_PT_UtilityTools"
+    bl_idname = "S1_UTILITY_PT_UtilityTools"
     bl_order = 30
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -2736,7 +2849,7 @@ class UTILITY_PT_UtilityTools(Panel):
         col = tri_box.column()
         col.enabled = context.mode == "OBJECT" and n_mesh > 0
         col.operator(
-            "object.symmetric_triangulate",
+            "s1_object.symmetric_triangulate",
             text="Symmetric Triangulate Selected",
             icon="MOD_TRIANGULATE",
         )
@@ -2755,7 +2868,7 @@ class VISUALIZATION_PT_Visualization(Panel):
         return classic_visible(context) and cls.content_poll(context)
 
     bl_label = "Visualization"
-    bl_idname = "VISUALIZATION_PT_Visualization"
+    bl_idname = "S1_VISUALIZATION_PT_Visualization"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = get_category_name()
@@ -2802,4 +2915,7 @@ def unregister():
         bpy.app.handlers.load_post.remove(_reset_pcg_tolerance_locks)
     _pcg_tolerance_unlocked.clear()
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

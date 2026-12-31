@@ -2,10 +2,16 @@
 use super::*;
 use ppf_cts_compute::Handle;
 
-const MAX_BYTES: usize = 64 << 20;
+// Host-side capture & sparse-Cholesky safety ceiling (still bounded by
+// `try_reserve_exact` OOM checks and overridable downward via
+// `PPF_BODY_FULL_NATIVE_BUDGET_BYTES`). Raised from 64 MiB to 512 MiB so
+// high-poly rigid-proxy characters (>20k vertices) are not artificially
+// evicted onto slow iterative PCG.
+const MAX_BYTES: usize = 512 << 20;
 const MAX_FILL: usize = 16_384;
 const MAX_UPDATES: usize = 131_072;
 const MAX_CHECKS: u32 = 2;
+const MAX_STABILIZED_CHECKS: u32 = 6;
 const MAX_BORROWS: u8 = 4;
 const FAILURE_COOLDOWN: u8 = 3;
 // Require a worst ratio at most one quarter on the original group scales.
@@ -325,10 +331,16 @@ impl MixedBodyPrecond {
         ) else {
             return Ok(None);
         };
+        if !faults_clear(device, joints)? {
+            return Ok(None);
+        }
         let Some(mut free) = reserve(free_count) else {
             return Ok(None);
         };
-        let Some(mut slots) = reserve(free_count * 6) else {
+        let Some(slot_count) = free_count.checked_mul(6) else {
+            return Ok(None);
+        };
+        let Some(mut slots) = reserve(slot_count) else {
             return Ok(None);
         };
         for (body, is_fixed) in fixed.into_iter().enumerate() {
@@ -339,9 +351,10 @@ impl MixedBodyPrecond {
         }
         let joints = match scratch.private.bind(device, joints) {
             Ok(value) => value,
-            Err(_) => return Ok(None),
+            Err(Fault::Alloc { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
-        let matrix = match body_block_capture::capture_flat_quiet(
+        let matrix = match body_block_capture::capture_flat_quiet_f64(
             device,
             op,
             reduction,
@@ -351,13 +364,24 @@ impl MixedBodyPrecond {
             Some(&mut scratch.capture),
         ) {
             Ok(matrix) => matrix,
-            Err(_) => return Ok(None),
+            Err(Fault::Platform {
+                call:
+                    "direct body projection"
+                    | "legacy reduced Schwarz frozen export"
+                    | "reduced Schwarz frozen joint export",
+                ..
+            })
+            | Err(Fault::Alloc { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
+        if !faults_clear(device, joints)? {
+            return Ok(None);
+        }
         let budget_cfg = full_body_factor::Budget {
             bytes: budget,
             fill_blocks: MAX_FILL,
         };
-        let factor = match full_body_factor::Factor::build_compact_flat(
+        let factor = match full_body_factor::Factor::build_compact_flat_f64_stabilized(
             free_count,
             &matrix.blocks,
             budget_cfg,
@@ -367,9 +391,20 @@ impl MixedBodyPrecond {
             Ok((factor, _hit)) => factor,
             Err(_) => return Ok(None),
         };
+        let Some(buf_len) = bodies.checked_mul(6) else {
+            return Ok(None);
+        };
+        let Some(mut rhs) = reserve::<[f64; 6]>(free.len()) else {
+            return Ok(None);
+        };
+        rhs.resize(free.len(), [0.0; 6]);
+        let Some(mut buf) = reserve::<f32>(buf_len) else {
+            return Ok(None);
+        };
+        buf.resize(buf_len, 0.0);
         Ok(Some(Self {
-            rhs: vec![[0.0; 6]; free.len()],
-            buf: vec![0.0; 6 * bodies],
+            rhs,
+            buf,
             free,
             factor,
         }))
@@ -560,6 +595,12 @@ pub(super) unsafe fn try_solve<D: Device>(
     ) else {
         refuse!("capture_budget")
     };
+    // Pure-body direct factorization is host-heavy. This is initialized once
+    // per calling thread, and never runs for CPU or mixed-body solve paths.
+    #[cfg(all(target_os = "windows", feature = "cuda", not(feature = "cpu")))]
+    if device.info().backend == "cuda" {
+        super::super::prefer_performance_core::activate_once();
+    }
     let Some(mut free) = reserve(free_count) else {
         refuse!("workspace_allocation")
     };
@@ -608,7 +649,7 @@ pub(super) unsafe fn try_solve<D: Device>(
                     let capture_started = std::time::Instant::now();
                     let matrix = {
                         let _phase = phase::start("pcg.full_body.capture");
-                        match body_block_capture::capture_flat_quiet(
+                        match body_block_capture::capture_flat_quiet_f64(
                             device, op, reduction, joints, &slots, plan, retain_capture.then_some(capture),
                         ) {
                             Ok(matrix) => matrix,
@@ -631,12 +672,12 @@ pub(super) unsafe fn try_solve<D: Device>(
                     let factor = {
                         let _phase = phase::start("pcg.full_body.factor");
                         let cache = symbolic.as_deref_mut().expect("checked symbolic");
-                        match full_body_factor::Factor::build_compact_flat(
+                        match full_body_factor::Factor::build_compact_flat_f64_stabilized(
                             free_count, &matrix.blocks, budget_cfg, MAX_UPDATES, cache,
                         ) {
                             Ok((factor, hit)) => {
                                 if trace {
-                                    eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit}");
+                                    eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit} stabilized={}", factor.stats.stabilized);
                                 }
                                 factor
                             }
@@ -650,7 +691,7 @@ pub(super) unsafe fn try_solve<D: Device>(
                     let capture_started = std::time::Instant::now();
                     let matrix = {
                         let _phase = phase::start("pcg.full_body.capture");
-                        match body_block_capture::capture_sparse_quiet(
+                        match body_block_capture::capture_sparse_quiet_f64(
                             device, op, reduction, joints, &slots, plan, retain_capture.then_some(capture),
                         ) {
                             Ok(matrix) => matrix,
@@ -673,16 +714,16 @@ pub(super) unsafe fn try_solve<D: Device>(
                     let factor = {
                         let _phase = phase::start("pcg.full_body.factor");
                         let built = if let Some(cache) = symbolic.as_deref_mut() {
-                            full_body_factor::Factor::build_compact(
+                            full_body_factor::Factor::build_compact_f64_stabilized(
                                 free_count, &matrix.blocks, budget_cfg, MAX_UPDATES, cache,
                             ).map(|(factor, hit)| {
                                 if trace {
-                                    eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit}");
+                                    eprintln!("PPF_BODY_FULL_FACTOR_COMPACT symbolic_hit={hit} stabilized={}", factor.stats.stabilized);
                                 }
                                 factor
                             })
                         } else {
-                            full_body_factor::Factor::build_compute_bounded(
+                            full_body_factor::Factor::build_compute_bounded_f64_stabilized(
                                 free_count, &matrix.blocks, budget_cfg, MAX_UPDATES,
                             )
                         };
@@ -726,6 +767,8 @@ pub(super) unsafe fn try_solve<D: Device>(
 
             let max_checks = if borrowed.is_some() && !refine_borrowed {
                 1
+            } else if factor.stats.stabilized {
+                MAX_STABILIZED_CHECKS
             } else {
                 MAX_CHECKS
             };
@@ -945,13 +988,15 @@ pub(super) unsafe fn try_solve<D: Device>(
         return Ok(None);
     };
     if let (Some((state, domain)), Some(factor)) = (reuse, fresh) {
-        state.entry = Some(Cached {
-            domain,
-            budget,
-            free,
-            borrows: 0,
-            factor,
-        });
+        if !factor.stats.stabilized {
+            state.entry = Some(Cached {
+                domain,
+                budget,
+                free,
+                borrows: 0,
+                factor,
+            });
+        }
     }
     Ok(Some(accepted))
 }

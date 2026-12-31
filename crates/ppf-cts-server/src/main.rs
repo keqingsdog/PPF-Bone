@@ -67,6 +67,11 @@ struct Args {
     /// `SERVER_READY`; default is `progress.log` relative to CWD.
     #[arg(long, default_value = "progress.log")]
     progress_file: PathBuf,
+
+    /// Active monitor poll interval in milliseconds (minimum 10). Overrides
+    /// `PPF_CTS_MONITOR_INTERVAL_MS` and the default 50 ms active cadence.
+    #[arg(long)]
+    monitor_interval_ms: Option<u64>,
 }
 
 /// Append a single line to the progress file. Best-effort: a write
@@ -129,6 +134,13 @@ async fn main() -> anyhow::Result<()> {
     // `<repo_root>/target/release/ppf-cts-server`, so its parent chain
     // points at the right tree.
     let mut config = EngineConfig::default();
+    if let Some(ms) = args.monitor_interval_ms {
+        config.monitor_interval_ms = ms.max(10);
+    } else if let Ok(raw) = std::env::var("PPF_CTS_MONITOR_INTERVAL_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            config.monitor_interval_ms = ms.max(10);
+        }
+    }
     // Populate `hardware` with a real probe. Without this, only the backend is
     // known and the addon's "Remote Hardware" panel has nothing to show.
     config.hardware = ppf_cts_server::hardware::probe();

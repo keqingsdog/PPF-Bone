@@ -150,7 +150,10 @@ def main():
 
     # Submitted in sorted order and READ BACK in that same order (zip over the
     # sorted list, not as_completed), so every list below is the serial walk's.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=pool_width()) as pool:
+    # Rendering is Python parsing work. Dedicated interpreters use the
+    # requested CPU slots without serializing the type scans on the GIL.
+    # The sorted future consumption below keeps the native ABI order.
+    with concurrent.futures.ProcessPoolExecutor(max_workers=pool_width()) as pool:
         futures = [pool.submit(render_one, root, gen, kernelgen, rel) for rel in kernels]
         for rel, future in zip(kernels, futures):
             try:

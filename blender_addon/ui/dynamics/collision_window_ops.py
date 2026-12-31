@@ -23,7 +23,7 @@ def _get_selected_assigned(group):
 class OBJECT_OT_AddCollisionWindow(Operator):
     """Add a collision active window"""
 
-    bl_idname = "object.add_collision_window"
+    bl_idname = "s1_object.add_collision_window"
     bl_label = "Add"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -64,7 +64,7 @@ class OBJECT_OT_AddCollisionWindow(Operator):
 class OBJECT_OT_RemoveCollisionWindow(Operator):
     """Remove the selected collision window"""
 
-    bl_idname = "object.remove_collision_window"
+    bl_idname = "s1_object.remove_collision_window"
     bl_label = "Remove"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -105,4 +105,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

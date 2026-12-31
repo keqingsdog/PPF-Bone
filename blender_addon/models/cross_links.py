@@ -84,15 +84,24 @@ def register():
     _ppf_i18n.register_class(PPF_CrossLink)
     _ppf_i18n.register_class(PPF_CrossLinkDraft)
     _ppf_i18n.register_class(PPF_CrossLinkActual)
-    bpy.types.Object.ppf_cross_link_actual = PointerProperty(type=PPF_CrossLinkActual)
-    bpy.types.Object.ppf_cross_links = CollectionProperty(type=PPF_CrossLink)
-    bpy.types.Object.ppf_cross_link_draft = PointerProperty(type=PPF_CrossLinkDraft)
+    bpy.types.Object.s1_cross_link_actual = PointerProperty(type=PPF_CrossLinkActual)
+    bpy.types.Object.s1_cross_links = CollectionProperty(type=PPF_CrossLink)
+    bpy.types.Object.s1_cross_link_draft = PointerProperty(type=PPF_CrossLinkDraft)
 
 
 def unregister():
-    del bpy.types.Object.ppf_cross_link_actual
-    bpy.utils.unregister_class(PPF_CrossLinkActual)
-    del bpy.types.Object.ppf_cross_link_draft
-    del bpy.types.Object.ppf_cross_links
-    bpy.utils.unregister_class(PPF_CrossLinkDraft)
-    bpy.utils.unregister_class(PPF_CrossLink)
+    del bpy.types.Object.s1_cross_link_actual
+    try:
+        bpy.utils.unregister_class(PPF_CrossLinkActual)
+    except RuntimeError:
+        pass
+    del bpy.types.Object.s1_cross_link_draft
+    del bpy.types.Object.s1_cross_links
+    try:
+        bpy.utils.unregister_class(PPF_CrossLinkDraft)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(PPF_CrossLink)
+    except RuntimeError:
+        pass

@@ -100,6 +100,7 @@ pub unsafe fn control_boundary<D:Device>(device:&mut D,data:&crate::data::DataSe
         let _=writeln!(std::io::stderr().lock(),"root-control-binding: time={:.17} body={} mode={:?} pose_binding={:?}",(*param).time,body,mode,policy);
     }
     roots.transaction.as_mut().unwrap().apply_controls(&actual,32.0*f64::from(f32::EPSILON)*scale,1e-4).map_err(fault)?;
+    roots.clear_sticky_ceiling();
     for record in &mut roots.records {record.enabled=u32::from(roots.transaction.as_ref().unwrap().active_indices().contains(&record.body));}
     if !roots.records.is_empty(){roots.targets.write(device,0,&roots.records)?;}
     for (body,mode,velocity,hash) in history {
@@ -288,8 +289,36 @@ unsafe fn sweep_curve_chords<D:Device>(device:&mut D,data:&crate::data::DataSet,
         if !(*param).disable_contact {
             let contact=state.contact.as_mut().ok_or_else(||super::scene::Fatal::invariant("ROOT_MOTION_NATIVE_CAPABILITY: curve contact layer absent"))?;
             contact.refresh_leaves(device,data,shadow,x0,x1,1.0,windows)?;
-            let filter=contact.line_search(device,data,shadow,&curve_param,x0,x1,windows)?;
+            let capture = state.escape.cut_capture(
+                state.rigid.n_cloth, data.constraint.mesh.vertex.size != 0,
+            );
+            let filter=contact.line_search_with_cuts(device,data,shadow,&curve_param,x0,x1,windows,capture)?;
             if filter.overlapping_start().is_some() || filter.time_of_impact()<1.0 {
+                if state.escape.local.enabled && filter.overlapping_start().is_none() {
+                    if let Some(query)=contact.curve_reject_query(device,filter.time_of_impact())? {
+                        state.escape.local.curve_witness=super::escape_witness::primitive(
+                            device,contact,capture,data,&curve_param,x0,x1,shadow,windows,query,filter.time_of_impact())?;
+                    }
+                }
+                if state.escape.rigid_enabled() && (data.constraint.mesh.vertex.size==0
+                    || (capture==super::contact::CutCapture::Primitive && filter.overlapping_start().is_none())) {
+                    state.escape.candidate=None;
+                    // Standalone point-edge sweeps store an edge slot in the
+                    // second field. Only decode vertex/vertex records here.
+                    if let Some(hit)=filter.overlapping_start().filter(|hit|
+                        matches!(hit.kind,"point-triangle"|"point-point"|"edge-edge")) {
+                        if let (Some(a),Some(b))=(vp.get(hit.elements.0 as usize),vp.get(hit.elements.1 as usize)) {
+                            if let (Some(a),Some(b))=(a.pdrd_body_index.checked_sub(1),b.pdrd_body_index.checked_sub(1)) {
+                                state.escape.observe((a,b),"curve_overlap",filter.time_of_impact());
+                            }
+                        }
+                    } else if let Some(pair)=super::escape_witness::rigid_limit(
+                        device,contact,data,&curve_param,x0,x1,shadow,windows,
+                        filter.time_of_impact(),capture,&vp)? {
+                        let cause=if capture!=super::contact::CutCapture::Disabled {"curve_native"} else {"curve_replay"};
+                        state.escape.observe(pair,cause,filter.time_of_impact());
+                    }
+                }
                 if curve_reject_probe_enabled() {
                     let overlap = filter.overlapping_start();
                     // A collider sweep reuses these record types with a separate
@@ -378,6 +407,555 @@ impl Roots {
         let args=super::kernels::RootControlledRetractArgs{targets:self.targets.handle(),state,dtheta,running,bodies:self.spans.len() as u32,fraction,count:self.records.len() as u32,seam_arena_count:0};
         device.launch("roots.controlled_retract",&args,self.records.len() as u32)?;Ok(())
     }
+
+    /// Build a rigidify target equal to `eval_x` on every non-root vertex and
+    /// `anchor + c + R_running * rest_centered` on every enabled controlled root
+    /// body, matching `pdrd_rigidify_centroid_row` + `pdrd_rigidify_write_row`.
+    /// Returns the saved `(body, R_running)` pairs for all enabled roots.
+    pub(super) unsafe fn build_controlled_rigid_target<D: Device>(
+        &self,
+        device: &mut D,
+        data: &crate::data::DataSet,
+        eval_x: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+        running_rotation: &Buffer<f32>,
+        rigid_target: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+    ) -> Result<Vec<(u32, [f32; 9])>, Fault> {
+        let mut saved = Vec::new();
+        let active_roots: Vec<u32> = self
+            .records
+            .iter()
+            .filter(|r| r.enabled == 1)
+            .map(|r| r.body)
+            .collect();
+        if active_roots.is_empty() {
+            return Ok(saved);
+        }
+        eval_x.download(device)?;
+        let mut out = eval_x.host().to_vec();
+        let list = super::scene::slice(&data.pdrd_vert_list);
+        let rest = super::scene::slice(&data.pdrd_rest_centered);
+        for body in active_roots {
+            let mut rot = [0.0f32; 9];
+            running_rotation.read(device, 9 * body as usize, &mut rot)?;
+            saved.push((body, rot));
+            let (start, count) = self.spans[body as usize];
+            if count == 0 {
+                continue;
+            }
+            let s = start as usize;
+            let e = s + count as usize;
+            let v0 = list[s] as usize;
+            let anchor = [out[3 * v0], out[3 * v0 + 1], out[3 * v0 + 2]];
+            let mut sum = [0.0f32; 3];
+            for j in s..e {
+                let v = list[j] as usize;
+                sum[0] += out[3 * v] - anchor[0];
+                sum[1] += out[3 * v + 1] - anchor[1];
+                sum[2] += out[3 * v + 2] - anchor[2];
+            }
+            let inv = 1.0f32 / (count as f32);
+            let c = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            for j in s..e {
+                let v = list[j] as usize;
+                let y = rest[j];
+                let ry0 = rot[0] * y[0] + rot[3] * y[1] + rot[6] * y[2];
+                let ry1 = rot[1] * y[0] + rot[4] * y[1] + rot[7] * y[2];
+                let ry2 = rot[2] * y[0] + rot[5] * y[1] + rot[8] * y[2];
+                out[3 * v] = anchor[0] + (c[0] + ry0);
+                out[3 * v + 1] = anchor[1] + (c[1] + ry1);
+                out[3 * v + 2] = anchor[2] + (c[2] + ry2);
+            }
+        }
+        rigid_target.seed(device, &out)?;
+        Ok(saved)
+    }
+
+    /// On `final_step`, build a rigidify target equal to `eval_x` on every
+    /// non-root vertex and equal to the exact authored `attempt.target` pose
+    /// `center + R_target * rest_centered` on every active controlled root.
+    /// Returns `(prior_rotations, target_rotations)` for all enabled roots.
+    pub(super) unsafe fn build_controlled_endpoint_target<D: Device>(
+        &self,
+        device: &mut D,
+        data: &crate::data::DataSet,
+        attempt: &Attempt,
+        eval_x: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+        running_rotation: &Buffer<f32>,
+        rigid_target: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+    ) -> Result<(Vec<(u32, [f32; 9])>, Vec<(u32, [f32; 9])>), Fault> {
+        let mut prior = Vec::new();
+        let mut target_rots = Vec::new();
+        if attempt.body_indices.is_empty() || attempt.body_indices.len() != attempt.target.len() {
+            return Ok((prior, target_rots));
+        }
+        eval_x.download(device)?;
+        let mut out = eval_x.host().to_vec();
+        let list = super::scene::slice(&data.pdrd_vert_list);
+        let rest = super::scene::slice(&data.pdrd_rest_centered);
+        for (&body, &pose) in attempt.body_indices.iter().zip(&attempt.target) {
+            let Some(rec) = self.records.iter().find(|r| r.body == body && r.enabled == 1) else {
+                continue;
+            };
+            let mut prev_rot = [0.0f32; 9];
+            running_rotation.read(device, 9 * body as usize, &mut prev_rot)?;
+            prior.push((body, prev_rot));
+            target_rots.push((body, rec.rotation));
+            let (start, count) = self.spans[body as usize];
+            if count == 0 {
+                continue;
+            }
+            let s = start as usize;
+            let e = s + count as usize;
+            for j in s..e {
+                let v = list[j] as usize;
+                let rotated = crate::joint_root_motion_wire::rotate_world(
+                    pose.rotation_world_wxyz,
+                    std::array::from_fn(|a| f64::from(rest[j][a])),
+                );
+                for a in 0..3 {
+                    out[3 * v + a] = (pose.center_world_m[a] + rotated[a]) as f32;
+                }
+            }
+        }
+        if !prior.is_empty() {
+            rigid_target.seed(device, &out)?;
+        }
+        Ok((prior, target_rots))
+    }
+
+    /// Build a rigidify target equal to `eval_x` everywhere except for one
+    /// active controlled root body moved to its exact authored `pose`.
+    pub(super) unsafe fn build_single_controlled_endpoint_target<D: Device>(
+        &self,
+        device: &mut D,
+        data: &crate::data::DataSet,
+        body: u32,
+        pose: RootPose,
+        eval_x: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+        rigid_target: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+    ) -> Result<Option<[f32; 9]>, Fault> {
+        let Some(rec) = self.records.iter().find(|r| r.body == body && r.enabled == 1) else {
+            return Ok(None);
+        };
+        let (start, count) = self.spans[body as usize];
+        if count == 0 {
+            return Ok(None);
+        }
+        eval_x.download(device)?;
+        let mut out = eval_x.host().to_vec();
+        let list = super::scene::slice(&data.pdrd_vert_list);
+        let rest = super::scene::slice(&data.pdrd_rest_centered);
+        let s = start as usize;
+        let e = s + count as usize;
+        let mut moved = false;
+        for j in s..e {
+            let v = list[j] as usize;
+            let rotated = crate::joint_root_motion_wire::rotate_world(
+                pose.rotation_world_wxyz,
+                std::array::from_fn(|a| f64::from(rest[j][a])),
+            );
+            for a in 0..3 {
+                let target_val = (pose.center_world_m[a] + rotated[a]) as f32;
+                if out[3 * v + a].to_bits() != target_val.to_bits() {
+                    out[3 * v + a] = target_val;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            return Ok(None);
+        }
+        rigid_target.seed(device, &out)?;
+        Ok(Some(rec.rotation))
+    }
+
+    /// Build a full-scene candidate equal to `eval_x` everywhere except on one
+    /// blocked controlled root and its spatially nearby free PDRD bodies
+    /// (AABB within `pad_m`), advancing both together along the remaining
+    /// coupled Newton step `-(1 - toi) * toi_recale * dx` so a distant fast
+    /// body cannot clip their coupled step below 0.5 f32 ULP.
+    pub(super) unsafe fn build_local_coupled_root_target<D: Device>(
+        &self,
+        device: &mut D,
+        data: &crate::data::DataSet,
+        blocked_body: u32,
+        dx_host: &[f32],
+        remaining_scale: f32,
+        pad_m: f32,
+        eval_x: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+        rigid_target: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+    ) -> Result<bool, Fault> {
+        if !remaining_scale.is_finite() || remaining_scale <= 0.0 {
+            return Ok(false);
+        }
+        let (r_start, r_count) = match self.spans.get(blocked_body as usize).copied() {
+            Some(span) if span.1 > 0 => span,
+            _ => return Ok(false),
+        };
+        eval_x.download(device)?;
+        let cur = eval_x.host();
+        if dx_host.len() != cur.len() {
+            return Ok(false);
+        }
+        let list = super::scene::slice(&data.pdrd_vert_list);
+        let body_props = super::scene::slice(&data.prop.pdrd_body);
+        let vertex_props = super::scene::slice(&data.prop.vertex);
+        let rs = r_start as usize;
+        let re = rs + r_count as usize;
+        let mut r_lo = [f32::INFINITY; 3];
+        let mut r_hi = [f32::NEG_INFINITY; 3];
+        for j in rs..re {
+            let v = list[j] as usize;
+            for a in 0..3 {
+                let p = cur[3 * v + a];
+                r_lo[a] = r_lo[a].min(p);
+                r_hi[a] = r_hi[a].max(p);
+            }
+        }
+        for a in 0..3 {
+            r_lo[a] -= pad_m;
+            r_hi[a] += pad_m;
+        }
+        let mut out = cur.to_vec();
+        let mut moved = false;
+        let mut apply_body = |b: u32| {
+            let (s, c) = self.spans[b as usize];
+            if c == 0 {
+                return;
+            }
+            let s = s as usize;
+            let e = s + c as usize;
+            for j in s..e {
+                let v = list[j] as usize;
+                for a in 0..3 {
+                    let d = dx_host[3 * v + a];
+                    if !d.is_finite() {
+                        continue;
+                    }
+                    let next = cur[3 * v + a] - remaining_scale * d;
+                    if next.is_finite() && next.to_bits() != out[3 * v + a].to_bits() {
+                        out[3 * v + a] = next;
+                        moved = true;
+                    }
+                }
+            }
+        };
+        apply_body(blocked_body);
+        for (b_idx, &(s, c)) in self.spans.iter().enumerate() {
+            let b = b_idx as u32;
+            if c == 0 || b == blocked_body {
+                continue;
+            }
+            if self.records.iter().any(|r| r.body == b && r.enabled == 1) {
+                continue;
+            }
+            if !body_props.get(b_idx).is_some_and(|p| p.joint_mode == 0) {
+                continue;
+            }
+            let s = s as usize;
+            let e = s + c as usize;
+            let mut b_lo = [f32::INFINITY; 3];
+            let mut b_hi = [f32::NEG_INFINITY; 3];
+            let mut has_pin = false;
+            for j in s..e {
+                let v = list[j] as usize;
+                if vertex_props.get(v).is_some_and(|vp| vp.fix_index > 0 || vp.pull_index > 0) {
+                    has_pin = true;
+                    break;
+                }
+                for a in 0..3 {
+                    let p = cur[3 * v + a];
+                    b_lo[a] = b_lo[a].min(p);
+                    b_hi[a] = b_hi[a].max(p);
+                }
+            }
+            if has_pin {
+                continue;
+            }
+            if b_lo[0] <= r_hi[0] && r_lo[0] <= b_hi[0]
+                && b_lo[1] <= r_hi[1] && r_lo[1] <= b_hi[1]
+                && b_lo[2] <= r_hi[2] && r_lo[2] <= b_hi[2]
+            {
+                apply_body(b);
+            }
+        }
+        if !moved {
+            return Ok(false);
+        }
+        rigid_target.seed(device, &out)?;
+        Ok(true)
+    }
+
+    /// Build a full-scene candidate that moves one blocked controlled root to
+    /// its exact authored `pose` and rigidly co-moves a tight BFS cluster of
+    /// immediately adjacent free PDRD bodies by the root's exact rigid delta
+    /// `(R_delta, c_tgt - R_delta * c_cur)` plus an optional micro gap-opening
+    /// translation along the root's local displacement direction so f32
+    /// rounding cannot close a sub-ULP contact gap. Every candidate is still
+    /// gated by full-scene CCD and certified rounded acceptance.
+    pub(super) unsafe fn build_local_carry_root_target<D: Device>(
+        &self,
+        device: &mut D,
+        data: &crate::data::DataSet,
+        blocked_body: u32,
+        pose: RootPose,
+        pad_m: f32,
+        max_hops: usize,
+        open_ulps: f64,
+        eval_x: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+        rigid_target: &mut ppf_cts_compute::ReadbackBuffer<f32>,
+    ) -> Result<Option<[f32; 9]>, Fault> {
+        const MAX_CARRY_DISP_M: f64 = 0.01;
+        const MAX_CARRY_BODIES: usize = 16;
+        let Some(rec) = self.records.iter().find(|r| r.body == blocked_body && r.enabled == 1) else {
+            return Ok(None);
+        };
+        let (r_start, r_count) = match self.spans.get(blocked_body as usize).copied() {
+            Some(span) if span.1 > 0 => span,
+            _ => return Ok(None),
+        };
+        if !pad_m.is_finite() || pad_m < 0.0 || max_hops == 0 {
+            return Ok(None);
+        }
+        eval_x.download(device)?;
+        let cur = eval_x.host();
+        let list = super::scene::slice(&data.pdrd_vert_list);
+        let rest = super::scene::slice(&data.pdrd_rest_centered);
+        let body_props = super::scene::slice(&data.prop.pdrd_body);
+        let vertex_props = super::scene::slice(&data.prop.vertex);
+        let geometry_rest = root_geometry::rest_vectors(rest);
+        let Ok(geometry) = root_geometry::fit_body(
+            cur,
+            &geometry_rest,
+            list,
+            blocked_body,
+            r_start,
+            r_count,
+            1.0,
+            |v| vertex_props.get(v as usize).map(|p| p.pdrd_body_index),
+        ) else {
+            return Ok(None);
+        };
+        let c_cur = nalgebra::Vector3::from(geometry.center);
+        let c_tgt = nalgebra::Vector3::from(pose.center_world_m);
+        if !c_cur.iter().all(|v| v.is_finite()) || !c_tgt.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        let q_cur_raw = nalgebra::Quaternion::new(
+            geometry.quaternion[0],
+            geometry.quaternion[1],
+            geometry.quaternion[2],
+            geometry.quaternion[3],
+        );
+        let q_tgt_raw = nalgebra::Quaternion::new(
+            pose.rotation_world_wxyz[0],
+            pose.rotation_world_wxyz[1],
+            pose.rotation_world_wxyz[2],
+            pose.rotation_world_wxyz[3],
+        );
+        let Some(q_cur) = nalgebra::UnitQuaternion::try_new(q_cur_raw, 1e-12) else {
+            return Ok(None);
+        };
+        let Some(q_tgt) = nalgebra::UnitQuaternion::try_new(q_tgt_raw, 1e-12) else {
+            return Ok(None);
+        };
+        let r_delta = (q_tgt * q_cur.inverse()).to_rotation_matrix().into_inner();
+        if !r_delta.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+
+        let rs = r_start as usize;
+        let re = rs + r_count as usize;
+        let mut r_lo = [f32::INFINITY; 3];
+        let mut r_hi = [f32::NEG_INFINITY; 3];
+        let mut delta_max = 0.0_f64;
+        let mut world_scale = 1.0_f64;
+        let mut mean_disp = nalgebra::Vector3::zeros();
+        let mut max_disp_vec = nalgebra::Vector3::zeros();
+        let mut out = cur.to_vec();
+        let mut root_moved = false;
+        for j in rs..re {
+            let v = list[j] as usize;
+            let rotated = crate::joint_root_motion_wire::rotate_world(
+                pose.rotation_world_wxyz,
+                std::array::from_fn(|a| f64::from(rest[j][a])),
+            );
+            let mut disp = nalgebra::Vector3::zeros();
+            for a in 0..3 {
+                let p_cur = f64::from(cur[3 * v + a]);
+                let p_tgt = pose.center_world_m[a] + rotated[a];
+                if !p_cur.is_finite() || !p_tgt.is_finite() {
+                    return Ok(None);
+                }
+                disp[a] = p_tgt - p_cur;
+                world_scale = world_scale.max(p_cur.abs()).max(p_tgt.abs());
+                let p_tgt_f32 = p_tgt as f32;
+                if p_tgt_f32.to_bits() != out[3 * v + a].to_bits() {
+                    out[3 * v + a] = p_tgt_f32;
+                    root_moved = true;
+                }
+                r_lo[a] = r_lo[a].min(cur[3 * v + a]).min(p_tgt_f32);
+                r_hi[a] = r_hi[a].max(cur[3 * v + a]).max(p_tgt_f32);
+            }
+            let dnorm = disp.norm();
+            if dnorm > delta_max {
+                delta_max = dnorm;
+                max_disp_vec = disp;
+            }
+            mean_disp += disp;
+        }
+        if !root_moved || !delta_max.is_finite() || delta_max <= 0.0 || delta_max > MAX_CARRY_DISP_M {
+            return Ok(None);
+        }
+        mean_disp /= f64::from(r_count);
+
+        // Precompute AABBs of eligible pure-free, unpinned PDRD bodies.
+        let mut candidates: Vec<(u32, [f32; 3], [f32; 3])> = Vec::new();
+        for (b_idx, &(s, c)) in self.spans.iter().enumerate() {
+            let b = b_idx as u32;
+            if c == 0 || b == blocked_body {
+                continue;
+            }
+            if self.records.iter().any(|r| r.body == b && r.enabled == 1) {
+                continue;
+            }
+            if !body_props.get(b_idx).is_some_and(|p| p.joint_mode == 0) {
+                continue;
+            }
+            let s = s as usize;
+            let e = s + c as usize;
+            let mut b_lo = [f32::INFINITY; 3];
+            let mut b_hi = [f32::NEG_INFINITY; 3];
+            let mut has_pin = false;
+            for j in s..e {
+                let v = list[j] as usize;
+                if vertex_props.get(v).is_some_and(|vp| vp.fix_index > 0 || vp.pull_index > 0) {
+                    has_pin = true;
+                    break;
+                }
+                for a in 0..3 {
+                    let p = cur[3 * v + a];
+                    b_lo[a] = b_lo[a].min(p);
+                    b_hi[a] = b_hi[a].max(p);
+                }
+            }
+            if !has_pin {
+                candidates.push((b, b_lo, b_hi));
+            }
+        }
+
+        let overlaps_padded = |a_lo: [f32; 3], a_hi: [f32; 3], b_lo: [f32; 3], b_hi: [f32; 3]| {
+            b_lo[0] <= a_hi[0] + pad_m && a_lo[0] - pad_m <= b_hi[0]
+                && b_lo[1] <= a_hi[1] + pad_m && a_lo[1] - pad_m <= b_hi[1]
+                && b_lo[2] <= a_hi[2] + pad_m && a_lo[2] - pad_m <= b_hi[2]
+        };
+
+        let mut visited = vec![false; candidates.len()];
+        let mut carried: Vec<u32> = Vec::new();
+        let mut frontier: Vec<([f32; 3], [f32; 3])> = vec![(r_lo, r_hi)];
+        for _hop in 0..max_hops {
+            let mut next_frontier = Vec::new();
+            for (idx, &(b, b_lo, b_hi)) in candidates.iter().enumerate() {
+                if visited[idx] {
+                    continue;
+                }
+                if frontier.iter().any(|&(f_lo, f_hi)| overlaps_padded(f_lo, f_hi, b_lo, b_hi)) {
+                    visited[idx] = true;
+                    carried.push(b);
+                    next_frontier.push((b_lo, b_hi));
+                    if carried.len() >= MAX_CARRY_BODIES {
+                        break;
+                    }
+                }
+            }
+            if next_frontier.is_empty() || carried.len() >= MAX_CARRY_BODIES {
+                break;
+            }
+            frontier = next_frontier;
+        }
+        if carried.is_empty() {
+            return Ok(None);
+        }
+
+        let nudge = compute_carry_gap_nudge(mean_disp, max_disp_vec, delta_max, world_scale, open_ulps);
+        for b in carried {
+            let (s, c) = self.spans[b as usize];
+            let s = s as usize;
+            let e = s + c as usize;
+            for j in s..e {
+                let v = list[j] as usize;
+                let p = nalgebra::Vector3::new(
+                    f64::from(cur[3 * v]),
+                    f64::from(cur[3 * v + 1]),
+                    f64::from(cur[3 * v + 2]),
+                );
+                let p_new = c_tgt + r_delta * (p - c_cur) + nudge;
+                if !p_new.iter().all(|x| x.is_finite()) {
+                    return Ok(None);
+                }
+                for a in 0..3 {
+                    out[3 * v + a] = p_new[a] as f32;
+                }
+            }
+        }
+        rigid_target.seed(device, &out)?;
+        Ok(Some(rec.rotation))
+    }
+
+    pub(super) unsafe fn restore_running_rotations<D: Device>(
+        device: &mut D,
+        running_rotation: &mut Buffer<f32>,
+        saved: &[(u32, [f32; 9])],
+    ) -> Result<(), Fault> {
+        for &(body, rot) in saved {
+            running_rotation.write(device, 9 * body as usize, &rot)?;
+        }
+        Ok(())
+    }
+}
+
+fn compute_carry_gap_nudge(
+    mean_disp: nalgebra::Vector3<f64>,
+    max_disp_vec: nalgebra::Vector3<f64>,
+    delta_max: f64,
+    world_scale: f64,
+    open_ulps: f64,
+) -> nalgebra::Vector3<f64> {
+    if !open_ulps.is_finite() || open_ulps <= 0.0 || !world_scale.is_finite() || world_scale <= 0.0 {
+        return nalgebra::Vector3::zeros();
+    }
+    let dir_src = if mean_disp.norm() >= 0.25 * delta_max {
+        mean_disp
+    } else {
+        max_disp_vec
+    };
+    let nrm = dir_src.norm();
+    if !nrm.is_finite() || nrm <= 1e-12 {
+        return nalgebra::Vector3::zeros();
+    }
+    dir_src * (open_ulps * f64::from(f32::EPSILON) * world_scale / nrm)
+}
+
+#[cfg(test)]
+#[test]
+fn carry_gap_nudge_opens_along_motion_and_respects_zero() {
+    let mean = nalgebra::Vector3::new(0.0, -2.5e-5, 0.0);
+    let maxv = nalgebra::Vector3::new(-1.0e-5, -2.5e-5, 0.0);
+    let zero = compute_carry_gap_nudge(mean, maxv, 2.7e-5, 10.6, 0.0);
+    assert_eq!(zero, nalgebra::Vector3::zeros());
+    let nudge = compute_carry_gap_nudge(mean, maxv, 2.7e-5, 10.6, 4.0);
+    assert!(nudge.y < 0.0);
+    assert!((nudge.norm() - 4.0 * f64::from(f32::EPSILON) * 10.6).abs() < 1e-12);
+    // Pure rotation (zero mean displacement) falls back to max vertex displacement direction.
+    let rot_nudge = compute_carry_gap_nudge(
+        nalgebra::Vector3::zeros(),
+        nalgebra::Vector3::new(3.0e-5, 4.0e-5, 0.0),
+        5.0e-5,
+        10.0,
+        4.0,
+    );
+    assert!(rot_nudge.x > 0.0 && rot_nudge.y > 0.0);
+    assert!((rot_nudge.norm() - 4.0 * f64::from(f32::EPSILON) * 10.0).abs() < 1e-12);
 }
 
 #[cfg(test)]

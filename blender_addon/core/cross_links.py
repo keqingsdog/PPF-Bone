@@ -94,7 +94,7 @@ def require_ready(context, arm, writable=True, allow_edit=False):
         raise ValueError('跨链连接使用 SI 单位，场景单位缩放必须为1')
     if arm.mode=='EDIT' and not allow_edit:
         raise ValueError('请退出骨骼编辑模式后操作跨链连接')
-    if not arm.ppf_armature_uuid or sum(o.type=='ARMATURE' and o.ppf_armature_uuid==arm.ppf_armature_uuid for o in context.scene.objects)!=1:
+    if not arm.s1_armature_uuid or sum(o.type=='ARMATURE' and o.s1_armature_uuid==arm.s1_armature_uuid for o in context.scene.objects)!=1:
         raise ValueError('骨架身份缺失或重复，请先修复骨骼物理绑定')
     armature_scale(arm)
     if writable:
@@ -108,7 +108,7 @@ def require_ready(context, arm, writable=True, allow_edit=False):
 
 
 def _resolve_bone(arm, bone_uuid, bone_index=None):
-    matches=(bone_index.get(bone_uuid, []) if bone_index is not None else [b for b in arm.data.bones if b.ppf_bone_physics.bone_uuid==bone_uuid and bone_uuid])
+    matches=(bone_index.get(bone_uuid, []) if bone_index is not None else [b for b in arm.data.bones if b.s1_bone_physics.bone_uuid==bone_uuid and bone_uuid])
     if len(matches)!=1:raise ValueError('端点骨骼已删除或 UUID 不唯一')
     return matches[0]
 
@@ -120,12 +120,12 @@ def _link_bones(arm, bone_a_uuid, bone_b_uuid, bone_index=None):
 
 
 def _link_paused(bones):
-    return any(not bone.ppf_bone_physics.enabled for bone in bones)
+    return any(not bone.s1_bone_physics.enabled for bone in bones)
 
 
 def endpoint(context, arm, bone_uuid, bone_index=None, proxy_counts=None, *, validate_pose=True, owner_lookup=None):
     from ..models.bone_bindings import validate_proxy_owner, _owned_group, bone_world_frame_scale
-    b=_resolve_bone(arm,bone_uuid,bone_index);s=b.ppf_bone_physics
+    b=_resolve_bone(arm,bone_uuid,bone_index);s=b.s1_bone_physics
     if not s.enabled:raise ValueError(b.name+'：端点未参与物理')
     if proxy_counts is None:
         validate_proxy_owner(arm,b)
@@ -137,14 +137,14 @@ def endpoint(context, arm, bone_uuid, bone_index=None, proxy_counts=None, *, val
         if arm.data.users>1:raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
         proxy=s.proxy
         if proxy is None:
-            if s.body_uuid and any(o.get('_solver_uuid')==s.body_uuid for o in bpy.data.objects):raise _error('Duplicate bone or body identity; do not share a proxy between bones')
+            if s.body_uuid and any(o.get('_s1_solver_uuid')==s.body_uuid for o in bpy.data.objects):raise _error('Duplicate bone or body identity; do not share a proxy between bones')
         else:
             if len(proxy.users_scene)>1:raise _error('物理代理被多个场景共享；请先创建独立副本')
-            if (proxy.type!='MESH' or not proxy.get('ppf_bone_proxy_owned') or proxy.get('ppf_bone_uuid')!=s.bone_uuid or proxy.get('ppf_armature_uuid')!=arm.ppf_armature_uuid or proxy.get('_solver_uuid')!=s.body_uuid):raise _error('{name}: proxy UUID changed; update its binding',name=b.name)
+            if (proxy.type!='MESH' or not proxy.get('s1_bone_proxy_owned') or proxy.get('s1_bone_uuid')!=s.bone_uuid or proxy.get('s1_armature_uuid')!=arm.s1_armature_uuid or proxy.get('_s1_solver_uuid')!=s.body_uuid):raise _error('{name}: proxy UUID changed; update its binding',name=b.name)
             from ..models.bone_bindings import proxy_parent_armature
             owner=proxy_parent_armature(proxy)
             if owner is not None and owner!=arm:raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
-            if owner is None and any(o!=arm and o.type=='ARMATURE' and o.ppf_armature_uuid==arm.ppf_armature_uuid for o in bpy.data.objects):raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
+            if owner is None and any(o!=arm and o.type=='ARMATURE' and o.s1_armature_uuid==arm.s1_armature_uuid for o in bpy.data.objects):raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
             if proxy_counts.get(proxy.as_pointer(),0)>1:raise _error('Duplicate bone or body identity; do not share a proxy between bones')
     if validate_pose:bone_world_frame_scale(arm,b)
     if s.proxy is None or context.scene.objects.get(s.proxy.name)!=s.proxy:
@@ -170,7 +170,7 @@ def status(context, arm, row, bone_index=None, proxy_counts=None, owner_lookup=N
 def _mass(context, arm, bone, group):
     from .bone_mass import _measure
     from .bone_mass_math import resolve_mass
-    s=bone.ppf_bone_physics
+    s=bone.s1_bone_physics
     volume=_measure(context.scene,s)['volume_m3']
     density=group.solid_density if group.object_type=='SOLID' else group.pdrd_density
     return resolve_mass(s.mass_mode,float(density),float(s.target_mass_kg),volume)[1]
@@ -178,14 +178,14 @@ def _mass(context, arm, bone, group):
 
 def _fixed(bone):
     from ..models.bone_bindings import has_physical_joint_parent
-    s=bone.ppf_bone_physics
+    s=bone.s1_bone_physics
     # A non-root's root_mode is dormant, not evidence that it is constrained.
     return not has_physical_joint_parent(bone) and s.root_mode in {'STATIC','KINEMATIC'}
 
 
 def defaults(context, arm, a, b, masses):
     def mass(bone):
-        uid=bone.ppf_bone_physics.bone_uuid
+        uid=bone.s1_bone_physics.bone_uuid
         if uid not in masses:
             resolved,group=endpoint(context,arm,uid);masses[uid]=_mass(context,arm,resolved,group)
         return masses[uid]
@@ -229,7 +229,7 @@ def _chains(arm, names, mode):
 
 def _records(arm):
     records=[]
-    for row in arm.ppf_cross_links:
+    for row in arm.s1_cross_links:
         record={key:list(getattr(row,key)) if (key.startswith('anchor_') or key=='preview_color') else getattr(row,key) for key in FIELDS}
         # Existing .blend records have no directional values until explicitly saved.
         for direction in ('tension','compression'):
@@ -243,20 +243,20 @@ def _replace(arm, records):
     """All records were validated before this short commit; rollback on RNA error."""
     _preflight_records(records)
     old=_records(arm)
-    selected={r.link_uuid:r.selected for r in arm.ppf_cross_links}
+    selected={r.link_uuid:r.selected for r in arm.s1_cross_links}
     active=active_link(arm)
     active_uuid=active.link_uuid if active else None
     if not old and active_uuid is None and records:
         active_uuid=records[0]['link_uuid']
     def write(rows):
-        arm.ppf_cross_links.clear()
+        arm.s1_cross_links.clear()
         for record in rows:
             record=dict(record,preview_color_custom=record.get('preview_color_custom',False),preview_color=list(record.get('preview_color',(.2,.85,1.,1.))))
-            row=arm.ppf_cross_links.add()
+            row=arm.s1_cross_links.add()
             for key in FIELDS:setattr(row,key,record[key])
             row.selected=selected.get(row.link_uuid,False)
-        matches=[i for i,row in enumerate(arm.ppf_cross_links) if active_uuid and row.link_uuid==active_uuid]
-        arm.ppf_cross_link_draft.active_index=matches[0] if len(matches)==1 else -1
+        matches=[i for i,row in enumerate(arm.s1_cross_links) if active_uuid and row.link_uuid==active_uuid]
+        arm.s1_cross_link_draft.active_index=matches[0] if len(matches)==1 else -1
     try:write(records)
     except Exception:write(old);raise
 
@@ -270,7 +270,7 @@ def create(context, arm, bone_names, mode='PAIR', diagonals=False, use_mass_defa
     for name in bone_names:
         b=arm.data.bones.get(name)
         if b is None:raise ValueError('未知骨骼：'+str(name))
-        endpoint(context,arm,b.ppf_bone_physics.bone_uuid);bones.append(b)
+        endpoint(context,arm,b.s1_bone_physics.bone_uuid);bones.append(b)
     if mode=='PAIR':
         if len(bones)!=2:raise ValueError('PAIR 必须选中恰好两个物理骨骼')
         pairs=[(bones[0],bones[1],False)]
@@ -287,7 +287,7 @@ def create(context, arm, bone_names, mode='PAIR', diagonals=False, use_mass_defa
     old=_records(arm);known={tuple(sorted((r['bone_a_uuid'],r['bone_b_uuid']))) for r in old};new=[];masses={};scale=armature_scale(arm)
     k=_number(stiffness_N_per_m,'刚度');c=_number(damping_Ns_per_m,'阻尼')
     for a,b,is_diagonal in pairs:
-        pair=tuple(sorted((a.ppf_bone_physics.bone_uuid,b.ppf_bone_physics.bone_uuid)))
+        pair=tuple(sorted((a.s1_bone_physics.bone_uuid,b.s1_bone_physics.bone_uuid)))
         if pair in known:continue # Idempotent creation never resets manually tuned existing links.
         pa,pb=Vector((0,a.length*.5,0)),Vector((0,b.length*.5,0))
         wa=arm.matrix_world@arm.pose.bones[a.name].matrix@pa;wb=arm.matrix_world@arm.pose.bones[b.name].matrix@pb
@@ -295,7 +295,7 @@ def create(context, arm, bone_names, mode='PAIR', diagonals=False, use_mass_defa
         stiffness,damping=defaults(context,arm,a,b,masses) if use_mass_defaults else (k,c)
         tk=stiffness if use_mass_defaults or tension_stiffness_N_per_m is None else _number(tension_stiffness_N_per_m,'拉伸刚度')
         ck=stiffness if use_mass_defaults or compression_stiffness_N_per_m is None else _number(compression_stiffness_N_per_m,'压缩刚度')
-        new.append(dict(link_uuid=str(uuid.uuid4()),enabled=True,bone_a_uuid=a.ppf_bone_physics.bone_uuid,bone_b_uuid=b.ppf_bone_physics.bone_uuid,bone_a_name=a.name,bone_b_name=b.name,anchor_a_bone=list(pa),anchor_b_bone=list(pb),rest_length_m=rest,reference_armature_scale=scale,stiffness_N_per_m=stiffness,damping_Ns_per_m=damping,source='MASS_DEFAULT_2HZ' if use_mass_defaults else 'MANUAL',topology=mode,tension_enabled=tension_enabled,compression_enabled=compression_enabled,tension_stiffness_N_per_m=tk,compression_stiffness_N_per_m=ck,exclude_collision=exclude_collision and not (exclude_direct_only and is_diagonal),preview_color_custom=preview_color_custom,preview_color=list(preview_color)))
+        new.append(dict(link_uuid=str(uuid.uuid4()),enabled=True,bone_a_uuid=a.s1_bone_physics.bone_uuid,bone_b_uuid=b.s1_bone_physics.bone_uuid,bone_a_name=a.name,bone_b_name=b.name,anchor_a_bone=list(pa),anchor_b_bone=list(pb),rest_length_m=rest,reference_armature_scale=scale,stiffness_N_per_m=stiffness,damping_Ns_per_m=damping,source='MASS_DEFAULT_2HZ' if use_mass_defaults else 'MANUAL',topology=mode,tension_enabled=tension_enabled,compression_enabled=compression_enabled,tension_stiffness_N_per_m=tk,compression_stiffness_N_per_m=ck,exclude_collision=exclude_collision and not (exclude_direct_only and is_diagonal),preview_color_custom=preview_color_custom,preview_color=list(preview_color)))
         known.add(pair)
     if len(old)+len(new)>MAX_LINKS:raise ValueError('跨链连接数量超过10000')
     _replace(arm,old+new)
@@ -347,15 +347,15 @@ def edit(context, arm, link_uuids, action='SET', **parameters):
 
 
 def describe(context,arm):
-    return [dict(record,**dict(zip(('label','error'),status(context,arm,row)))) for record,row in zip(_records(arm),arm.ppf_cross_links)]
+    return [dict(record,**dict(zip(('label','error'),status(context,arm,row)))) for record,row in zip(_records(arm),arm.s1_cross_links)]
 
 
 def encode(context, bindings):
     rows=[];by_bone={(r['armature_uuid'],r['bone_uuid']):r for r in bindings};seen=set()
     for arm in context.scene.objects:
-        if arm.type!='ARMATURE' or not any(r.enabled for r in arm.ppf_cross_links):continue
+        if arm.type!='ARMATURE' or not any(r.enabled for r in arm.s1_cross_links):continue
         ready=False
-        for row in arm.ppf_cross_links:
+        for row in arm.s1_cross_links:
             if not row.enabled:continue
             if not row.link_uuid or row.link_uuid in seen:raise ValueError('跨链连接 UUID 缺失或重复')
             seen.add(row.link_uuid);ends=[]
@@ -365,7 +365,7 @@ def encode(context, bindings):
                 require_ready(context,arm,writable=False)
                 ready=True
             for uid,point in ((row.bone_a_uuid,row.anchor_a_bone),(row.bone_b_uuid,row.anchor_b_bone)):
-                bone,_=endpoint(context,arm,uid);binding=by_bone.get((arm.ppf_armature_uuid,uid))
+                bone,_=endpoint(context,arm,uid);binding=by_bone.get((arm.s1_armature_uuid,uid))
                 if binding is None:raise ValueError(bone.name+'：跨链端点未包含在本次导出中')
                 from ..models.bone_bindings import bone_world_frame_scale
                 _frame,total_scale=bone_world_frame_scale(arm,bone)
@@ -392,14 +392,14 @@ def collision_pairs(context, bindings):
     pairs=set()
     for arm in context.scene.objects:
         if arm.type!='ARMATURE':continue
-        for row in arm.ppf_cross_links:
+        for row in arm.s1_cross_links:
             if not row.enabled or not row.exclude_collision:continue
             bones=_link_bones(arm,row.bone_a_uuid,row.bone_b_uuid)
             if _link_paused(bones):continue
             ends=[]
             for uid in (row.bone_a_uuid,row.bone_b_uuid):
                 endpoint(context,arm,uid)
-                binding=by_bone.get((arm.ppf_armature_uuid,uid))
+                binding=by_bone.get((arm.s1_armature_uuid,uid))
                 if binding is None:raise ValueError('跨链碰撞排除端点未包含在本次导出中')
                 ends.append(binding['body_uuid'])
             if ends[0]==ends[1]:raise ValueError('跨链碰撞排除端点不能相同')
@@ -414,9 +414,9 @@ def preset(context,arm):
     # same-rig resolution. Reading a preset never rewrites the live network.
     for row in records:
         for suffix in ('a','b'):
-            matches=[b for b in arm.data.bones if b.ppf_bone_physics.bone_uuid==row['bone_'+suffix+'_uuid']]
+            matches=[b for b in arm.data.bones if b.s1_bone_physics.bone_uuid==row['bone_'+suffix+'_uuid']]
             if len(matches)==1:row['bone_'+suffix+'_name']=matches[0].name
-    return dict(kind=PRESET_KIND,version=1,armature_uuid=arm.ppf_armature_uuid,links=records)
+    return dict(kind=PRESET_KIND,version=1,armature_uuid=arm.s1_armature_uuid,links=records)
 
 
 def apply_preset(context,arm,document,bone_map=None):
@@ -447,11 +447,11 @@ def apply_preset(context,arm,document,bone_map=None):
         ids.add(row['link_uuid'])
         for suffix in ('a','b'):
             row['anchor_'+suffix+'_bone']=_point(row['anchor_'+suffix+'_bone'])
-            if document.get('armature_uuid')!=arm.ppf_armature_uuid:
+            if document.get('armature_uuid')!=arm.s1_armature_uuid:
                 target=mapping.get(row['bone_'+suffix+'_name'])
                 bone=arm.data.bones.get(target) if isinstance(target,str) else None
                 if bone is None:raise ValueError('跨骨架预设缺少明确映射：'+str(row['bone_'+suffix+'_name']))
-                row['bone_'+suffix+'_uuid']=bone.ppf_bone_physics.bone_uuid;row['bone_'+suffix+'_name']=bone.name
+                row['bone_'+suffix+'_uuid']=bone.s1_bone_physics.bone_uuid;row['bone_'+suffix+'_name']=bone.name
         if row['enabled']:
             bones=_link_bones(arm,row['bone_a_uuid'],row['bone_b_uuid'])
             if not _link_paused(bones):
@@ -461,7 +461,7 @@ def apply_preset(context,arm,document,bone_map=None):
         pairs.add(pair)
         for key in ('stiffness_N_per_m','damping_Ns_per_m'):_number(row[key],key)
         for key in ('rest_length_m','reference_armature_scale'):_number(row[key],key,True)
-        if document.get('armature_uuid')!=arm.ppf_armature_uuid:
+        if document.get('armature_uuid')!=arm.s1_armature_uuid:
             row['link_uuid']=str(uuid.uuid4()) # A new rig is a new physical link, not an alias.
         result.append(row)
     _replace(arm,result)
@@ -481,26 +481,26 @@ def load_preset(context,arm,path,bone_map=None):
 
 def visible_link_indices(arm):
     """Match the list search exactly; selection and visibility are distinct."""
-    query=arm.ppf_cross_link_draft.search_text.strip().casefold()
-    if not query:return list(range(len(arm.ppf_cross_links)))
-    names={b.ppf_bone_physics.bone_uuid:b.name for b in arm.data.bones if b.ppf_bone_physics.bone_uuid}
-    return [i for i,row in enumerate(arm.ppf_cross_links)
+    query=arm.s1_cross_link_draft.search_text.strip().casefold()
+    if not query:return list(range(len(arm.s1_cross_links)))
+    names={b.s1_bone_physics.bone_uuid:b.name for b in arm.data.bones if b.s1_bone_physics.bone_uuid}
+    return [i for i,row in enumerate(arm.s1_cross_links)
             if query in (names.get(row.bone_a_uuid,row.bone_a_name)+' '+names.get(row.bone_b_uuid,row.bone_b_name)).casefold()]
 
 
 def active_link(arm):
-    index=arm.ppf_cross_link_draft.active_index
-    if index<0 or index>=len(arm.ppf_cross_links):return None
-    return arm.ppf_cross_links[index]
+    index=arm.s1_cross_link_draft.active_index
+    if index<0 or index>=len(arm.s1_cross_links):return None
+    return arm.s1_cross_links[index]
 
 
 def selected_link_ids(arm):
     """Visible checked links win; hidden checks never fall back to another row."""
-    rows=arm.ppf_cross_links
+    rows=arm.s1_cross_links
     visible=visible_link_indices(arm)
     checked=any(r.selected for r in rows)
     if checked:return [rows[i].link_uuid for i in visible if rows[i].selected]
-    index=arm.ppf_cross_link_draft.active_index
+    index=arm.s1_cross_link_draft.active_index
     return [rows[index].link_uuid] if index in visible and 0<=index<len(rows) else []
 
 
@@ -508,8 +508,8 @@ def display_link(arm):
     """Choose a row for read-only display without expanding the write scope."""
     ids=selected_link_ids(arm)
     if ids:
-        return next((r for r in arm.ppf_cross_links if r.link_uuid==ids[0]),None)
-    return next((r for r in arm.ppf_cross_links if r.selected),None) or active_link(arm)
+        return next((r for r in arm.s1_cross_links if r.link_uuid==ids[0]),None)
+    return next((r for r in arm.s1_cross_links if r.selected),None) or active_link(arm)
 
 
 def actual_value(arm,field):
@@ -527,7 +527,7 @@ def direct_set(context,arm,field,value):
     if field=='enabled' and not value:
         return edit(context,arm,ids,'SET',enabled=False)
     # Validate every endpoint before mutation, including disabled links.
-    for row in arm.ppf_cross_links:
+    for row in arm.s1_cross_links:
         if row.link_uuid in ids:
             validate_pose=field not in {'preview_color_custom','preview_color'}
             bones=_link_bones(arm,row.bone_a_uuid,row.bone_b_uuid)

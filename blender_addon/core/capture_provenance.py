@@ -20,13 +20,13 @@ import uuid
 import numpy as np
 
 SCHEMA = 'ppf.capture-input.v1'
-BINDINGS = 'ppf_capture_proof_bindings_v1'
+BINDINGS = 's1_capture_proof_bindings_v1'
 PROOF_SUFFIX = '.capture.json'
 PENDING_SUFFIX = '.capture.pending'
-GROUP_PENDING_NAME = '.ppf-capture-group.pending'
+GROUP_PENDING_NAME = '.s1-capture-group.pending'
 
 
-_transfer_observations = ContextVar('ppf_transfer_capture_files', default=None)
+_transfer_observations = ContextVar('s1_transfer_capture_files', default=None)
 
 
 def _file_identity(st):
@@ -433,16 +433,23 @@ def static_for_scene(scene, obj):
     return frames
 
 
-def validate_static_param_inputs(scene, groups):
-    """Parameter-only updates must not reinterpret a stale STATIC input origin."""
+def validate_static_param_inputs_steps(scene, groups, *, chunked=False):
+    """Chunked form of :func:`validate_static_param_inputs` for the staged Run check."""
     from . import pc2
     from .uuid_registry import resolve_assigned
+    if chunked:
+        total = max(1, sum(1 for g in groups if g.object_type in {'STATIC', 'MIXED'}
+                           for a in g.assigned_objects if a.included))
+        done = 0
     for group in groups:
         if group.object_type not in {'STATIC', 'MIXED'}:
             continue
         for assigned in group.assigned_objects:
             if not assigned.included:
                 continue
+            if chunked:
+                done += 1
+                yield ("Checking static input captures: {done}/{total} objects", done, total)
             obj = resolve_assigned(assigned)
             if obj is None or obj.type != 'MESH':
                 continue
@@ -454,3 +461,9 @@ def validate_static_param_inputs(scene, groups):
             frames = load_for_export(scene, obj, 'STATIC')
             if frames is not None:
                 validate_capture(scene, obj, frames, 'STATIC')
+
+
+def validate_static_param_inputs(scene, groups):
+    """Parameter-only updates must not reinterpret a stale STATIC input origin."""
+    from .utils import finish_encode_steps
+    return finish_encode_steps(validate_static_param_inputs_steps(scene, groups))

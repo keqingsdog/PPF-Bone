@@ -1,13 +1,13 @@
 schema_version = "1.0.0"
-id = "ppf_contact_solver"
-version = "1.0.76"
-name = "ZOZO's Contact Solver"
-tagline = "融合五种物理材质、静态锚点与统一缩步的物理解算插件"
-maintainer = "keqingsdog"
+id = "shower1_contact_solver"
+version = "1.1.0"
+name = "SHOWER1's Contact Solver"
+tagline = "零穿模多物理插件：布料/软体/刚体/丝线/骨骼与 MMD"
+maintainer = "keqingsdog(肖尔万)"
+website = "https://github.com/keqingsdog/PPF-Bone"
 type = "add-on"
 blender_version_min = "4.2.0"
-# Blender 扩展清单只接受 SPDX 标识符，无法表达 Claude 使用限制；基准许可仍为
-# Apache-2.0，附加条款见包内 ADDENDUM-NO-CLAUDE.md。
+# The SPDX field describes the base license. See ADDENDUM-NO-CLAUDE.md.
 license = ["SPDX:Apache-2.0"]
 platforms = ["linux-x64", "windows-x64"]
 

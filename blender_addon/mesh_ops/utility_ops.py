@@ -28,7 +28,7 @@ class OBJECT_OT_SymmetricTriangulate(Operator):
     mesh keeps its symmetry under bending in the simulation. Adds one
     vertex per face"""
 
-    bl_idname = "object.symmetric_triangulate"
+    bl_idname = "s1_object.symmetric_triangulate"
     bl_label = "Symmetric Triangulate"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -84,4 +84,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -280,7 +280,22 @@ pub(super) fn read_hessian(
     }
     // Host-backend fast path: pack active sub-blocks directly from the arena
     // without allocating gather indices or launching a gather kernel.
-    if let Ok(Some(raw)) = unsafe { d.host_view(h, 0, padded * size_of::<f32>()) } {
+    // Wave 1 W1-C: the host backend serves `cpu_host_view` (not `host_view`);
+    // include it so the packing runs zero-copy and bit-identically.
+    fn capture_batch_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            !std::env::var_os("PPF_SPARSE_CAPTURE_BATCH").is_some_and(|v| v == "0")
+        })
+    }
+    let host_raw = match unsafe { d.host_view(h, 0, padded * size_of::<f32>()) } {
+        Ok(Some(raw)) => Some(raw),
+        _ if capture_batch_enabled() && d.info().backend == "host" => {
+            unsafe { d.cpu_host_view(h, 0, padded * size_of::<f32>())? }
+        }
+        _ => None,
+    };
+    if let Some(raw) = host_raw {
         let ptr = raw.cast::<f32>();
         if ptr.as_ptr() as usize % std::mem::align_of::<f32>() == 0 {
             let mut active = 0usize;

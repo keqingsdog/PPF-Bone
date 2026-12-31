@@ -39,6 +39,12 @@ class PPF_LayoutPreferences(bpy.types.AddonPreferences):
         description='本机求解器根目录，供场景中的本机连接使用',
         update=_native_solver_path_changed)
 
+    default_mmd_mode: BoolProperty(
+        name='新场景默认开启 MMD 模式',
+        default=False,
+        description='新建工程或新场景时，自动开启骨骼物理面板顶部的 MMD 模式开关',
+    )
+
     layout_mode: EnumProperty(name='界面布局', items=(
         ('CLASSIC', '经典', '保留原有纵向面板'),
         ('TWO_COLUMN', '双栏', '始终并排显示两栏，不受侧栏宽度限制')),
@@ -53,11 +59,14 @@ class PPF_LayoutPreferences(bpy.types.AddonPreferences):
     show_snap: BoolProperty(name='吸附与合并', default=False)
     show_tools: BoolProperty(name='工具', default=False)
     show_visualization: BoolProperty(name='显示', default=False)
+    show_fluid_sim: BoolProperty(name='流体模拟器', default=False)
+    show_flow_view: BoolProperty(name='流场视图', default=False)
     show_statistics: BoolProperty(name='物体统计', default=False)
 
     def draw(self, _context):
         i18n.draw_language(self.layout, self)
         self.layout.prop(self, 'native_solver_path')
+        self.layout.prop(self, 'default_mmd_mode')
         self.layout.prop(self, 'layout_mode', expand=True)
 
 
@@ -72,7 +81,7 @@ _section_open = {}
 
 
 class PPF_OT_WorkbenchSection(bpy.types.Operator):
-    bl_idname = 'ppf.workbench_section'
+    bl_idname = 's1_ppf.workbench_section'
     bl_label = '展开 / 折叠工作台分区'
     bl_options = {'INTERNAL'}
     section: StringProperty(options={'HIDDEN'})
@@ -140,16 +149,19 @@ def _modules():
     from .dynamics.panels import (MAIN_PT_SceneConfiguration, DYNAMICS_PT_Groups,
         SNAPMERGE_PT_SnapAndMerge, UTILITY_PT_UtilityTools, VISUALIZATION_PT_Visualization)
     from .dynamics.statistics import STATISTICS_PT_Statistics
+    from .dynamics.fluid_panel import FLUIDSIM_PT_FluidSimulator, FLOWVIEW_PT_FlowView
     from ..ops.cross_links import PPF_PT_CrossLinks
     return (
         (0, 'show_connection', MAIN_PT_RemotePanel, None),
         (0, 'show_solver', SOLVER_PT_SolverPanel, None),
         (0, 'show_scene', MAIN_PT_SceneConfiguration, None),
+        (0, 'show_fluid_sim', FLUIDSIM_PT_FluidSimulator, None),
         (0, 'show_snap', SNAPMERGE_PT_SnapAndMerge, None),
         (0, 'show_tools', UTILITY_PT_UtilityTools, None),
         (1, 'show_bones', PPF_PT_BonePhysics, None),
         (1, 'show_cross_links', PPF_PT_CrossLinks, PPF_PT_BonePhysics),
         (1, 'show_visualization', VISUALIZATION_PT_Visualization, None),
+        (1, 'show_flow_view', FLOWVIEW_PT_FlowView, None),
         (1, 'show_statistics', STATISTICS_PT_Statistics, None),
         # Last left module. Draw it after the original right modules so
         # moved cards append below them, with no second group heading.
@@ -191,7 +203,7 @@ def draw_content(layout, context):
 
 
 class PPF_PT_LayoutSelector(bpy.types.Panel):
-    bl_idname = 'PPF_PT_LayoutSelector'
+    bl_idname = 'S1_PPF_PT_LayoutSelector'
     bl_label = '界面布局'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -208,7 +220,7 @@ class PPF_PT_LayoutSelector(bpy.types.Panel):
 
 
 class PPF_PT_TwoColumnWorkbench(bpy.types.Panel):
-    bl_idname = 'PPF_PT_TwoColumnWorkbench'
+    bl_idname = 'S1_PPF_PT_TwoColumnWorkbench'
     bl_label = '工作台'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -240,4 +252,7 @@ def unregister():
     _section_open.clear()
     for cls in reversed(classes):
         if cls.is_registered:
-            bpy.utils.unregister_class(cls)
+            try:
+                bpy.utils.unregister_class(cls)
+            except RuntimeError:
+                pass

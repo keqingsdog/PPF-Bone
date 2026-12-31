@@ -6,7 +6,7 @@ The material numbers are a bounded calibration candidate, not a rigidity claim.
 """
 NEW_SOFT_YOUNG_PA = 5.0e8
 NEW_SOFT_DAMPING_SECONDS = 0.002
-NEW_SOFT_ANCHOR_N_M = 2.0e5
+NEW_SOFT_ANCHOR_N_M = 1.0e5
 NEW_GENERATED_SOFT_TET_BACKEND = 'TETGEN'
 AUTO_GEOMETRY_FIELDS = ('radius', 'length_ratio', 'box_width', 'box_depth')
 

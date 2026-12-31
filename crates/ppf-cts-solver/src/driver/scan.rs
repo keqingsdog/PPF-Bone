@@ -105,8 +105,12 @@ impl ScanScratch {
     /// `ceil(n / BLOCK) * BLOCK / (BLOCK - 1)`, so one more block than the
     /// first level needs covers every level below it.
     pub fn size<D: Device>(&mut self, device: &mut D, longest: u32) -> Result<(), Fault> {
-        let first = longest.div_ceil(BLOCK);
-        let span = (first + first.div_ceil(BLOCK) + 2) as usize;
+        let mut span = 0usize;
+        let mut level = longest;
+        while level > 1 {
+            level = level.div_ceil(BLOCK);
+            span += level as usize;
+        }
         self.totals
             .size(device, span.max(2), AllocLabel("scan.totals"))
     }

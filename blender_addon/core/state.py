@@ -93,6 +93,9 @@ class AppState:
     # (restart, external deletion, or another client's upload) and the
     # build target is gone. Cleared when activity returns to IDLE.
     active_upload_id: str = ""
+    # Actual direct-disk upload acknowledgement, if the pipeline carried one.
+    # The streamed protocol only acknowledges success and leaves this unset.
+    pipeline_upload_id: str | None = None
     # True when an upload is in flight whose successful completion
     # should immediately kick off a build. Set by BuildPipelineRequested,
     # cleared by UploadPipelineComplete (once the build request is

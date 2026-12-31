@@ -37,8 +37,10 @@ def make_entry(scene,single=None):
     snapshots=[]
     for arm in arms:
         ad=arm.animation_data
+        names=[pb.name for row,a,pb in targets if a==arm and not rp.is_constrained_kinematic_bone(pb)]
+        if not names:
+            continue
         if ad and (any(not t.mute for t in ad.nla_tracks) or ad.drivers):raise BoneBakeError('Active NLA/drivers require explicit author bake before solver bone bake')
-        names=[pb.name for row,a,pb in targets if a==arm]
         if any(c for name in names for c in arm.pose.bones[name].constraints if not c.mute):raise BoneBakeError('Active bone constraint cannot be baked by TRS')
         snap=dict(arm=arm,action=ad.action if ad else None,slot=_slot(ad) if ad else None,names=names,modes={n:arm.pose.bones[n].rotation_mode for n in names},basis={n:arm.pose.bones[n].matrix_basis.copy() for n in names})
         # Capture source Action and its animation graph before sampling or
@@ -54,6 +56,8 @@ def make_entry(scene,single=None):
         snap['source_graph_proof'] = recovery_anim_graph.capture(owners, _source_action_snapshot)
         snap['source_snapshot_schema']=2
         snapshots.append(snap)
+    if not snapshots:
+        return None
     return dict(obj_type='BONE',obj_uuid='',obj_name='Bone Actions',n_frames=len(sample_frames),frames_done=0,start_frame=start,sample_frames=sample_frames,samples=[],scene=scene,key=key,index=index,snapshots=snapshots,entry_time=(scene.frame_current,scene.frame_subframe),created=[],committed=False,single=single is not None)
 
 def sample(entry):
@@ -73,7 +77,14 @@ def sample(entry):
     row={}
     for snap in entry['snapshots']:
         arm=snap['arm'];ev=arm.evaluated_get(dg)
-        row[arm.name]={n:ev.pose.bones[n].matrix.copy() for n in arm.pose.bones.keys()}
+        # Downstream (_finish_steps, validation, _can_bulk_finish) only reads
+        # target bones in snap['names'] and each target bone's direct parent.
+        needed=set(snap['names'])
+        for n in snap['names']:
+            parent=ev.pose.bones[n].parent
+            if parent is not None:
+                needed.add(parent.name)
+        row[arm.name]={n:ev.pose.bones[n].matrix.copy() for n in needed}
     entry['samples'].append((frame,row));entry['frames_done']+=1
 
 def _remove_target_channels(arm,names):
@@ -151,7 +162,7 @@ def _static_pdrd_author_scales(entry, snap):
     except (ValueError, KeyError, TypeError, OverflowError):
         return {}
     rows = receipt.get('bindings', [])
-    by_id = {row.get('bone_uuid'): row for row in rows if row.get('armature_uuid') == arm.ppf_armature_uuid}
+    by_id = {row.get('bone_uuid'): row for row in rows if row.get('armature_uuid') == arm.s1_armature_uuid}
     curves = list(get_id_fcurves(arm)) if ad else []
     if any(not fc.mute and fc.data_path in {'scale', 'delta_scale'} for fc in curves):
         return {}
@@ -163,7 +174,7 @@ def _static_pdrd_author_scales(entry, snap):
             if not _static_similarity_parent_chain(arm, [b.name for b in chain]):
                 continue
             for b in chain:
-                row = by_id.get(b.bone.ppf_bone_physics.bone_uuid)
+                row = by_id.get(b.bone.s1_bone_physics.bone_uuid)
                 if row is None or binding_kind(row) != 'PDRD':
                     raise ValueError('unproven scale ancestor')
                 scale = row.get('author_uniform_scale', 1.0)
@@ -265,6 +276,33 @@ def _finish_steps(entry, *, fast):
         yield iface_("Preparing bone Actions")
         warnings=rp.clear_bone_pose_cache(scene)
         if warnings:raise BoneBakeError('; '.join(warnings))
+        if not entry['single']:
+            # Every stored sample is checked, including both endpoints and the
+            # true maximum. Authored connected heads cannot encode a gap.
+            from mathutils import Vector
+            maximum_gap = (0.0, None, None, None)
+            for sample_index, (frame, rows) in enumerate(entry['samples']):
+                yield iface_("Validating bone frame {done}/{total}").format(done=sample_index + 1, total=len(entry['samples']))
+                scene.frame_set(frame)
+                dg = bpy.context.evaluated_depsgraph_get()
+                for snap in entry['snapshots']:
+                    arm = snap['arm']
+                    world = arm.evaluated_get(dg).matrix_world
+                    poses = rows[arm.name]
+                    for name in snap['names']:
+                        pb = arm.pose.bones[name]
+                        if pb.parent is None or not pb.bone.use_connect:
+                            continue
+                        parent_tail = poses[pb.parent.name] @ Vector((0.0, pb.parent.bone.length, 0.0))
+                        gap = ((world @ poses[name].translation) - (world @ parent_tail)).length
+                        if gap > maximum_gap[0]:
+                            maximum_gap = (gap, frame, arm.name, name)
+            if maximum_gap[0] > 3e-5:
+                gap, frame, arm_name, name = maximum_gap
+                raise BoneBakeError(
+                    f"Connected bone {arm_name}/{name} head-to-parent-tail world gap "
+                    f"{gap} exceeds 3e-5 at frame {frame}; source Action is preserved"
+                )
         for snap in entry['snapshots']:
             yield iface_("Preparing bone Action {name}").format(name=snap['arm'].name)
             arm=snap['arm'];old=snap['action'];static_scales=_static_pdrd_author_scales(entry,snap) if not entry['single'] else {}
@@ -313,13 +351,18 @@ def _finish_steps(entry, *, fast):
                         if not fast or sample_index == 0:
                             if not pb.keyframe_insert(data_path=path,frame=output_frame,group=pb.name):raise BoneBakeError('Key insertion failed: '+name)
             if fast:
+                # Bulk-write every collected channel once (O(total keys)), after
+                # frame 0 created the fcurves and all samples were gathered.
                 from array import array
-                curves=list(get_id_fcurves(arm))
-                for (name,path), values in collected.items():
-                    yield iface_("Finalizing bone Action {name}").format(name=arm.name)
+                curve_map={}
+                for fc in get_id_fcurves(arm):
+                    curve_map.setdefault((fc.data_path, fc.array_index), []).append(fc)
+                for write_index, ((name,path), values) in enumerate(collected.items()):
+                    if write_index % 64 == 0:
+                        yield iface_("Finalizing bone Action {name}").format(name=arm.name)
                     data_path=arm.pose.bones[name].path_from_id(path)
                     for index in range(len(values[0][1])):
-                        matches=[fc for fc in curves if fc.data_path==data_path and fc.array_index==index]
+                        matches=curve_map.get((data_path, index), ())
                         if len(matches)!=1 or len(matches[0].keyframe_points)!=1:
                             raise _FastPoseMismatch('Bone channel cannot be bulk written: '+name)
                         fc=matches[0]
@@ -328,9 +371,11 @@ def _finish_steps(entry, *, fast):
                         fc.keyframe_points.foreach_set('co',coordinates)
                         fc.update()
             yield iface_("Finalizing bone Action {name}").format(name=arm.name)
-            for fc in get_id_fcurves(arm):
-                if any(fc.data_path.startswith(arm.pose.bones[n].path_from_id()+'.') for n in snap['names']):
-                    for kp in fc.keyframe_points:kp.interpolation='LINEAR'
+            target_prefixes=tuple(arm.pose.bones[n].path_from_id()+'.' for n in snap['names'])
+            if target_prefixes:
+                for fc in get_id_fcurves(arm):
+                    if fc.data_path.startswith(target_prefixes):
+                        for kp in fc.keyframe_points:kp.interpolation='LINEAR'
             if not entry['single']:
                 snap['static_scale_names'] = list(static_scales) + _omit_constant_generated_scales(arm, [n for n in snap['names'] if n in proven_static_names and n not in static_scales], new, [frame for frame, _rows in entry['samples']], entry['created'])
             else:

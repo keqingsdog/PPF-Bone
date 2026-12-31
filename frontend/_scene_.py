@@ -39,12 +39,16 @@ import numpy as np
 from tqdm.auto import tqdm
 
 from . import _rust  # type: ignore[attr-defined]
+from ._validation_reports_ import validate_topology, describe_violations
 from . import _angular_extensions_ as _angular_ext
 from . import _angular_hard_hinge_v5_ as _hard_hinge
 from . import _joint_d6_hard_v7_ as _hard_d6
 from . import _hard_joint_port_ as _hard_port
 
 from ._asset_ import AssetManager
+from ._fluid_sim_ import FluidSimManager, STRAND_DIAMETER as _DEFAULT_STRAND_DIAMETER
+from ._fluid_sim_ import resolve_sims as _resolve_fluid_sims
+from ._fluid_sim_ import write_session as _write_fluid_sim
 from ._force_field_ import (
     ForceField,
     resolve_targets as _resolve_force_field_targets,
@@ -411,6 +415,7 @@ class FixedScene:
     # Class-scope defaults for the same unpickling reason.
     _rotation_lock: Optional[np.ndarray] = None
     _rotation_lock_mode: Optional[np.ndarray] = None
+    _fluid_sim: Optional[dict] = None
 
     def __init__(
         self,
@@ -841,7 +846,12 @@ class FixedScene:
 
         all_violations = result["violations"]
         if all_violations:
-            raise ValidationError(result["combined_message"], violations=all_violations)
+            details = describe_violations(all_violations, self._vert, self._displacement,
+                                          static_vert_for_check, self._statistics_objects)
+            message = result["combined_message"]
+            if details:
+                message += "；初始碰撞位置涉及 " + details
+            raise ValidationError(message, violations=all_violations)
 
         self._start_links = np.asarray(result["start_links"], dtype=np.uint32).reshape(-1, 2)
         self._n_start_link_pairs = int(result["n_start_link_pairs"])
@@ -1803,6 +1813,7 @@ class FixedScene:
                         f"but the scene has {len(self._vert[1])} dynamic vertices"
                     )
             _write_force_field(path, ff["grids"], ff["scripts"], weight, ff["mask"])
+        _write_fluid_sim(path, getattr(self, "_fluid_sim", None))
         # rest_vert_mask is shared between the static rest_vert and the
         # time-varying rest_vert_anim, so write it whenever either is present.
         if self._rest_vert_mask is not None:
@@ -1939,6 +1950,8 @@ class FixedScene:
             export_param(self._tri_param, param_path, "tri")
         else:
             np.empty((0, 3), dtype=np.uint64).tofile(os.path.join(bin_path, 'tri.bin'))
+        from ._mixed_scene_ import export_shell_pressure_caps
+        export_shell_pressure_caps(self, bin_path)
         # Animated material schedules go to their own directory so the solver
         # can tell "this scene animates nothing" from "this key is missing".
         # Layout matches the static files exactly, repeated once per keyframe,
@@ -2103,6 +2116,15 @@ class FixedScene:
         pbar.update(1)
 
         def write_pin_bins(section: str, i: int, pin: PinData) -> None:
+            weights = getattr(pin, "pull_weights", None)
+            additive = getattr(pin, "additive_goal", False)
+            loki = getattr(pin, "loki_mass_mode", False)
+            if loki and (
+                section != "pin" or additive or pin.pull_strength <= 0.0
+                or weights is None or np.shape(weights) != (len(pin.index),) or not len(pin.index)
+                or not np.isfinite(weights).all() or np.any(np.asarray(weights) <= 0.0)
+            ):
+                raise ValueError("Loki mass mode requires a non-additive solver pin with positive masses.")
             # The bins of one pin block, named after its TOML section (see
             # `_rust.scene_format_pin_toml`): `pin` for the solver's pins,
             # `display-pin` for the positions the solver writes out for
@@ -2113,15 +2135,21 @@ class FixedScene:
             # Optional per-vertex pull weights (aligned to pin.index). The
             # solver probes for this file; absent means scalar pull / hard
             # pin as before.
-            if getattr(pin, "pull_weights", None) is not None:
+            if weights is not None:
                 with open(os.path.join(bin_path, f"{section}-pullw-{i}.bin"), "wb") as f:
-                    np.asarray(pin.pull_weights, dtype=np.float32).tofile(f)
+                    np.asarray(weights, dtype=np.float32).tofile(f)
 
             goal_marker = Path(bin_path) / f"{section}-goal-v1-{i}.bin"
-            if getattr(pin, "additive_goal", False):
+            if additive:
                 goal_marker.write_bytes(b"\x01")
             else:
                 goal_marker.unlink(missing_ok=True)
+            if section == "pin":
+                loki_marker = Path(bin_path) / f"pin-loki-v1-{i}.bin"
+                if loki:
+                    loki_marker.write_bytes(b"\x01")
+                else:
+                    loki_marker.unlink(missing_ok=True)
 
             # Write operation data
             for j, op in enumerate(pin.operations):
@@ -2959,8 +2987,17 @@ class Scene:
         self._pdrd_root_motion_authoring = None
         #: ForceField: The external force field (grids and an exact script).
         self.force_field = ForceField()
+        #: FluidSimManager: Two-way air fluid simulators.
+        self.fluid_sim = FluidSimManager()
         self.add = ObjectAdder(self)  #: ObjectAdder: The object adder.
         self.info = SceneInfo(name, self)  #: SceneInfo: The scene information.
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # An existing app checkpoint can contain an authoring Scene saved
+        # before the fluid script API was added.
+        if "fluid_sim" not in state:
+            self.fluid_sim = FluidSimManager()
 
     def clear(self) -> "Scene":
         """Clear all objects from the scene.
@@ -3480,6 +3517,7 @@ class Scene:
             # A mixed object keeps a single UUID in the solved namespace,
             # even when the entire surface happens to be held at rest.
             obj.update_static(stitched=name in stitched or hasattr(obj, "_mixed_mesh"))
+            validate_topology(self._label(name, obj), obj)
             self._check_static_material(name, obj)
             self._check_rest_shape_tracking(name, obj)
         pbar.update(1)
@@ -4310,6 +4348,7 @@ class Scene:
                 # stays aligned. Carry it so pin-pullw is exported.
                 pull_weights=getattr(p, "pull_weights", None),
                 additive_goal=bool(getattr(p, "additive_goal", False)),
+                loki_mass_mode=bool(getattr(p, "loki_mass_mode", False)),
                 transition=p.transition,
                 pin_group_id=p.pin_group_id,
                 hide_in_preview=bool(getattr(obj, "_is_static_moving", False)),
@@ -4736,6 +4775,52 @@ class Scene:
                 assert obj_vert is not None
                 invisible_static_vert[offset : offset + len(obj_vert)] = True
 
+        fluid_sim = _resolve_fluid_sims(
+            self.fluid_sim,
+            map_by_name,
+            {
+                name: np.arange(len(self._object[name].get("V"))) + int(entry["offset"])
+                for name, entry in static_per_object.items()
+            },
+            len(concat_vert),
+            len(static_vert),
+            {
+                name: (
+                    (obj.get("F") is not None and len(obj.get("F")) > 0)
+                    or (
+                        hasattr(obj, "_mixed_mesh")
+                        and (
+                            obj._mixed_mesh.shell_count > 0
+                            or len(obj._mixed_mesh.skin) > 0
+                            or len(obj._mixed_mesh.rods) > 0
+                        )
+                    )
+                )
+                for name, obj in self._object.items()
+            },
+            {
+                name: float(obj.param.get("density"))
+                for name, obj in self._object.items()
+                if obj.obj_type == "rod"
+            },
+            label=lambda name: self._label(name, self._object[name]),
+        )
+        # Mixed meshes (obj_type == "tri") can contain rods alongside shells/solids.
+        # Populate strand_diameter on their rod vertices so solver fluid_sim/run.rs
+        # never sees a coupled rod with zero strand_diameter.
+        if fluid_sim is not None and mixed:
+            sd = fluid_sim["strand_diameter"]
+            for sim in self.fluid_sim.sims:
+                for name in sim.objects:
+                    if name in mixed:
+                        m = mixed[name]
+                        if len(m.rods) > 0:
+                            rod_verts = np.asarray(map_by_name[name], dtype=np.int64)[
+                                np.unique(np.asarray(m.rods, dtype=np.int64).ravel())
+                            ]
+                            thick = np.float32(sim._strand_diameter.get(name, _DEFAULT_STRAND_DIAMETER))
+                            sd[rod_verts] = np.maximum(sd[rod_verts], thick)
+
         # Re-key velocity schedules / collision windows by displacement idx
         # now that the dmap ordering is fixed.
         velocity_schedules_by_dmap = {
@@ -4915,6 +5000,9 @@ class Scene:
 
         if mixed:
             _mixed_scene_.finish(fixed, mixed, map_by_name)
+        else:
+            from ._mixed_scene_ import validate_pressure_caps_plan
+            validate_pressure_caps_plan(fixed)
 
         # Linear (velocity:) and angular (angular_velocity:) overwrite
         # schedules share the same dyn_param table (distinct key prefixes); the
@@ -4961,6 +5049,8 @@ class Scene:
                 concat_static_transform_anims if concat_static_transform_anims else None,
                 invisible_static_vert if invisible_static_vert.any() else None,
             )
+
+        fixed._fluid_sim = fluid_sim
 
         if concat_stitch_ind_arr.shape[0] and concat_stitch_w_arr.shape[0]:
             fixed.set_stitch(

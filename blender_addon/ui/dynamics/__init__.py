@@ -9,6 +9,9 @@ from . import (
     dyn_param_ops,
     material_map_ops,
     export_ops,
+    fluid_ops,
+    fluid_panel,
+    fluid_view_overlay,
     force_field_ops,
     group_ops,
     intersection_allowance_ops,
@@ -226,10 +229,10 @@ __all__ = [
     "OBJECT_OT_CopyPinOps",
     "OBJECT_OT_PastePinOps",
     # UI Lists
-    "OBJECT_UL_AssignedObjectsList",
-    "OBJECT_UL_IntersectionAllowanceObjectsList",
-    "OBJECT_UL_PinVertexGroupsList",
-    "OBJECT_UL_PinOperationsList",
+    "SHOWER1_OBJECT_UL_AssignedObjectsList",
+    "SHOWER1_OBJECT_UL_IntersectionAllowanceObjectsList",
+    "SHOWER1_OBJECT_UL_PinVertexGroupsList",
+    "SHOWER1_OBJECT_UL_PinOperationsList",
     # Dynamic parameter operators
     "SCENE_OT_AddDynParam",
     "SCENE_OT_RemoveDynParam",
@@ -242,12 +245,12 @@ __all__ = [
     "SCENE_OT_RemoveColliderKeyframe",
     # Panels
     "MAIN_PT_SceneConfiguration",
-    "DYNAMICS_PT_Groups",
-    "VISUALIZATION_PT_Visualization",
-    "STATISTICS_PT_Statistics",
+    "S1_DYNAMICS_PT_Groups",
+    "S1_VISUALIZATION_PT_Visualization",
+    "S1_STATISTICS_PT_Statistics",
     "SOLVER_OT_ExportStatisticsCSV",
-    "SNAPMERGE_PT_SnapAndMerge",
-    "UTILITY_PT_UtilityTools",
+    "S1_SNAPMERGE_PT_SnapAndMerge",
+    "S1_UTILITY_PT_UtilityTools",
     # Overlay functions
     "draw_overlay_callback",
     "apply_object_overlays",
@@ -273,11 +276,14 @@ def register():
     collision_window_ops.register()
     save_checkpoint_ops.register()
     force_field_ops.register()
+    fluid_ops.register()
     profile_ops.register()
     ui_lists.register()
     panels.register()
+    fluid_panel.register()
     statistics.register()
     overlay.register()
+    fluid_view_overlay.register()
     pdrd_force.register()
 
 
@@ -285,11 +291,14 @@ def unregister():
     """Unregister all classes and handlers"""
     from . import pdrd_force
     pdrd_force.unregister()
+    fluid_view_overlay.unregister()
     overlay.unregister()
     statistics.unregister()
+    fluid_panel.unregister()
     panels.unregister()
     ui_lists.unregister()
     profile_ops.unregister()
+    fluid_ops.unregister()
     force_field_ops.unregister()
     save_checkpoint_ops.unregister()
     collision_window_ops.unregister()

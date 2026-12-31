@@ -4,6 +4,8 @@
 # Review: Ryoichi Ando (ryoichi.ando@zozo.com)
 # License: Apache v2.0
 
+from contextlib import contextmanager
+
 import bpy  # pyright: ignore
 import gpu  # pyright: ignore
 from ..gpu_compat import point_uniform_shader, bind_shader, clear_point_shaders
@@ -108,6 +110,28 @@ _VIOLATION_POINT_SIZE = 16.0
 
 _direction_manager = DirectionPreviewManager()
 
+_overlay_defer_depth = 0
+_overlay_defer_dirty = False
+
+
+@contextmanager
+def defer_overlay_updates():
+    """Coalesce repeated overlay color refreshes inside a batch transaction."""
+    global _overlay_defer_depth, _overlay_defer_dirty
+    _overlay_defer_depth += 1
+    try:
+        yield
+    except BaseException:
+        _overlay_defer_depth = max(0, _overlay_defer_depth - 1)
+        if _overlay_defer_depth == 0:
+            _overlay_defer_dirty = False
+        raise
+    else:
+        _overlay_defer_depth = max(0, _overlay_defer_depth - 1)
+        if _overlay_defer_depth == 0 and _overlay_defer_dirty:
+            _overlay_defer_dirty = False
+            apply_object_overlays()
+
 
 def _rebuild_cached(name, key, build, *, force=False):
     """Run one scene-topology overlay builder at most once per *key*.
@@ -192,6 +216,25 @@ def _edit_overlay_needs_refresh(context, state):
             ):
                 return True
     return False
+
+
+def _point_batches(cache_name, points, shader, view_matrix, projection_matrix):
+    """Reuse point VBOs until geometry or camera clipping changes."""
+    matrix_key = tuple(value for matrix in (view_matrix, projection_matrix)
+                       for row in matrix for value in row)
+    key = (id(points), matrix_key)
+    cached = _overlay_cache.get(cache_name)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    grouped = {}
+    for vertex, size, color in points:
+        clip = projection_matrix @ view_matrix @ Vector((*vertex[:3], 1.0))
+        if clip.w > 0:
+            grouped.setdefault((float(size), tuple(color)), []).append(vertex)
+    batches = [(size, color, batch_for_shader(shader, "POINTS", {"pos": verts}))
+               for (size, color), verts in grouped.items()]
+    _overlay_cache[cache_name] = (key, batches)
+    return batches
 
 
 def draw_overlay_callback():
@@ -282,15 +325,20 @@ def draw_overlay_callback():
     # the later ones, so a quiet redraw (no rebuild fires) makes zero calls
     # while a rebuild frame fetches the (identical) depsgraph exactly once.
     depsgraph = None
+    # Reuse the ordered groups for this draw only. RNA is never carried
+    # across a later repaint, frame change, scene switch or undo.
+    groups = tuple(iterate_active_object_groups(scene)) if view_needs_rebuild else ()
     if rod_needs_rebuild:
+        _overlay_cache.pop("snap_point_vbos", None)
+        _overlay_cache.pop("pin_point_vbos", None)
         if depsgraph is None:
             depsgraph = context.evaluated_depsgraph_get()
 
         def _rebuild_rod():
-            _overlay_cache["rod_batches"] = _build_rod_batches(scene, depsgraph)
+            _overlay_cache["rod_batches"] = _build_rod_batches(scene, depsgraph, groups=groups)
 
         def _rebuild_pin():
-            _overlay_cache["pin_data"] = _build_pin_data(scene, depsgraph)
+            _overlay_cache["pin_data"] = _build_pin_data(scene, depsgraph, groups=groups)
 
         def _rebuild_snap():
             # Snap batches: prefer the PC2 cache, else sample the evaluated
@@ -315,7 +363,6 @@ def draw_overlay_callback():
     rod_batches = _overlay_cache["rod_batches"]
     snap_batches = _overlay_cache["snap_batches"]
     snap_points = _overlay_cache["snap_points"]
-
     if rod_batches:
         shader = gpu.shader.from_builtin("UNIFORM_COLOR")
         gpu.state.blend_set("ALPHA")
@@ -352,21 +399,8 @@ def draw_overlay_callback():
         gpu.state.depth_mask_set(False)
         gpu.state.program_point_size_set(True)
 
-        grouped: dict[tuple, list] = {}
-        for vertex, size, color in snap_points:
-            # Clip only points behind the camera (ndc.w <= 0), matching the
-            # pin_data block. Without this, snap markers behind the camera
-            # render as oversized degenerate dots under program_point_size.
-            clip = (
-                projection_matrix
-                @ view_matrix
-                @ Vector((vertex[0], vertex[1], vertex[2], 1.0))
-            )
-            if clip.w <= 0:
-                continue
-            grouped.setdefault((float(size), tuple(color)), []).append(vertex)
-        for (size, color), verts in grouped.items():
-            batch = batch_for_shader(shader, "POINTS", {"pos": verts})
+        for size, color, batch in _point_batches(
+                "snap_point_vbos", snap_points, shader, view_matrix, projection_matrix):
             bind_shader(shader)
             shader.uniform_float("color", color)
             shader.uniform_float("size", size)
@@ -388,25 +422,8 @@ def draw_overlay_callback():
         gpu.state.depth_mask_set(False)
         gpu.state.program_point_size_set(True)
 
-        grouped: dict[tuple, list] = {}
-        for vertex, size, color in pin_data:
-            # Clip only points behind the camera (ndc.w <= 0 in OpenGL convention).
-            # The GPU handles frustum clipping for points that are in front but
-            # outside the XY viewport, so we intentionally do NOT reject on
-            # |ndc.xy| > 1 or on ndc.z, Blender's window_matrix is OpenGL-style
-            # with ndc.z in [-1, 1], and a [0, 1] range would silently drop any
-            # pin in the front half of the frustum.
-            clip = (
-                projection_matrix
-                @ view_matrix
-                @ Vector((vertex[0], vertex[1], vertex[2], 1.0))
-            )
-            if clip.w <= 0:
-                continue
-            grouped.setdefault((float(size), tuple(color)), []).append(vertex)
-
-        for (size, color), verts in grouped.items():
-            batch = batch_for_shader(shader, "POINTS", {"pos": verts})
+        for size, color, batch in _point_batches(
+                "pin_point_vbos", pin_data, shader, view_matrix, projection_matrix):
             bind_shader(shader)
             shader.uniform_float("color", color)
             shader.uniform_float("size", size)
@@ -495,7 +512,7 @@ def draw_overlay_callback():
                 if depsgraph is None:
                     depsgraph = context.evaluated_depsgraph_get()
                 op_batches, op_labels = _build_operation_batches(
-                    scene, depsgraph, view_distance,
+                    scene, depsgraph, view_distance, groups=groups,
                 )
             # PDRD hinge axle gizmos. Drawn at the same TRIS site as pin
             # operations but independent of `hide_pin_operations`: a hinge is
@@ -504,7 +521,7 @@ def draw_overlay_callback():
                 if depsgraph is None:
                     depsgraph = context.evaluated_depsgraph_get()
                 h_batches, h_labels = _build_pdrd_hinge_batches(
-                    scene, depsgraph, view_distance,
+                    scene, depsgraph, view_distance, groups=groups,
                 )
                 op_batches = op_batches + h_batches
                 op_labels = op_labels + h_labels
@@ -647,13 +664,13 @@ def draw_overlay_callback():
                 vel_batches, vel_labels, lock_batches, rot_lock_batches = [], [], [], []
             else:
                 vel_batches, vel_labels = _build_velocity_arrow_batches(
-                    scene, view_distance,
+                    scene, view_distance, groups=groups,
                 )
                 lock_batches = _build_translation_lock_batches(
-                    scene, view_distance,
+                    scene, view_distance, groups=groups,
                 )
                 rot_lock_batches = _build_rotation_lock_batches(
-                    scene, view_distance,
+                    scene, view_distance, groups=groups,
                 )
             _overlay_cache["velocity_batches"] = vel_batches
             _overlay_cache["velocity_labels"] = vel_labels
@@ -765,9 +782,51 @@ def _draw_overlay_labels():
 _text_handler = None
 
 
+def _rebuild_overlay_after_load():
+    """Discard caches built before the loaded scene was fully evaluated.
+
+    On Blender 4.3-based builds the first POST_VIEW draw can run while the
+    freshly loaded scene still has stale euler/vertex-group evaluation, so
+    pin-operation batches are cached empty until the next explicit operator
+    (historically Transfer) bumps the overlay version. Reset the builder keys
+    once shortly after load and tag a redraw so the overlay appears by itself.
+    """
+    _overlay_cache.pop("empty_key", None)
+    _overlay_cache.pop("snap_point_vbos", None)
+    _overlay_cache.pop("pin_point_vbos", None)
+    _overlay_cache["version"] = -1
+    _overlay_cache["frame"] = -1
+    _overlay_cache["rod_key"] = None
+    _overlay_cache["pin_key"] = None
+    _overlay_cache["snap_key"] = None
+    _overlay_cache["view_version"] = -1
+    _overlay_cache["view_frame"] = -1
+    _overlay_cache["view_distance"] = 0.0
+    _overlay_cache["op_batches"] = []
+    _overlay_cache["op_labels"] = []
+    _overlay_cache["failures"].clear()
+    try:
+        from ...core.utils import redraw_all_windows
+        redraw_all_windows("VIEW_3D")
+    except Exception:
+        pass
+    return None
+
+
+def _overlay_on_load(*_args):
+    try:
+        from ...core import on_demand
+        on_demand.arm(_rebuild_overlay_after_load, 0.1)
+    except Exception:
+        pass
+
+
+_overlay_load_handler = None
+
+
 def register_overlay():
     """Register the overlay drawing handlers"""
-    global overlay_handler, _text_handler
+    global overlay_handler, _text_handler, _overlay_load_handler
     if overlay_handler is None:
         overlay_handler = bpy.types.SpaceView3D.draw_handler_add(
             draw_overlay_callback, (), "WINDOW", "POST_VIEW"
@@ -776,11 +835,22 @@ def register_overlay():
         _text_handler = bpy.types.SpaceView3D.draw_handler_add(
             _draw_overlay_labels, (), "WINDOW", "POST_PIXEL"
         )
+    if _overlay_load_handler is None:
+        _overlay_load_handler = bpy.app.handlers.persistent(_overlay_on_load)
+        if _overlay_load_handler not in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.append(_overlay_load_handler)
 
 
 def unregister_overlay():
     """Unregister the overlay drawing handlers"""
-    global overlay_handler, _text_handler
+    global overlay_handler, _text_handler, _overlay_load_handler
+    if _overlay_load_handler is not None:
+        try:
+            if _overlay_load_handler in bpy.app.handlers.load_post:
+                bpy.app.handlers.load_post.remove(_overlay_load_handler)
+        except Exception:
+            pass
+        _overlay_load_handler = None
     if overlay_handler is not None:
         bpy.types.SpaceView3D.draw_handler_remove(overlay_handler, "WINDOW")
         overlay_handler = None
@@ -794,10 +864,14 @@ def unregister_overlay():
 
 def refresh_bone_proxy_color(settings, scene):
     """Refresh one proxy after an author color edit without scanning objects."""
+    global _overlay_defer_dirty
+    if _overlay_defer_depth > 0:
+        _overlay_defer_dirty = True
+        return
     from ...core.uuid_registry import get_object_uuid
     from ...models.bone_bindings import effective_preview_color
     proxy = settings.proxy
-    if scene is None or proxy is None or not proxy.get('ppf_bone_proxy_owned', False):
+    if scene is None or proxy is None or not proxy.get('s1_bone_proxy_owned', False):
         return
     uid = get_object_uuid(proxy)
     hide = bool(get_addon_data(scene).state.hide_overlay_colors)
@@ -840,6 +914,11 @@ def apply_object_overlays():
     """
     from ...models.groups import invalidate_overlays
     from ...core.uuid_registry import get_object_uuid
+
+    global _overlay_defer_dirty
+    if _overlay_defer_depth > 0:
+        _overlay_defer_dirty = True
+        return
 
     scene = bpy.context.scene
     try:
@@ -888,10 +967,10 @@ def apply_object_overlays():
             if arm.type != 'ARMATURE':
                 continue
             for bone in arm.data.bones:
-                settings = bone.ppf_bone_physics
+                settings = bone.s1_bone_physics
                 proxy = settings.proxy
                 if (not settings.enabled or proxy is None or
-                        not proxy.get('ppf_bone_proxy_owned', False)):
+                        not proxy.get('s1_bone_proxy_owned', False)):
                     continue
                 if settings.preview_color_custom or (settings.collision_filter_enabled and any(settings.collision_group_layers)):
                     proxy_colors[proxy.as_pointer()] = effective_preview_color(settings, settings.physical_model)
@@ -901,7 +980,7 @@ def apply_object_overlays():
     # group (no UUID, or a UUID not in any active group) are not
     # touched.
     for obj in bpy.data.objects:
-        if obj.type not in ("MESH", "CURVE"):
+        if obj.type not in ("MESH", "CURVE", "CURVES"):
             continue
         uid = get_object_uuid(obj)
         if not uid:
@@ -933,22 +1012,14 @@ def _on_undo_redo(scene):
 
 
 def register():
+    from ...core.handler_utils import register_handler
     register_overlay()
-    # Drop any stale copies left by a previous reload (function identity
-    # changes across reloads so a plain `in` check wouldn't find them).
-    for lst in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
-        for h in list(lst):
-            if getattr(h, "__name__", "") == "_on_undo_redo":
-                lst.remove(h)
-    bpy.app.handlers.undo_post.append(_on_undo_redo)
-    bpy.app.handlers.redo_post.append(_on_undo_redo)
+    register_handler(bpy.app.handlers.undo_post, _on_undo_redo)
+    register_handler(bpy.app.handlers.redo_post, _on_undo_redo)
 
 
 def unregister():
-    for h in list(bpy.app.handlers.redo_post):
-        if getattr(h, "__name__", "") == "_on_undo_redo":
-            bpy.app.handlers.redo_post.remove(h)
-    for h in list(bpy.app.handlers.undo_post):
-        if getattr(h, "__name__", "") == "_on_undo_redo":
-            bpy.app.handlers.undo_post.remove(h)
+    from ...core.handler_utils import unregister_handler
+    unregister_handler(bpy.app.handlers.redo_post, _on_undo_redo)
+    unregister_handler(bpy.app.handlers.undo_post, _on_undo_redo)
     unregister_overlay()

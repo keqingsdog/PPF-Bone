@@ -6,7 +6,8 @@
 
 from ..models.groups import get_addon_data, iterate_active_object_groups
 from .pc2 import cleanup_mesh_cache, has_mesh_cache, preflight_cache_cleanup
-from .utils import _get_fcurves
+from .cache_ownership_index import build_cache_ownership_index
+from .utils import get_id_fcurves
 
 
 def validate_fetch_scene_membership(scene, map_by_uuid=None):
@@ -20,7 +21,7 @@ def validate_fetch_scene_membership(scene, map_by_uuid=None):
             if not uid or (map_by_uuid is not None and uid not in map_by_uuid):
                 continue
             obj = get_object_by_uuid(uid)
-            if obj is not None and obj.type in {"MESH", "CURVE"}:
+            if obj is not None and obj.type in {"MESH", "CURVE", "CURVES"}:
                 if obj.as_pointer() not in scene_objects:
                     raise ValueError(
                         f"Fetch target '{obj.name}' is not in the current Scene; "
@@ -36,21 +37,28 @@ def sync_scene_timeline_to_sim(scene, state) -> None:
     scene.frame_end = max(int(scene.frame_end), required_end)
 
 
-def preflight_clear_animation_ownership(context):
+def preflight_clear_animation_ownership(context, *, _index=None):
     """Refuse cross-owner Clear effects before timeline/cache/session mutation.
 
     This validates ownership and known IO refusals, not filesystem atomicity.
     Mesh modifiers belong to Objects, so independent Mesh Objects may share
     geometry; Curve playback/restoration writes its underlying data directly.
+
+    Builds the reusable per-pass cache-ownership index once and returns it
+    so the subsequent cleanup pass reuses the same mapping instead of
+    rescanning every Object/modifier. Pass ``_index`` to reuse an index the
+    caller already built.
     """
     from .uuid_registry import resolve_assigned
     scene = context.scene
+    if _index is None:
+        _index = build_cache_ownership_index()
     scene_objects = {obj.as_pointer() for obj in scene.objects}
     seen = set()
     for group in iterate_active_object_groups(scene):
         for assigned in group.assigned_objects:
             obj = resolve_assigned(assigned)
-            if obj is None or obj.type not in {"MESH", "CURVE"}:
+            if obj is None or obj.type not in {"MESH", "CURVE", "CURVES"}:
                 continue
             pointer = obj.as_pointer()
             if pointer in seen or not has_mesh_cache(obj):
@@ -63,7 +71,7 @@ def preflight_clear_animation_ownership(context):
                 raise ValueError(f"Clear Local Animation target '{obj.name}' belongs to multiple Scenes; "
                                  "make its ownership independent first.")
             from .curve_rod import curve_data_external_users
-            if obj.type == "CURVE" and curve_data_external_users(obj) > 1:
+            if obj.type in ("CURVE", "CURVES") and curve_data_external_users(obj) > 1:
                 raise ValueError(f"Clear Local Animation Curve '{obj.name}' shares its geometry; "
                                  "restoring it would also change another Object.")
             # Default Clear intentionally leaves unproven external Mesh files
@@ -71,11 +79,24 @@ def preflight_clear_animation_ownership(context):
             if obj.type == "CURVE":
                 from .pc2 import preflight_curve_handle_restore
                 preflight_curve_handle_restore(obj)
-            preflight_cache_cleanup(obj, allow_unproven_mesh=True)
+            preflight_cache_cleanup(obj, allow_unproven_mesh=True, _index=_index)
+    return _index
 
 
-def clear_animation_data(context, move_to_frame: bool = True):
-    preflight_clear_animation_ownership(context)
+def clear_animation_data(context, move_to_frame: bool = True, *, preflight: bool = True, ownership=None):
+    """Remove solver caches/animation for the objects assigned to active groups.
+
+    By default this re-runs the ownership preflight once (standalone callers
+    keep that behaviour). A caller that already ran
+    :func:`preflight_clear_animation_ownership` may pass the returned
+    ``ownership`` index and ``preflight=False`` so the shared-reference
+    check reuses that index instead of building another one; the index is
+    also forwarded to every :func:`cleanup_mesh_cache` call in the pass.
+    """
+    if preflight:
+        ownership = preflight_clear_animation_ownership(context, _index=ownership)
+    elif ownership is None:
+        ownership = None
     from .rigid_pose import clear_bone_pose_cache
     warnings = clear_bone_pose_cache(context.scene)
     if warnings:
@@ -90,6 +111,13 @@ def clear_animation_data(context, move_to_frame: bool = True):
     get_addon_data(context.scene).state.clear_fetched_frames()
     from .statistics_cache import clear_statistics_cache
     clear_statistics_cache()
+    from .pc2 import close_live_pc2_writers
+    close_live_pc2_writers()
+    try:
+        from .client import _invalidate_apply_target_cache
+        _invalidate_apply_target_cache()
+    except Exception:
+        pass
     for group in iterate_active_object_groups(context.scene):
         for assigned in group.assigned_objects:
             from .uuid_registry import resolve_assigned
@@ -101,19 +129,26 @@ def clear_animation_data(context, move_to_frame: bool = True):
                 # animated via move/spin/scale ops; drop it here. Rest-
                 # pose and fcurve-driven static objects have no cache,
                 # so cleanup_mesh_cache is a no-op for them.
-                if obj.type in ("MESH", "CURVE"):
-                    cleanup_mesh_cache(obj)
+                if obj.type in ("MESH", "CURVE", "CURVES"):
+                    cleanup_mesh_cache(obj, _index=ownership)
+                continue
+            # Hair Curves playback uses an owned attribute and node modifier;
+            # its original groom is never overwritten. Clear via the hair
+            # cache path, not the legacy spline restore path.
+            if obj.type == "CURVES":
+                if has_mesh_cache(obj):
+                    cleanup_mesh_cache(obj, _index=ownership)
                 continue
             # Clear curve animation (MESH_CACHE + PC2)
             if obj.type == "CURVE":
-                cleanup_mesh_cache(obj)
+                cleanup_mesh_cache(obj, _index=ownership)
                 continue
             if obj.type != "MESH":
                 continue
             # Remove the output MESH_CACHE modifier and its PC2 file.
             # Keyframed-pin PC2 caches use a separate key and are left
             # intact — their playback handler keeps driving the mesh.
-            cleanup_mesh_cache(obj)
+            cleanup_mesh_cache(obj, _index=ownership)
 
     return warnings
 
@@ -127,6 +162,9 @@ def _iterate_dynamic_objects(scene):
             obj = resolve_assigned(assigned)
             if not obj:
                 continue
+            # Snapshot only types whose original geometry is written by
+            # playback. Hair uses a separate position attribute, so neither
+            # Run nor Fetch should copy simulated points into the groom.
             if obj.type in ("MESH", "CURVE"):
                 yield obj
 
@@ -211,7 +249,6 @@ def _has_frame_one_geometry_keys(obj):
         return True
     if not obj.data.animation_data or not obj.data.animation_data.action:
         return False
-    action = obj.data.animation_data.action
     if obj.type == "MESH":
         path_prefixes = ("vertices[",)
     elif obj.type == "CURVE":
@@ -230,7 +267,7 @@ def _has_frame_one_geometry_keys(obj):
     # setting: this branch only ever reads files saved before the marker
     # existed, and back then every solve started at frame 1, so 1 is where
     # their anchor key actually sits.
-    for fc in _get_fcurves(action):
+    for fc in get_id_fcurves(obj.data):
         if not fc.data_path.startswith(path_prefixes):
             continue
         for kp in fc.keyframe_points:

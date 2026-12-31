@@ -84,7 +84,7 @@ def manifest_path_for(blend_path: str) -> Optional[str]:
     if not blend_path:
         return None
     basename = os.path.splitext(os.path.basename(blend_path))[0]
-    return os.path.join(os.path.dirname(blend_path), "data", basename, MANIFEST_FILENAME)
+    return os.path.join(os.path.dirname(blend_path), "shower1_data", basename, MANIFEST_FILENAME)
 
 
 def _legacy_manifest_paths(blend_path: str) -> list[str]:
@@ -165,9 +165,35 @@ def save_manifest(blend_path: str, manifest: ProjectManifest) -> None:
         raise
 
 
+# Bounded in-process cache for sha256 results.  The stored record keeps file
+# metadata (size, mtime_ns, inode) so a changed or replaced file is re-hashed
+# instead of reusing a stale digest.  The dict is capped to bound memory over
+# long sessions; old entries are evicted in insertion order.
+_SHA256_CACHE_MAX = 512
+_sha256_cache: dict[str, tuple[int, int, int, str]] = {}
+
+
+def _clear_sha256_cache() -> None:
+    """Drop every cached sha256 digest (primarily for tests / teardown)."""
+    _sha256_cache.clear()
+
+
 def sha256_file(path: str, chunk_size: int = 65536) -> str:
-    """Compute the sha256 of a file.  Returns empty string on error
-    (file missing, permission denied)."""
+    """Compute the sha256 of a file, with a bounded metadata-keyed cache.
+
+    Returns empty string on error (file missing, permission denied).  A cached
+    digest is reused only when size, mtime_ns and inode still match; a content
+    change (even same-size) updates the mtime and invalidates the entry, and a
+    replaced file is caught by the inode check.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    meta = (st.st_size, st.st_mtime_ns, st.st_ino)
+    cached = _sha256_cache.get(path)
+    if cached and cached[:3] == meta:
+        return cached[3]
     try:
         h = hashlib.sha256()
         with open(path, "rb") as f:
@@ -176,9 +202,14 @@ def sha256_file(path: str, chunk_size: int = 65536) -> str:
                 if not buf:
                     break
                 h.update(buf)
-        return h.hexdigest()
+        digest = h.hexdigest()
     except OSError:
         return ""
+    if len(_sha256_cache) >= _SHA256_CACHE_MAX:
+        for _ in range(max(1, _SHA256_CACHE_MAX // 8)):
+            _sha256_cache.pop(next(iter(_sha256_cache)), None)
+    _sha256_cache[path] = (meta[0], meta[1], meta[2], digest)
+    return digest
 
 
 def build_pc2_inventory(pc2_dir: str, active_uuids: set[str]) -> list[PC2Entry]:

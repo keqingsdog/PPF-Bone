@@ -19,7 +19,8 @@
     const float *quat, const float *quat_start,
     compute::atomic_float_t *frame_gradient,
     compute::atomic_float_t *frame_self_block, float *frozen_stiffness,
-    unsigned entry) {
+    unsigned first, unsigned entry) {
+    entry += first;
     if (entry >= record_count[0] || entry >= record_capacity) {
         return;
     }

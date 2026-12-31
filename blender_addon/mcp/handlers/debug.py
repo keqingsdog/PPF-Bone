@@ -26,7 +26,7 @@ def debug_data_send(data_size_mb: int = 1):
     if not com.is_server_running() or com.busy():
         raise MCPError("Cannot send test data: operator conditions not met")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.debug.data_send()
+    bpy.ops.s1_debug.data_send()
     return {
         "message": f"Test data send initiated ({data_size_mb}MB)",
         "data_size_mb": data_size_mb,
@@ -45,7 +45,7 @@ def debug_data_receive():
             "Cannot receive test data: operator conditions not met (system busy or no test data sent)"
         )
     # Use bpy.ops for the modal timer loop
-    bpy.ops.debug.data_receive()
+    bpy.ops.s1_debug.data_receive()
     return {
         "message": "Test data receive initiated",
         "note": "Check Blender info/error messages for transfer verification results",
@@ -71,7 +71,7 @@ def execute_server_command(server_script: str):
     if not com.is_connected() or not com.is_server_running() or com.busy():
         raise MCPError("Cannot execute server command: operator conditions not met")
     # Use bpy.ops for the modal timer loop
-    outcome = bpy.ops.debug.execute_server()
+    outcome = bpy.ops.s1_debug.execute_server()
     if "CANCELLED" in outcome:
         raise MCPError("Server command was not initiated; check the reported error.")
     return {
@@ -148,7 +148,7 @@ def delete_log_file(log_file_path: str):
 def git_pull_local():
     """Pull the latest changes from the local Git repository."""
     # Use bpy.ops for the modal subprocess loop
-    bpy.ops.debug.git_pull_local()
+    bpy.ops.s1_debug.git_pull_local()
     return {
         "message": "Local git pull initiated",
     }

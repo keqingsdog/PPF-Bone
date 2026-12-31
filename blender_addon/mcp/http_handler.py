@@ -113,7 +113,7 @@ _CAPABILITIES = {
 }
 
 _INSTRUCTIONS = (
-    "Drives ZOZO's Contact Solver add-on inside a running Blender. Each "
+    "Drives SHOWER1's Contact Solver add-on inside a running Blender. Each "
     "tool's description and input schema state what it needs and what it "
     "refuses; read them before calling it. Scene construction has a required "
     "order: connect, group, assign objects, constrain, set parameters, "

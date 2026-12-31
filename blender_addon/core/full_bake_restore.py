@@ -3,7 +3,7 @@ import json
 import bpy
 from . import single_bake_restore as single, rigid_pose, pc2
 from ..models.groups import get_addon_data
-KEY = 'ppf_full_bake_restore_v1'
+KEY = 's1_full_bake_restore_v1'
 
 
 def _cache_digest(path):
@@ -724,7 +724,7 @@ def commit(scene, tx, queue):
     tx['proxies']=single._proxy_snapshot(tx['bone'])
     for row in tx['items']:
         obj=row['obj']
-        entries = [e for e in queue if e.get('obj_type') == 'CURVE' and e.get('obj_uuid') == obj.get('_solver_uuid')]
+        entries = [e for e in queue if e.get('obj_type') == 'CURVE' and e.get('obj_uuid') == obj.get('_s1_solver_uuid')]
         if (obj.type == 'CURVE' and len(entries) == 1 and entries[0].get('n_frames') == 0
                 and entries[0].get('frames_done') == 0 and row.get('curve_source_binding')
                 and _is_zero_curve_cache(row.get('cache_path'), _curve_point_count(obj))):
@@ -963,7 +963,7 @@ def _restore(scene, validation_signatures):
         rigid_pose._targets(scene,index['receipt'])
     for row in bone.get('arms',[]):
         arm=row.get('arm')
-        if arm is None or any(name not in arm.pose.bones or arm.data.bones[name].ppf_bone_physics.bone_uuid!=uid for name,uid in row['bone_ids'].items()):raise ValueError('目标骨骼已删除或改绑，未修改场景。')
+        if arm is None or any(name not in arm.pose.bones or arm.data.bones[name].s1_bone_physics.bone_uuid!=uid for name,uid in row['bone_ids'].items()):raise ValueError('目标骨骼已删除或改绑，未修改场景。')
         if 'action' in row and row.get('action') is None:raise ValueError('原骨骼动画已删除，未修改场景。')
         if not single._valid_action_slot(row.get('action'),row):raise ValueError('原骨骼动画槽不可用，未修改场景。')
         if arm is None or not arm.animation_data or arm.animation_data.action!=row.get('baked_action') or single._action_signature(arm, compact=row['baked_signature'].startswith('curves-v3:'))!=row['baked_signature']:
@@ -1068,7 +1068,7 @@ def _keep_curve_outputs(scene, tx):
                       pc2._curve_pending_author_types.get(key,sentinel),
                       key in pc2._handles_freed,obj.get(curve_output.LEGACY_DETACHED_KEY,sentinel)))
     old_last=pc2._curve_last_frame
-    old_stale=scene.get('ppf_single_bake_session_stale',sentinel)
+    old_stale=scene.get('s1_single_bake_session_stale',sentinel)
     old_tx=tx.to_dict()
     try:
         for obj,key,legacy in plans:
@@ -1078,7 +1078,7 @@ def _keep_curve_outputs(scene, tx):
             pc2.unload_curve_cache(key)
         for source in _original_meshes(tx).values():
             source.use_fake_user = True
-        scene['ppf_single_bake_session_stale']=True
+        scene['s1_single_bake_session_stale']=True
         del scene[KEY]
     except BaseException as exc:
         errors=[]
@@ -1101,7 +1101,7 @@ def _keep_curve_outputs(scene, tx):
             except Exception as recovery_error:errors.append('handles: '+str(recovery_error))
         pc2._curve_last_frame=old_last
         for label,owner,key,value in (
-                ('stale flag',scene,'ppf_single_bake_session_stale',old_stale),
+                ('stale flag',scene,'s1_single_bake_session_stale',old_stale),
                 ('record',scene,KEY,old_tx)):
             try:restore_field(owner,key,value)
             except Exception as recovery_error:errors.append(label+': '+str(recovery_error))
@@ -1152,7 +1152,7 @@ def _discard(scene):
         mod=obj.modifiers.get(pc2.MODIFIER_NAME)
         expected=next((signature for signature in row['mod_signatures'] if json.loads(signature).get('name')==pc2.MODIFIER_NAME),None)
         if mod is not None and not mod.show_viewport and expected is not None and single._modifier_matches(mod,expected,row.get('cache_path')):obj.modifiers.remove(mod)
-    scene['ppf_single_bake_session_stale']=True
+    scene['s1_single_bake_session_stale']=True
     del scene[KEY]
 
 

@@ -51,10 +51,10 @@ def _choices(self, context):
     # Keep the numeric enum stable and the backing strings alive. Do not let
     # a second singleton claim independent parameters the solver cannot use.
     obj = self.id_data
-    if not obj or not hasattr(obj, "ppfmix_settings"):
+    if not obj or not hasattr(obj, "s1mix_settings"):
         return MATERIAL_ITEMS
     current = self.get("kind", 1)
-    taken = {s.get("kind", 1) for s in obj.ppfmix_settings.material_slots if s != self}
+    taken = {s.get("kind", 1) for s in obj.s1mix_settings.material_slots if s != self}
     return [row for row in ITEMS if row[3] == current or
             (row in MATERIAL_ITEMS and (row[0] in IDS or row[3] not in taken))]
 
@@ -77,7 +77,7 @@ def _set_kind(self, value):
     if value == _kind(self) or len(self.material_maps):
         return
     obj = self.id_data
-    cfg = obj.ppfmix_settings
+    cfg = obj.s1mix_settings
     # The selector is disabled for an occupied slot. Enforce the same rule
     # when another Blender operator tries to set the RNA property directly.
     if self.uid:
@@ -164,19 +164,19 @@ def _upgrade_shell(cfg, *, old_marks=False):
     if cfg.shell_young_version:
         return
     implicit = old_marks and not any(s.kind == "SHELL" for s in cfg.material_slots)
-    borrowed = cfg.ppfmix_young
+    borrowed = cfg.s1mix_young
     if implicit or any(s.kind == "SHELL" and s.legacy_defaults for s in cfg.material_slots):
-        if not cfg.is_property_set("ppfmix_shell_young") or cfg.ppfmix_shell_young == 0:
-            cfg.ppfmix_shell_young = borrowed
-    elif cfg.is_property_set("ppfmix_shell_young") and cfg.ppfmix_shell_young == 0:
-        cfg.ppfmix_shell_young = 1000.
+        if not cfg.is_property_set("s1mix_shell_young") or cfg.s1mix_shell_young == 0:
+            cfg.s1mix_shell_young = borrowed
+    elif cfg.is_property_set("s1mix_shell_young") and cfg.s1mix_shell_young == 0:
+        cfg.s1mix_shell_young = 1000.
     for slot in cfg.material_slots:
-        if slot.is_property_set("ppfmix_shell_young") and slot.ppfmix_shell_young > 0:
+        if slot.is_property_set("s1mix_shell_young") and slot.s1mix_shell_young > 0:
             continue
         if slot.kind == "SHELL":
-            slot.ppfmix_shell_young = cfg.ppfmix_shell_young if slot.legacy_defaults else borrowed
+            slot.s1mix_shell_young = cfg.s1mix_shell_young if slot.legacy_defaults else borrowed
         else:
-            slot.ppfmix_shell_young = 1000.
+            slot.s1mix_shell_young = 1000.
     cfg.shell_young_version = 1
 
 
@@ -187,7 +187,7 @@ def migrate_shell_files(*_):
     for obj in bpy.data.objects:
         if obj.type != "MESH" or obj.library or obj.override_library or mode.source_of(obj) != obj:
             continue
-        cfg = obj.ppfmix_settings
+        cfg = obj.s1mix_settings
         if cfg.shell_young_version:
             continue
         has_attrs = obj.data.attributes.get("ppf_shell") is not None
@@ -213,12 +213,12 @@ def add(cfg, kind, *, copy=None, legacy=False):
     name = unique_name(cfg, copy.name if copy else LABEL[kind])
     # CollectionProperty.add can invalidate earlier Python RNA wrappers.
     parent = parameter_owner(cfg, copy) if copy else cfg
-    values = {"ppfmix_" + key: getattr(parent, "ppfmix_" + key)
+    values = {"s1mix_" + key: getattr(parent, "s1mix_" + key)
               for role in IDS for key in PARAMETERS[role]}
     if not copy and not legacy:
         # + always starts with the official normalized value. Duplicate
         # intentionally clones the selected material instead.
-        values["ppfmix_shell_young"] = 1000.
+        values["s1mix_shell_young"] = 1000.
     from . import slot_weights
     maps = slot_weights.snapshot(copy) if copy else []
     if copy:
@@ -310,7 +310,7 @@ def hydrate(obj, *, focus=None):
     """Expose legacy assignments without rewriting a single element."""
     if not mode.integrated() or not obj or obj.type != "MESH" or obj.library or mode.source_of(obj) != obj:
         return
-    cfg = obj.ppfmix_settings
+    cfg = obj.s1mix_settings
     kinds = {s.kind for s in cfg.material_slots}
     old = cfg.active_material_index if cfg.material_slots else -1
     with live_mesh(obj) as mesh:
@@ -424,9 +424,9 @@ def native_rows(cfg, mesh, tri_ids, rod_ids, tet_ids, external=False):
             values = np.empty(len(uids), dtype=np.float32)
             for uid in np.unique(uids):
                 owner = parameter_owner(cfg, by_id[int(uid)])
-                value = getattr(owner, "ppfmix_" + key)
+                value = getattr(owner, "s1mix_" + key)
                 if key == "shell_young" and by_id[int(uid)].young_in_pa:
-                    value /= owner.ppfmix_shell_density
+                    value /= owner.s1mix_shell_density
                 values[uids == uid] = value
             result[stem] = values
     return result
@@ -437,9 +437,9 @@ def stamp(cfg):
     rows = []
     for slot in cfg.material_slots:
         owner = parameter_owner(cfg, slot)
-        vals = [getattr(owner, "ppfmix_" + k) for k in PARAMETERS.get(slot.kind, ())]
+        vals = [getattr(owner, "s1mix_" + k) for k in PARAMETERS.get(slot.kind, ())]
         if slot.kind == "SHELL" and slot.young_in_pa:
-            vals[0] /= owner.ppfmix_shell_density
+            vals[0] /= owner.s1mix_shell_density
         rows.append([slot.uid, CODE[slot.kind], *vals, *([0] * (3 - len(vals)))])
     return {"material_slots": np.asarray(rows, dtype=np.float64)} if rows else {}
 
@@ -474,7 +474,7 @@ def features_for_scene(obj, group, *, mesh=None):
     if mesh is None:
         with transfer_mesh(obj) as snapshot:
             return features_for_scene(obj, group, mesh=snapshot)
-    cfg = obj.ppfmix_settings
+    cfg = obj.s1mix_settings
     validate_registry(cfg)
     slots, defaults = {}, {}
     result = {"slots": slots}
@@ -482,7 +482,7 @@ def features_for_scene(obj, group, *, mesh=None):
     def record(uid, kind, name, owner, slot=None):
         entry = {"kind": kind, "name": name}
         for key in PARAMETERS.get(kind, ()):
-            value = getattr(owner, "ppfmix_" + key)
+            value = getattr(owner, "s1mix_" + key)
             if not np.isfinite(value):
                 raise ValueError(f"{name} 的 {key} 不是有效参数")
             if key == "shell_young" and value <= 0:
@@ -523,7 +523,7 @@ def features_for_scene(obj, group, *, mesh=None):
     if np.any((both > 1) & (roles["SHELL"] | (owners[:, 0] == owners[:, 1]))):
         raise ValueError("内部共面分区的材质标记冲突")
     missing = ~np.logical_or.reduce(tuple(roles.values()))
-    if missing.any() and cfg.ppfmix_cell_mesher != "EXTERNAL":
+    if missing.any() and cfg.s1mix_cell_mesher != "EXTERNAL":
         raise ValueError(f"{int(missing.sum())} 个面尚未指定物理材质")
     result["region_sides"] = owners[polys]
     result["triangles"] = triangles

@@ -20,7 +20,7 @@ GROUPS = {'physics': PHYSICS_FIELDS, 'collision': COLLISION_FIELDS, 'display': D
 
 def preset_directory():
     import bpy
-    path = bpy.utils.user_resource('SCRIPTS', path='presets/ppf_cross_link_settings', create=True)
+    path = bpy.utils.user_resource('SCRIPTS', path='presets/shower1_cross_link_settings', create=True)
     if not path:
         raise OSError('无法创建 Blender 用户预设目录')
     return Path(path)
@@ -160,10 +160,10 @@ def capture_preset(context, arm, name, source='ACTIVE'):
     from . import cross_links as author
     author.require_ready(context, arm, writable=False)
     if source == 'ACTIVE':
-        index = arm.ppf_cross_link_draft.active_index
-        if not 0 <= index < len(arm.ppf_cross_links):
+        index = arm.s1_cross_link_draft.active_index
+        if not 0 <= index < len(arm.s1_cross_links):
             raise ValueError('请选择一个当前连接作为保存来源')
-        target = arm.ppf_cross_links[index]
+        target = arm.s1_cross_links[index]
         author.endpoint(context, arm, target.bone_a_uuid)
         author.endpoint(context, arm, target.bone_b_uuid)
         matches = [row for row in author._records(arm) if row['link_uuid'] == target.link_uuid]
@@ -171,7 +171,7 @@ def capture_preset(context, arm, name, source='ACTIVE'):
             raise ValueError('当前连接身份缺失或重复，请先修复连接')
         values = matches[0]
     elif source == 'DRAFT':
-        target = arm.ppf_cross_link_draft
+        target = arm.s1_cross_link_draft
         if target.use_mass_defaults:
             raise ValueError('按质量初始化时灰色数值不是创建参数；请先切换为手动参数')
         values = {field: list(getattr(target, field)) if field == 'preview_color' else getattr(target, field)
@@ -199,14 +199,14 @@ def apply_preset(context, arm, document, target='SELECTED', mask=None):
         author.require_ready(context, arm)
     if target == 'SELECTED':
         identifiers = author.selected_link_ids(arm)
-        for row in arm.ppf_cross_links:
+        for row in arm.s1_cross_links:
             if row.link_uuid in identifiers:
                 author.endpoint(context, arm, row.bone_a_uuid, validate_pose=not display_only)
                 author.endpoint(context, arm, row.bone_b_uuid, validate_pose=not display_only)
         return author.edit(context, arm, identifiers, 'SET', **parameters)
     if target != 'DRAFT':
         raise ValueError('未知预设应用目标')
-    draft = arm.ppf_cross_link_draft
+    draft = arm.s1_cross_link_draft
     if mask['physics']:
         parameters['use_mass_defaults'] = False
     old = {field: list(getattr(draft, field)) if field == 'preview_color' else getattr(draft, field) for field in parameters}

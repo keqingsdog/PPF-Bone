@@ -15,6 +15,37 @@ def _uuid():
     return str(uuid.uuid4())
 
 
+def _duplicate_mmd_joints(arm, new_arm, ids, joints):
+    """Copy PMX records and give each copied joint independent identities."""
+    raw = arm.get('s1_mmd_joints_v1')
+    if raw is None:
+        return
+    records = json.loads(raw)
+    if not isinstance(records, list):
+        raise ValueError('PMX 关节记录格式无效，无法复制骨架')
+    copied = []
+    for row in records:
+        if not isinstance(row, dict):
+            raise ValueError('PMX 关节记录格式无效，无法复制骨架')
+        joint = deepcopy(row)
+        old_joint = joint.get('joint_uuid')
+        if not old_joint or old_joint in joints:
+            raise ValueError('PMX 关节身份缺失或重复，无法复制骨架')
+        for key in ('body_a_uuid', 'body_b_uuid'):
+            if joint.get(key) not in ids:
+                raise ValueError('PMX 关节引用未复制的刚体，无法复制骨架')
+            joint[key] = ids[joint[key]]
+        joint['joint_uuid'] = _uuid()
+        joints[old_joint] = joint['joint_uuid']
+        copied.append(joint)
+    new_arm['s1_mmd_joints_v1'] = json.dumps(copied, ensure_ascii=False)
+    sources = arm.get('s1_mmd_joint_sources_v1')
+    if sources is not None:
+        new_arm['s1_mmd_joint_sources_v1'] = {
+            joints[key]: value for key, value in sources.items() if key in joints
+        }
+
+
 def _author_material_plan(settings, group):
     """Preflight the actual group values before allocating a copied rig."""
     import struct
@@ -225,7 +256,7 @@ def _duplicate_curves(state, joints):
 def _commit_duplicate_curves(scene, before_raw, before_set, original, candidate, joint_ids):
     """Publish only new joint bindings; never rewrite unrelated RNA fields."""
     from ..models import restoring_curves as model
-    owner = scene.ppf_restoring_curves
+    owner = scene.s1_restoring_curves
     if candidate['document'] == original['document']:
         return None
     if owner.document_json != before_raw or owner.is_property_set('document_json') != before_set:
@@ -248,7 +279,7 @@ def _rollback_duplicate_curves(scene, journal):
         return True
     from ..models import restoring_curves as model
     from . import restoring_curve_presets as presets
-    owner = scene.ppf_restoring_curves
+    owner = scene.s1_restoring_curves
     raw = owner.document_json
     if raw == journal['after_raw']:
         if journal['before_set']:
@@ -297,10 +328,10 @@ def duplicate_rig(context, report=None):
         raise ValueError('请停止播放并 Clear 模拟输出、恢复作者状态后再复制骨架')
     validate_final_binding_ids(context.scene, None, [])
     bones = list(arm.data.bones)
-    bone_ids = {b.ppf_bone_physics.bone_uuid for b in bones if b.ppf_bone_physics.bone_uuid}
+    bone_ids = {b.s1_bone_physics.bone_uuid for b in bones if b.s1_bone_physics.bone_uuid}
     # Never quietly reconnect an external cross-rig edge to the source rig.
     for owner in (o for o in context.scene.objects if o.type == 'ARMATURE'):
-        for link in owner.ppf_cross_links:
+        for link in owner.s1_cross_links:
             endpoints = {link.bone_a_uuid, link.bone_b_uuid}
             if (owner == arm and not endpoints <= bone_ids) or (owner != arm and endpoints & bone_ids):
                 raise ValueError('骨架含跨骨架外部连接；请明确解除外部连接后复制')
@@ -308,7 +339,7 @@ def duplicate_rig(context, report=None):
     pin_plans = {}
     author_materials = {}
     for bone in bones:
-        s = bone.ppf_bone_physics
+        s = bone.s1_bone_physics
         if s.enabled and not s.proxy:
             raise ValueError(bone.name + '：启用的骨骼缺少代理')
         if s.proxy:
@@ -352,7 +383,7 @@ def duplicate_rig(context, report=None):
     internal_parents = []
     unsupported_parents = set()
     for bone in bones:
-        proxy = bone.ppf_bone_physics.proxy
+        proxy = bone.s1_bone_physics.proxy
         parent = proxy.parent if proxy else None
         chain, seen = [], set()
         while parent is not None and parent != arm:
@@ -371,12 +402,12 @@ def duplicate_rig(context, report=None):
     if unsupported_parents and report is not None:
         report({'WARNING'}, '兼容旧版复制：部分代理父级类型暂不支持精确复制，可能产生偏移；请检查副本')
     independently_copied = {obj for bone in bones for obj in
-                            (bone.ppf_bone_physics.proxy, bone.ppf_bone_physics.custom_object)
+                            (bone.s1_bone_physics.proxy, bone.s1_bone_physics.custom_object)
                             if obj is not None}
     _validate_driver_data_targets(arm, {arm} | independently_copied | set(internal_parents),
                                   independently_copied)
     root = get_addon_data(context.scene)
-    curve_owner = context.scene.ppf_restoring_curves
+    curve_owner = context.scene.s1_restoring_curves
     curve_raw = curve_owner.document_json
     curve_was_set = curve_owner.is_property_set('document_json')
     curve_state = read_state(context.scene)
@@ -386,9 +417,9 @@ def duplicate_rig(context, report=None):
     old_mode = arm.mode
     created_objects, created_data, created_groups, created_collections = [], [], [], []
     group_token = _uuid()
-    group_marker = '_ppf_rig_duplicate_transaction'
+    group_marker = '_s1_rig_duplicate_transaction'
     objects, ids = {}, {}
-    for value in [arm.ppf_armature_uuid, *(getattr(b.ppf_bone_physics, key)
+    for value in [arm.s1_armature_uuid, *(getattr(b.s1_bone_physics, key)
                   for b in bones for key in ('bone_uuid', 'body_uuid', 'joint_uuid', 'group_uuid'))]:
         if value:
             ids[value] = _uuid()
@@ -406,7 +437,7 @@ def duplicate_rig(context, report=None):
         # Object.copy retains author actions only. There are no source caches
         # at this point, and cached session/author-baseline tags never migrate.
         for key in list(obj.keys()):
-            if key.startswith('_solver') or key.startswith('_ppf') or key.startswith('ppf_proxy_edit') or key == 'ppf_bone_author_follow_v1':
+            if key.startswith('_solver') or key.startswith('_ppf') or key.startswith('ppf_proxy_edit') or key == 's1_bone_author_follow_v1':
                 del obj[key]
         return obj
 
@@ -415,7 +446,7 @@ def duplicate_rig(context, report=None):
             with material_write_guard():
                 new_arm = copy_object(arm)
                 new_arm.name = arm.name + ' 副本'
-                new_arm.ppf_armature_uuid = ids.get(arm.ppf_armature_uuid, _uuid())
+                new_arm.s1_armature_uuid = ids.get(arm.s1_armature_uuid, _uuid())
                 for collection in arm.users_collection:
                     if collection in tuple(context.scene.collection.children_recursive) or collection == context.scene.collection:
                         collection.objects.link(new_arm)
@@ -427,14 +458,14 @@ def duplicate_rig(context, report=None):
                     scaffold_only = source_parent.type == 'MESH' and source_parent not in independently_copied
                     copied_parent = copy_object(source_parent, share_data=scaffold_only)
                     if scaffold_only:
-                        for key in ('ppf_bone_proxy_owned', 'ppf_bone_uuid', 'ppf_armature_uuid', 'ppf_bone_proxy_object_container'):
+                        for key in ('s1_bone_proxy_owned', 's1_bone_uuid', 's1_armature_uuid', 's1_bone_proxy_object_container'):
                             copied_parent.pop(key, None)
-                    if source_parent.get('ppf_bone_proxy_object_container') == arm.ppf_armature_uuid:
-                        copied_parent['ppf_bone_proxy_object_container'] = new_arm.ppf_armature_uuid
+                    if source_parent.get('s1_bone_proxy_object_container') == arm.s1_armature_uuid:
+                        copied_parent['s1_bone_proxy_object_container'] = new_arm.s1_armature_uuid
                     else:
                         context.scene.collection.objects.link(copied_parent)
                 for bone in bones:
-                    s = bone.ppf_bone_physics
+                    s = bone.s1_bone_physics
                     if s.proxy:
                         proxy = copy_object(s.proxy)
                         # This temporary root link belongs to the new transaction.
@@ -453,8 +484,8 @@ def duplicate_rig(context, report=None):
                     for name, snapshot in groups.items()
                 }
                 for bone in bones:
-                    src = bone.ppf_bone_physics
-                    dst = new_arm.data.bones[bone.name].ppf_bone_physics
+                    src = bone.s1_bone_physics
+                    dst = new_arm.data.bones[bone.name].s1_bone_physics
                     # data.copy preserved settings, but before callbacks run all
                     # owner identifiers and pointers must become independent.
                     for key in ('bone_uuid', 'body_uuid', 'joint_uuid', 'group_uuid'):
@@ -474,10 +505,10 @@ def duplicate_rig(context, report=None):
                     basis = src.proxy.matrix_basis.copy()
                     legacy_world = src.proxy.matrix_world.copy() if bone.name in unsupported_parents else None
                     proxy.parent = new_arm if bone.name in unsupported_parents else objects.get(source_parent, source_parent)
-                    proxy['_solver_uuid'] = dst.body_uuid
-                    proxy['ppf_bone_proxy_owned'] = True
-                    proxy['ppf_bone_uuid'] = dst.bone_uuid
-                    proxy['ppf_armature_uuid'] = new_arm.ppf_armature_uuid
+                    proxy['_s1_solver_uuid'] = dst.body_uuid
+                    proxy['s1_bone_proxy_owned'] = True
+                    proxy['s1_bone_uuid'] = dst.bone_uuid
+                    proxy['s1_armature_uuid'] = new_arm.s1_armature_uuid
                     if legacy_world is None:
                         proxy.matrix_parent_inverse = inverse
                         proxy.matrix_basis = basis
@@ -504,13 +535,13 @@ def duplicate_rig(context, report=None):
                             raise ValueError(bone.name + '：复制作者材质值被限制；整架已撤回')
                 # Object.copy already copied links; replace their complete RNA
                 # rather than dropping author fields or external endpoints.
-                new_arm.ppf_cross_links.clear()
-                for link in arm.ppf_cross_links:
-                    copied = new_arm.ppf_cross_links.add()
+                new_arm.s1_cross_links.clear()
+                for link in arm.s1_cross_links:
+                    copied = new_arm.s1_cross_links.add()
                     restore_rna(copied, _remap_snapshot(snapshot_rna(link), ids, objects))
                     copied.link_uuid = _uuid()
                 for source, obj in objects.items():
-                    if source != arm and source.parent in objects and not source.get('ppf_bone_proxy_owned'):
+                    if source != arm and source.parent in objects and not source.get('s1_bone_proxy_owned'):
                         inverse = source.matrix_parent_inverse.copy()
                         basis = source.matrix_basis.copy()
                         obj.parent = objects[source.parent]
@@ -521,14 +552,15 @@ def duplicate_rig(context, report=None):
                         _remap_targets(obj.data, objects, data_targets)
                         for pose in obj.pose.bones:
                             _remap_targets(pose, objects, data_targets)
-                joints = {b.ppf_bone_physics.joint_uuid: new_arm.data.bones[b.name].ppf_bone_physics.joint_uuid
-                          for b in bones if b.ppf_bone_physics.joint_uuid}
+                joints = {b.s1_bone_physics.joint_uuid: new_arm.data.bones[b.name].s1_bone_physics.joint_uuid
+                          for b in bones if b.s1_bone_physics.joint_uuid}
+                _duplicate_mmd_joints(arm, new_arm, ids, joints)
                 curve_journal = _commit_duplicate_curves(context.scene, curve_raw, curve_was_set,
                                                         curve_state, _duplicate_curves(curve_state, joints),
                                                         set(joints.values()))
                 for bone in new_arm.data.bones:
-                    if bone.ppf_bone_physics.proxy:
-                        source_parent = arm.data.bones[bone.name].ppf_bone_physics.proxy.parent
+                    if bone.s1_bone_physics.proxy:
+                        source_parent = arm.data.bones[bone.name].s1_bone_physics.proxy.parent
                         # The proxy may have author-owned intermediate Empty
                         # parents between it and our managed container. Reuse
                         # the copied, explicitly owned container at any point
@@ -542,17 +574,17 @@ def duplicate_rig(context, report=None):
                                 raise ValueError('代理父级存在循环，无法安全复制')
                             seen_ancestors.add(source_ancestor)
                             if (source_ancestor.type == 'EMPTY'
-                                    and source_ancestor.get('ppf_bone_proxy_object_container') == arm.ppf_armature_uuid):
+                                    and source_ancestor.get('s1_bone_proxy_object_container') == arm.s1_armature_uuid):
                                 copied_container = objects.get(source_ancestor)
                                 break
                             source_ancestor = source_ancestor.parent
-                        manage_proxy(context.scene, new_arm, bone, bone.ppf_bone_physics.proxy,
+                        manage_proxy(context.scene, new_arm, bone, bone.s1_bone_physics.proxy,
                                      preserve_local=bone.name not in unsupported_parents, created_objects=created_objects,
                                      created_collections=created_collections,
                                      owned_container=copied_container)
                 context.view_layer.update()
                 for bone in new_arm.data.bones:
-                    if bone.ppf_bone_physics.proxy:
+                    if bone.s1_bone_physics.proxy:
                         validate_proxy_owner(new_arm, bone)
                 validate_final_binding_ids(context.scene, None, [])
             if old_mode != 'OBJECT':
@@ -564,9 +596,9 @@ def duplicate_rig(context, report=None):
             if old_mode == 'POSE':
                 bpy.ops.object.mode_set(mode='POSE')
             for bone in new_arm.data.bones:
-                if bone.ppf_bone_physics.proxy:
+                if bone.s1_bone_physics.proxy:
                     baseline_proxy(context.scene, new_arm, bone)
-                    mark_settings(bone.ppf_bone_physics, context)
+                    mark_settings(bone.s1_bone_physics, context)
             com.bone_physical_body_changed()
             for group in root.bone_material_groups:
                 if group.get(group_marker) == group_token:
@@ -609,7 +641,7 @@ def duplicate_rig(context, report=None):
 
 
 class PPF_OT_BoneRigDuplicate(bpy.types.Operator):
-    bl_idname = 'ppf.bone_rig_duplicate'
+    bl_idname = 's1_ppf.bone_rig_duplicate'
     bl_label = '复制骨架与代理'
     bl_description = '复制完整作者骨架、独立代理网格、材质、关节和内部连接；先 Clear 模拟输出'
     bl_options = {'REGISTER', 'UNDO'}
@@ -634,4 +666,7 @@ def register():
 
 
 def unregister():
-    bpy.utils.unregister_class(PPF_OT_BoneRigDuplicate)
+    try:
+        bpy.utils.unregister_class(PPF_OT_BoneRigDuplicate)
+    except RuntimeError:
+        pass

@@ -1,5 +1,5 @@
 # Fork modification: changed from the upstream baseline.
-"""State manipulation operators for bpy.ops.zozo_contact_solver.set().
+"""State manipulation operators for bpy.ops.shower1_contact_solver.set().
 
 Provides a unified `set` operator that writes to scene.state, scene.ssh_state,
 or ObjectGroup properties based on the key (and optional group_uuid).
@@ -66,10 +66,10 @@ def _coerce_value(prop_group, key, value_str):
         return value_str
 
 
-class ZOZO_CTS_OT_Set(bpy.types.Operator):
+class SHOWER1_CTS_OT_Set(bpy.types.Operator):
     """Set a scene/SSH/group property by key name with auto type conversion."""
 
-    bl_idname = "zozo_contact_solver.set"
+    bl_idname = "shower1_contact_solver.set"
     bl_label = "Set Property"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -157,7 +157,7 @@ class ZOZO_CTS_OT_Set(bpy.types.Operator):
 
 
 _classes = [
-    ZOZO_CTS_OT_Set,
+    SHOWER1_CTS_OT_Set,
 ]
 
 
@@ -168,4 +168,7 @@ def register():
 
 def unregister():
     for cls in reversed(_classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

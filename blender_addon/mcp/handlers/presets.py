@@ -104,7 +104,7 @@ _PROFILE_KINDS = {
     "SCENE": {
         "path_prop": "scene_profile_path",
         "selection_prop": "scene_profile_selection",
-        "clear_operator": "scene.clear_scene_profile",
+        "clear_operator": "s1_scene.clear_scene_profile",
         "needs_group": False,
         "needs_pin": False,
         "contents": (
@@ -121,7 +121,7 @@ _PROFILE_KINDS = {
     "MATERIAL": {
         "path_prop": "material_profile_path",
         "selection_prop": "material_profile_selection",
-        "clear_operator": "object.clear_material_profile",
+        "clear_operator": "s1_object.clear_material_profile",
         "needs_group": True,
         "needs_pin": False,
         "contents": "one dynamics group's material parameters",
@@ -131,7 +131,7 @@ _PROFILE_KINDS = {
     "PIN": {
         "path_prop": "pin_profile_path",
         "selection_prop": "pin_profile_selection",
-        "clear_operator": "object.clear_pin_profile",
+        "clear_operator": "s1_object.clear_pin_profile",
         "needs_group": True,
         "needs_pin": True,
         "contents": "the operations of one pin",
@@ -141,7 +141,7 @@ _PROFILE_KINDS = {
     "CONNECTION": {
         "path_prop": "profile_path",
         "selection_prop": "profile_selection",
-        "clear_operator": "ssh.clear_profile",
+        "clear_operator": "s1_ssh.clear_profile",
         "needs_group": False,
         "needs_pin": False,
         "contents": "the solver host connection settings",
@@ -1067,12 +1067,12 @@ def copy_material_parameters(group_uuid: str):
     group = get_active_group_by_uuid_helper(group_uuid)
     slot = get_group_index_by_uuid(group_uuid)
     _run_operator(
-        bpy.ops.object.copy_material_params,
-        "object.copy_material_params",
+        bpy.ops.s1_object.copy_material_params,
+        "s1_object.copy_material_params",
         group_index=slot,
     )
     wm = _window_manager()
-    if not getattr(wm, "material_clipboard_valid", False):
+    if not getattr(wm, "s1_material_clipboard_valid", False):
         raise MCPError(
             "The copy operator reported success but left the material "
             "clipboard marked empty, so a paste would refuse."
@@ -1111,22 +1111,22 @@ def paste_material_parameters(group_uuid: str):
     """
     group = get_active_group_by_uuid_helper(group_uuid)
     wm = _window_manager()
-    if not getattr(wm, "material_clipboard_valid", False):
+    if not getattr(wm, "s1_material_clipboard_valid", False):
         raise MCPError(
             "The material clipboard is empty. Call copy_material_parameters "
             "on the source group first; the clipboard lives on the window "
             "manager, so it does not survive a Blender restart."
         )
-    source_type = wm.material_clipboard_src_type or group.object_type
+    source_type = wm.s1_material_clipboard_src_type or group.object_type
     locked = locked_props(group)
-    candidates = _material_clipboard_names(wm.material_clipboard, source_type)
+    candidates = _material_clipboard_names(wm.s1_material_clipboard, source_type)
     pasted = sorted(name for name in candidates if name not in locked)
     kept_locked = sorted(name for name in candidates if name in locked)
 
     slot = get_group_index_by_uuid(group_uuid)
     _run_operator(
-        bpy.ops.object.paste_material_params,
-        "object.paste_material_params",
+        bpy.ops.s1_object.paste_material_params,
+        "s1_object.paste_material_params",
         group_index=slot,
     )
     _refresh_viewport(overlays=True)
@@ -1164,12 +1164,12 @@ def copy_pin_operations(group_uuid: str, vertex_group_identifier: str):
     group.pin_vertex_groups_index = pin_index
     slot = get_group_index_by_uuid(group_uuid)
     _run_operator(
-        bpy.ops.object.copy_pin_ops,
-        "object.copy_pin_ops",
+        bpy.ops.s1_object.copy_pin_ops,
+        "s1_object.copy_pin_ops",
         group_index=slot,
     )
     wm = _window_manager()
-    if not getattr(wm, "pin_ops_clipboard_valid", False):
+    if not getattr(wm, "s1_pin_ops_clipboard_valid", False):
         raise MCPError(
             "The copy operator reported success but left the pin operation "
             "clipboard marked empty, so a paste would refuse."
@@ -1181,7 +1181,7 @@ def copy_pin_operations(group_uuid: str, vertex_group_identifier: str):
         ),
         "group_uuid": group_uuid,
         "vertex_group_identifier": vertex_group_identifier,
-        "operation_count": len(wm.pin_ops_clipboard.operations),
+        "operation_count": len(wm.s1_pin_ops_clipboard.operations),
     }
 
 
@@ -1205,7 +1205,7 @@ def paste_pin_operations(group_uuid: str, vertex_group_identifier: str):
     group = get_active_group_by_uuid_helper(group_uuid)
     pin_item, pin_index = _resolve_pin_item(group, vertex_group_identifier)
     wm = _window_manager()
-    if not getattr(wm, "pin_ops_clipboard_valid", False):
+    if not getattr(wm, "s1_pin_ops_clipboard_valid", False):
         raise MCPError(
             "The pin operation clipboard is empty. Call copy_pin_operations "
             "on the source pin first; the clipboard lives on the window "
@@ -1215,8 +1215,8 @@ def paste_pin_operations(group_uuid: str, vertex_group_identifier: str):
     group.pin_vertex_groups_index = pin_index
     slot = get_group_index_by_uuid(group_uuid)
     _run_operator(
-        bpy.ops.object.paste_pin_ops,
-        "object.paste_pin_ops",
+        bpy.ops.s1_object.paste_pin_ops,
+        "s1_object.paste_pin_ops",
         group_index=slot,
     )
     return {

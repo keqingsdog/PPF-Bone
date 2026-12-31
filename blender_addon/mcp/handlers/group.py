@@ -119,8 +119,9 @@ def _add_pin_vertex_group_impl(
     group_uuid: str,
     vertex_group_identifier: str,
     indices: list[int] | None,
+    weights: list[float] | None = None,
 ) -> dict:
-    """Shared implementation for mesh and curve pin registration."""
+    """Shared implementation for mesh, curve and Hair Curves pin registration."""
     group = get_active_group_by_uuid_helper(group_uuid)
     obj_name, vg_name = _parse_pin_identifier(vertex_group_identifier)
 
@@ -133,8 +134,10 @@ def _add_pin_vertex_group_impl(
     if obj is not None:
         validate_pin_name_for_write(obj, vg_name)
     validate_stored_pin_items(group.pin_vertex_groups)
+    if weights is not None and (obj is None or obj.type != "CURVES" or indices is None):
+        raise ValidationError("Weights require Hair Curves with point indices")
     if obj is not None and indices is not None:
-        if obj.type != "CURVE":
+        if obj.type not in ("CURVE", "CURVES"):
             raise ValidationError(
                 f"'indices' is only valid for curve objects; "
                 f"'{obj_name}' is {obj.type}. A mesh pin names a vertex "
@@ -149,7 +152,28 @@ def _add_pin_vertex_group_impl(
             raise ValidationError(
                 "indices must be a list of integers for curve pins"
             ) from exc
-        obj[f"_pin_{vg_name}"] = json.dumps(encoded_indices)
+        if obj.type == "CURVES":
+            # A Hair Curves pin is a point attribute of that name: a boolean
+            # one, or a float one when the points carry weights.
+            from ...core.hair_curves import store_pin_indices
+
+            try:
+                encoded_weights = (
+                    None if weights is None
+                    else [float(weight) for weight in weights]
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    "weights must be a list of numbers for a Hair Curves pin"
+                ) from exc
+            try:
+                store_pin_indices(
+                    obj, vg_name, encoded_indices, encoded_weights,
+                )
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+        else:
+            obj[f"_pin_{vg_name}"] = json.dumps(encoded_indices)
 
     from ...core import mutation
 
@@ -183,7 +207,7 @@ def create_group(name: str = "", type: str = "SOLID"):
         )
 
     # Use UI operator instead of direct manipulation
-    bpy.ops.object.create_group()
+    bpy.ops.s1_object.create_group()
 
     # Get the newly created group info
     scene = bpy.context.scene
@@ -234,7 +258,7 @@ def delete_group(group_uuid: str):
     slot = get_group_slot_index(scene, group_uuid)
     if slot is None:
         raise MCPError(f"Group with UUID {group_uuid} has no slot")
-    bpy.ops.object.delete_group(group_index=slot)
+    bpy.ops.s1_object.delete_group(group_index=slot)
 
     return {
         "message": f"Deleted group with UUID {group_uuid}",
@@ -250,7 +274,7 @@ def delete_all_groups():
     deleted_count = len([g for g in iterate_object_groups(scene) if g.active])
 
     # Use UI operator for group deletion
-    bpy.ops.object.delete_all_groups()
+    bpy.ops.s1_object.delete_all_groups()
 
     return {
         "message": f"Deleted {deleted_count} groups",
@@ -275,7 +299,7 @@ def duplicate_group(group_uuid: str):
     before_uuids = {
         g.uuid for g in iterate_active_object_groups(scene) if g.uuid
     }
-    bpy.ops.object.duplicate_group(group_index=src_index)
+    bpy.ops.s1_object.duplicate_group(group_index=src_index)
 
     assign_display_indices(scene)
     new_group = None
@@ -327,7 +351,7 @@ def bake_group_animation(group_uuid: str, object_name: str):
     group_index = get_group_slot_index(bpy.context.scene, group_uuid)
     if group_index is None:
         raise MCPError(f"Group with UUID {group_uuid} has no slot")
-    bpy.ops.object.bake_animation("EXEC_DEFAULT", group_index=group_index)
+    bpy.ops.s1_object.bake_animation("EXEC_DEFAULT", group_index=group_index)
     return {
         "message": f"Baked animation for '{object_name}'",
         "group_uuid": group_uuid,
@@ -350,7 +374,7 @@ def bake_group_single_frame(group_uuid: str, object_name: str):
     group_index = get_group_slot_index(bpy.context.scene, group_uuid)
     if group_index is None:
         raise MCPError(f"Group with UUID {group_uuid} has no slot")
-    bpy.ops.object.bake_single_frame("EXEC_DEFAULT", group_index=group_index)
+    bpy.ops.s1_object.bake_single_frame("EXEC_DEFAULT", group_index=group_index)
     return {
         "message": f"Baked single frame for '{object_name}'",
         "group_uuid": group_uuid,
@@ -487,10 +511,11 @@ def add_objects_to_group(group_uuid: str, object_names: list[str]):
 
         # Mirror the UI operator's acceptance rule
         # (ui/dynamics/group_ops.py::OBJECT_OT_AddObjectsToGroup): a
-        # ROD group also accepts Bezier curves; every other group type
-        # is mesh-only.
+        # ROD group also accepts curves and Hair Curves; every other
+        # group type is mesh-only.
         is_acceptable = obj.type == "MESH" or (
-            obj.type == "CURVE" and target_group.object_type == "ROD"
+            obj.type in ("CURVE", "CURVES")
+            and target_group.object_type == "ROD"
         )
         if not is_acceptable:
             warnings.append(
@@ -529,7 +554,7 @@ def add_objects_to_group(group_uuid: str, object_names: list[str]):
         if any(obj is None or obj.name not in bpy.context.view_layer.objects for obj in objects):
             raise MCPError('A named object is unavailable in the current view layer')
         with _explicit_object_selection(objects):
-            result = bpy.ops.object.add_objects_to_group(group_index=group_index)
+            result = bpy.ops.s1_object.add_objects_to_group(group_index=group_index)
             if 'FINISHED' not in result:
                 raise MCPError('Adding the named objects was cancelled')
 
@@ -965,8 +990,9 @@ def _resolve_mesh_object(object_name: str):
     """Return the named object, raising unless it exists and is a MESH.
 
     Vertex groups are a mesh property. A curve carries its pinned control
-    points in a ``_pin_<name>`` custom property instead, written by
-    add_pin_vertex_group's ``indices`` argument.
+    points in a ``_pin_<name>`` custom property instead, and a Hair Curves
+    object its pinned points in a boolean or float point attribute, both
+    written by add_pin_vertex_group's ``indices`` argument.
     """
     obj = bpy.data.objects.get(object_name)
     if obj is None:
@@ -974,8 +1000,9 @@ def _resolve_mesh_object(object_name: str):
     if obj.type != "MESH":
         raise MCPError(
             f"Object '{object_name}' is type {obj.type}; only a MESH carries "
-            "vertex groups. A curve pins control points instead: pass 'indices' "
-            "to add_pin_vertex_group."
+            "vertex groups. A curve pins control points and a Hair Curves "
+            "object pins points instead: pass 'indices' to "
+            "add_pin_vertex_group."
         )
     return obj
 
@@ -1115,7 +1142,9 @@ def list_vertex_groups(object_name: str):
     to the group at any weight; a group holding zero vertices pins nothing.
 
     Only a MESH carries vertex groups. A curve's pinned control points live on
-    the curve object and are reported by list_pins once they are pinned.
+    the curve object, a Hair Curves object's pinned points in its boolean
+    or float point attributes, and both are reported by list_pins once they
+    are pinned.
 
     Refuses an object that is in Edit Mode. That session holds the geometry
     and the weights in a BMesh the mesh datablock does not receive until the
@@ -1203,6 +1232,7 @@ def add_pin_vertex_group(
     group_uuid: str,
     vertex_group_identifier: str,
     indices: list[int] | None = None,
+    weights: list[float] | None = None,
 ):
     """Add a vertex group to the pin list of a dynamics group.
 
@@ -1215,12 +1245,38 @@ def add_pin_vertex_group(
     control points are defined: they are written onto the curve as
     "_pin_<vertex_group_name>" and pinned in the same call.
 
+    For Hair Curves (object type CURVES), which has no vertex groups either,
+    a pin is a point attribute of that name: a boolean one holds the points
+    it marks, a float one every point with a weight above zero. 'indices'
+    writes one from point indices, where point i is the i-th point over all
+    curves in order, and pins it in the same call. Without 'indices' the name
+    has to be an attribute the object already carries, or "Roots", which
+    holds the first segment of every curve (its first two points) and is
+    derived from the curves each time it is read, so it follows a groom
+    through any edit. Roots keeps a strand on the scalp but does not fix the
+    direction it leaves in: a rod does not resist bending at a point that is
+    held exactly, so a strand turns about its second point. Hair attached to
+    a surface gets its Roots pin when it joins the group.
+
+    'weights' makes a Hair Curves pin a weighted one: one weight per entry of
+    'indices', each above 0 and at most 1. Once the pin pulls (use_pull on
+    set_pin_settings), each point is pulled with pull_strength times its own
+    weight, so a pull can fade along a strand. A pin that holds exactly holds
+    every listed point alike. Where two pins share a point the later pin in
+    the list wins it, so list a pin that holds the roots exactly AFTER a
+    weighted pin that covers them (move_pin_vertex_group reorders).
+
     Args:
         group_uuid: UUID of group
         vertex_group_identifier: Identifier in format "object_name::vertex_group_name"
-        indices: Curve control-point indices, for CURVE objects only
+        indices: Control-point indices of a CURVE, or point indices of a
+            Hair Curves object; refused for a mesh
+        weights: One weight per entry of indices, above 0 and at most 1,
+            for a Hair Curves object; refused for anything else
     """
-    return _add_pin_vertex_group_impl(group_uuid, vertex_group_identifier, indices)
+    return _add_pin_vertex_group_impl(
+        group_uuid, vertex_group_identifier, indices, weights,
+    )
 
 
 def _find_pin(group, group_uuid: str, vertex_group_identifier: str):
@@ -1298,7 +1354,12 @@ def remove_pin_vertex_group(group_uuid: str, vertex_group_identifier: str):
 
 @group_handler
 def list_pins(group_uuid: str):
-    """List all pins in a dynamics group.
+    """List all pins in a dynamics group, in list order.
+
+    Where two pins share a vertex the later one in this order wins it. A pin
+    reported as ``weighted`` is a Hair Curves pin stored as a float point
+    attribute: once it pulls, each point is pulled with ``pull_strength``
+    times its own weight.
 
     Args:
         group_uuid: UUID of group
@@ -1317,16 +1378,33 @@ def list_pins(group_uuid: str):
                 "pin_duration": int(pin_item.pin_duration),
                 "use_pull": bool(pin_item.use_pull),
                 "pull_strength": float(pin_item.pull_strength),
+                "weighted": _pin_is_weighted(pin_item, vg_name),
                 "operation_count": len(pin_item.operations),
             }
         )
     return {"group_uuid": group_uuid, "pins": pins, "pin_count": len(pins)}
 
 
+def _pin_is_weighted(pin_item, vg_name: str) -> bool:
+    """Whether a pin carries a weight per point, which scales its pull.
+
+    Only a Hair Curves pin stored as a float point attribute does. A mesh
+    pin holds every vertex of its group alike, whatever weight it was
+    painted with.
+    """
+    from ...core.hair_curves import is_hair_curves, pin_is_weighted
+    from ...core.uuid_registry import get_object_by_uuid
+
+    obj = get_object_by_uuid(pin_item.object_uuid) if pin_item.object_uuid else None
+    return is_hair_curves(obj) and pin_is_weighted(obj, vg_name)
+
+
 def _pin_membership_name(obj, vg_name: str) -> str:
     """Where a pin's vertices live on *obj*, named for an error message."""
     if obj.type == "CURVE":
         return f"custom property '_pin_{vg_name}'"
+    if obj.type == "CURVES":
+        return f"point attribute '{vg_name}'"
     return f"vertex group '{vg_name}'"
 
 
@@ -1388,10 +1466,36 @@ def _check_pin_rename_target(obj, obj_name: str, vg_name: str, new_name: str):
         # name longer than it can store, naming the limit, and the curve keeps
         # its indices. Only the mesh field above truncates instead.
         return
+    if obj.type == "CURVES":
+        from ...core.hair_curves import ROOTS_PIN_NAME, pin_exists
+
+        attribute = obj.data.attributes.get(vg_name)
+        if attribute is None and vg_name == ROOTS_PIN_NAME:
+            raise MCPError(
+                f"The '{ROOTS_PIN_NAME}' pin on Hair Curves '{obj_name}' is "
+                "derived from its curves and stored nowhere, so there is "
+                "nothing to rename. To pin another set of points, pass their "
+                "'indices' to add_pin_vertex_group under the name you want."
+            )
+        if attribute is None or not pin_exists(obj, vg_name):
+            raise MCPError(
+                f"Hair Curves '{obj_name}' carries no boolean or float point "
+                f"attribute named '{vg_name}' that can store a pin, so the "
+                f"pin '{obj_name}::{vg_name}' holds no points to rename. "
+                "Re-add the pin with add_pin_vertex_group and its indices."
+            )
+        if obj.data.attributes.get(new_name) is not None:
+            raise MCPError(
+                f"Hair Curves '{obj_name}' already carries an attribute named "
+                f"'{new_name}'. Blender would keep both by giving the renamed "
+                "one a numbered suffix, which is not the name asked for, so "
+                "pick a name the object does not already carry."
+            )
+        return
     raise MCPError(
         f"Object '{obj_name}' is type {obj.type}; a pin names a mesh vertex "
-        "group or a curve control-point set, so there is nothing to rename on "
-        "this object."
+        "group, a curve control-point set or a Hair Curves point attribute, "
+        "so there is nothing to rename on this object."
     )
 
 
@@ -1404,8 +1508,10 @@ def rename_pin_vertex_group(
     """Rename the vertex group a pin names, on the object and in the pin list.
 
     This renames the membership as well as the pin entry: on a mesh the
-    object's vertex group is renamed, and on a curve the "_pin_<name>"
-    property holding the pinned control points is. Anything else that names
+    object's vertex group is renamed, on a curve the "_pin_<name>"
+    property holding the pinned control points is, and on Hair Curves the
+    point attribute storing the pin is. The derived "Roots" pin of a Hair Curves
+    object has no stored membership and is refused. Anything else that names
     that vertex group, an armature or a modifier for instance, refers to it by
     name and stops finding it, so rename a group only the solver pin uses.
 
@@ -1465,7 +1571,7 @@ def rename_pin_vertex_group(
     selected = group.pin_vertex_groups_index
     try:
         group.pin_vertex_groups_index = index
-        result = bpy.ops.object.rename_pin_vertex_group(
+        result = bpy.ops.s1_object.rename_pin_vertex_group(
             "EXEC_DEFAULT", group_index=slot, new_name=wanted
         )
     finally:
@@ -1482,6 +1588,8 @@ def rename_pin_vertex_group(
     _, kept = decode_vertex_group_identifier(group.pin_vertex_groups[index].name)
     if obj.type == "MESH":
         stored = obj.vertex_groups.get(kept) is not None
+    elif obj.type == "CURVES":
+        stored = obj.data.attributes.get(kept) is not None
     else:
         stored = f"_pin_{kept}" in obj
     if not stored:
@@ -1562,7 +1670,7 @@ def move_pin_vertex_group(
     # directly, which is the path a tool call takes.
     _pin_order(group)  # validate every persisted row before changing selection/order
     group.pin_vertex_groups_index = index
-    result = bpy.ops.object.move_pin_vertex_group(
+    result = bpy.ops.s1_object.move_pin_vertex_group(
         "EXEC_DEFAULT", group_index=slot, direction=steps
     )
     if "FINISHED" not in result:

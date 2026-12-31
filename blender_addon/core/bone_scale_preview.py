@@ -19,11 +19,12 @@ def _redraw_scene(scene_id):
 
 
 def preview_basis(proxies, shapes):
-    """Conservative opt-in for entire batches of owned, baked plain meshes."""
+    """Allow GPU draw-only scaling for owned proxies without active deforming modifiers."""
     if len(proxies) != len(shapes) or not proxies:
         return False
     return all(shape in {'CAPSULE', 'BOX', 'SPHERE', 'CUSTOM'}
-               and proxy.data.shape_keys is None and not proxy.modifiers
+               and proxy.data.shape_keys is None
+               and not any(m.show_viewport and m.type != 'MESH_CACHE' for m in proxy.modifiers)
                and not proxy.constraints and not proxy.animation_data
                for proxy,shape in zip(proxies,shapes))
 

@@ -23,9 +23,14 @@ pub fn loaded_gate(device:&impl ppf_cts_compute::Device)->Result<serde_json::Val
 }
 pub fn verify_and_pack(prepared:&wire::PreparedCurves,scene:&Scene,data:&DataSet,root:&std::path::Path)->Result<Installed,String> {
     prepared.verify_unchanged(root)?;
-    wire::verify_mass(&prepared.sidecar,|target|crate::restoring_mass_authority::recompute(scene,data,&prepared.snapshot,target))?;
+    let mut authority = crate::restoring_mass_authority::BatchAuthority::new(
+        scene,
+        data,
+        !prepared.sidecar.mass_receipts.is_empty(),
+    )?;
+    wire::verify_mass(&prepared.sidecar,|target|authority.recompute(scene,data,&prepared.snapshot,target))?;
     for receipt in &prepared.sidecar.mass_receipts {
-        let actual=crate::restoring_mass_authority::recompute(scene,data,&prepared.snapshot,&receipt.target)?;
+        let actual=authority.recompute(scene,data,&prepared.snapshot,&receipt.target)?;
         let omega=2.*std::f64::consts::PI*receipt.frequency_hz;
         let close=|x:f64,y:f64|x.is_finite()&&y.is_finite()&&(x-y).abs()<=x.abs().max(y.abs())*1e-6;
         if !close(actual.metric_eff*omega*omega,receipt.resolved_stiffness)
@@ -34,7 +39,7 @@ pub fn verify_and_pack(prepared:&wire::PreparedCurves,scene:&Scene,data:&DataSet
         }
     }
     for b in &prepared.sidecar.bindings {
-        let actual=crate::restoring_mass_authority::target_geometry(scene,data,&prepared.snapshot,&b.target)?;
+        let actual=authority.target_geometry(scene,data,&prepared.snapshot,&b.target)?;
         match (&b.target,&actual) {
             (wire::Target::Stitch{row_index,rows_sha256,epsilon_m,rest_length_m},wire::Target::Stitch{row_index:a,rows_sha256:h,epsilon_m:e,rest_length_m:l})=>{
                 let close=|x:f64,y:f64|x.is_finite()&&y.is_finite()&&(x-y).abs()<=y.abs()*1e-6;
@@ -43,7 +48,7 @@ pub fn verify_and_pack(prepared:&wire::PreparedCurves,scene:&Scene,data:&DataSet
             _=>return Err("RESTORING_TARGET_INVALID: target family changed".into()),
         }
     }
-    let bindings=wire::pack_bindings(&prepared.sidecar,|target|crate::restoring_mass_authority::target_slot(scene,data,&prepared.snapshot,target))?;
+    let bindings=wire::pack_bindings(&prepared.sidecar,|target|authority.target_slot(scene,data,&prepared.snapshot,target))?;
     let (tables,bindings)=gpu::solver_space(&prepared.packed,&bindings,scene.args().world_scaling as f64)?;
     prepared.verify_unchanged(root)?;
     Ok(Installed{tables,bindings})

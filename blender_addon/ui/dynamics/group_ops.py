@@ -6,6 +6,7 @@
 
 from ...i18n import props as _ppf_props
 from ... import i18n as _ppf_i18n
+import time  # pyright: ignore
 import bpy  # pyright: ignore
 
 from bpy.types import Operator  # pyright: ignore
@@ -26,7 +27,7 @@ from .utils import cleanup_group_references_for_object, get_group_from_index, re
 class OBJECT_OT_CreateGroup(Operator):
     """Create a new dynamics group"""
 
-    bl_idname = "object.create_group"
+    bl_idname = "s1_object.create_group"
     bl_label = "Create Group"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -63,7 +64,7 @@ class OBJECT_OT_CreateGroup(Operator):
 class OBJECT_OT_DeleteGroup(Operator):
     """Delete the active group"""
 
-    bl_idname = "object.delete_group"
+    bl_idname = "s1_object.delete_group"
     bl_label = "Delete Group"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -118,7 +119,7 @@ class OBJECT_OT_DeleteGroup(Operator):
 class OBJECT_OT_DuplicateGroup(Operator):
     """Duplicate a dynamics group (material params only, no objects or pins)"""
 
-    bl_idname = "object.duplicate_group"
+    bl_idname = "s1_object.duplicate_group"
     bl_label = "Duplicate Group"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -168,7 +169,7 @@ class OBJECT_OT_DuplicateGroup(Operator):
 class OBJECT_OT_DeleteAllGroups(Operator):
     """Delete all groups"""
 
-    bl_idname = "object.delete_all_groups"
+    bl_idname = "s1_object.delete_all_groups"
     bl_label = "Delete All Groups"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -204,10 +205,71 @@ class OBJECT_OT_DeleteAllGroups(Operator):
         return {"FINISHED"}
 
 
+def _apply_hair_curves_defaults(group, obj, obj_uuid, is_first_object) -> list:
+    """Set what a Hair Curves object joining a Rod group implies, and return
+    one line per setting made so the operator can report it.
+
+    Three things about hair are already said by the object itself, so the
+    artist is not asked to say them again:
+
+    - Hair attached to a surface (``Curves.surface``) is held at its roots.
+      The ``Roots`` pin joins the pin list, where it can be removed.
+    - A groom is the shape the hair rests in. A group this object is the
+      first member of takes its rest angle from the initial geometry, so the
+      strands do not straighten.
+    - A strand is far thinner than anything a contact offset is meant to
+      describe. A group this object is the first member of takes a zero
+      contact offset, so the contact gap alone keeps a strand off the scalp
+      and off its neighbors. The offset a new Rod group starts with is the
+      radius of a rope, and hair combed closer to the head than that would
+      start inside it.
+
+    A group that already holds objects keeps the settings chosen for them.
+    """
+    from ...core.hair_curves import ROOTS_PIN_NAME
+    from ...core.uuid_registry import compute_vg_hash
+    from ...models.groups import encode_vertex_group_identifier
+    from .pin_ops import pin_already_exists
+
+    made = []
+    if obj.data.surface is not None and not pin_already_exists(
+        group, obj_uuid, ROOTS_PIN_NAME,
+    ):
+        pin = group.pin_vertex_groups.add()
+        pin.name = encode_vertex_group_identifier(obj.name, ROOTS_PIN_NAME)
+        pin.object_uuid = obj_uuid
+        pin.vg_hash = str(compute_vg_hash(obj, ROOTS_PIN_NAME))
+        made.append(
+            iface_(
+                "'{name}' is attached to '{surface}', so its roots are pinned"
+            ).format(name=obj.name, surface=obj.data.surface.name)
+        )
+    if is_first_object and group.bend_rest_angle_source == "FLAT":
+        group.bend_rest_angle_source = "FROM_GEOMETRY"
+        made.append(
+            iface_(
+                "Rest Angle set to From Initial Geometry so '{name}' keeps "
+                "its groom"
+            ).format(name=obj.name)
+        )
+    if is_first_object and (
+        group.contact_offset != 0.0 or group.contact_offset_rat != 0.0
+    ):
+        group.contact_offset = 0.0
+        group.contact_offset_rat = 0.0
+        made.append(
+            iface_(
+                "Contact Offset set to zero: a strand of '{name}' is held "
+                "off other surfaces by the Contact Gap alone"
+            ).format(name=obj.name)
+        )
+    return made
+
+
 class OBJECT_OT_AddObjectsToGroup(Operator):
     """Add selected objects to the active group"""
 
-    bl_idname = "object.add_objects_to_group"
+    bl_idname = "s1_object.add_objects_to_group"
     bl_label = "Add Selected Objects"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -244,7 +306,7 @@ class OBJECT_OT_AddObjectsToGroup(Operator):
             )
             for obj, obj_uid in selection_plan:
                 is_acceptable = obj.type == "MESH" or (
-                    obj.type == "CURVE" and group.object_type == "ROD"
+                    obj.type in ("CURVE", "CURVES") and group.object_type == "ROD"
                 )
                 if not obj_uid:
                     self.report(
@@ -317,9 +379,22 @@ class OBJECT_OT_AddObjectsToGroup(Operator):
                 if in_other:
                     continue
 
+                if obj.type == "CURVES":
+                    from ...core.hair_curves import refuse_unsimulatable
+                    from ...core.pin_reference import validate_pin_name_for_write
+                    try:
+                        refuse_unsimulatable(obj, group.name)
+                        validate_pin_name_for_write(obj, "Roots")
+                    except ValueError as exc:
+                        self.report({"ERROR"}, str(exc))
+                        continue
+                is_first_object = not len(group.assigned_objects)
                 item = group.assigned_objects.add()
                 item.name = obj.name
                 item.uuid = obj_uid
+                if obj.type == "CURVES":
+                    for line in _apply_hair_curves_defaults(group, obj, obj_uid, is_first_object):
+                        self.report({"INFO"}, line)
                 if group.object_type == "MIXED":
                     from ...mixed_mesh.slot_data import hydrate_group
                     hydrate_group(group)
@@ -379,7 +454,7 @@ class OBJECT_OT_AddObjectsToGroup(Operator):
 class OBJECT_OT_RemoveObjectFromGroup(Operator):
     """Remove the selected object from the group"""
 
-    bl_idname = "object.remove_object_from_group"
+    bl_idname = "s1_object.remove_object_from_group"
     bl_label = "Remove Object"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -421,6 +496,38 @@ _cleanup_generation = 0
 _cleanup_rebuilding = False
 _cleanup_timer = None
 _cleanup_identity_warning = None
+# P3: deletion-aware cleanup gating. A pure pose/object transform, viewport
+# orbit or proxy motion does not delete anything, so the full O(objects +
+# groups + bones) reconciliation must not be scheduled on every depsgraph
+# update. The cheap inventory signature below only changes when an object or
+# group appears/disappears; a cooldown coalesces bursts after a real
+# structural change.
+_last_inventory_sig = None
+_cleanup_pending = False
+_last_cleanup_ts = 0.0
+_CLEANUP_COOLDOWN = 0.8
+_last_cleanup_inventory_sig = None
+
+
+def _inventory_signature():
+    """Cheap fingerprint of scene structural inventory.
+
+    Pose/transform edits leave this unchanged; additions, deletions and group
+    creation/removal change it. It deliberately does not walk bones, proxy RNA
+    or every group's assignment list — those are the expensive part of the
+    reconciliation. Assignment-removal operators prune their own references,
+    so a deferred reconciliation does not need to fire on that alone.
+    """
+    scene = bpy.context.scene
+    if scene is None:
+        return None
+    root = get_addon_data(scene)
+    active_fixed = 0
+    for i in range(N_MAX_GROUPS):
+        group = getattr(root, f"object_group_{i}", None)
+        if group is not None and group.active:
+            active_fixed += 1
+    return (len(bpy.data.objects), len(root.bone_material_groups), active_fixed)
 
 
 def cleanup_identity_rebuilding():
@@ -476,6 +583,7 @@ def _apply_cleanup(generation=None):
     evaluation completes, so the writes are allowed.
     """
     global _cleanup_scheduled, _cleanup_timer, _cleanup_identity_warning
+    global _last_cleanup_ts, _cleanup_pending, _last_cleanup_inventory_sig
     if (not _cleanup_registered or _cleanup_rebuilding
             or generation is not None and generation != _cleanup_generation):
         return None
@@ -486,19 +594,44 @@ def _apply_cleanup(generation=None):
     _cleanup_scheduled = False
     _cleanup_timer = None
 
-    from .overlay import apply_object_overlays
-    from ...core.uuid_registry import resolve_assigned
-
     scene = bpy.context.scene
     if scene is None:
         return None
+    # Undo of a pose/property edit leaves the structural inventory identical.
+    # The full group/reference reconciliation cannot find anything in that
+    # case; skip it while still completing the generation resume.
+    inventory_sig = _inventory_signature()
+    if (_last_cleanup_inventory_sig is not None and inventory_sig == _last_cleanup_inventory_sig
+            and not _cleanup_pending):
+        _last_cleanup_ts = time.monotonic()
+        return None
+    _last_cleanup_inventory_sig = inventory_sig
+
+    from .overlay import apply_object_overlays
+    from ...core.uuid_registry import resolve_assigned
     # No reconciliation, name synchronization or group removal may precede
     # the complete identity admission. Ambiguity is not a missing object.
     from ...core.uuid_registry import get_object_by_uuid, UUIDOwnershipError
+    # One O(objects) pass: absent UUIDs are recognised without a full
+    # bpy.data.objects scan per deleted assignment (600 deletions used to be
+    # O(N*M) through the UUID cache warm-up path).
+    present_uuids = set()
+    for _obj in bpy.data.objects:
+        try:
+            _uid = _obj.get('_s1_solver_uuid')
+        except Exception:
+            continue
+        if _uid:
+            present_uuids.add(str(_uid))
+    resolved_objects = {}
     try:
         for group in iterate_active_object_groups(scene):
             for assigned in group.assigned_objects:
-                get_object_by_uuid(assigned.uuid)
+                aid = assigned.uuid
+                if not aid or aid not in present_uuids:
+                    continue
+                if aid not in resolved_objects:
+                    resolved_objects[aid] = get_object_by_uuid(aid)
     except UUIDOwnershipError as exc:
         warning = (int(scene.session_uid), str(exc))
         if warning != _cleanup_identity_warning:
@@ -523,6 +656,10 @@ def _apply_cleanup(generation=None):
             # reference (pin_items, merge_pairs, saved keyframes) is kept
             # coherent through the single reconciler in core/uuid_registry.
             # Do NOT write assigned.name directly here: it would skip siblings.
+            aid = assigned.uuid
+            if not aid or aid not in present_uuids:
+                indices_to_remove.append(i)
+                continue
             if resolve_assigned(assigned) is None:
                 indices_to_remove.append(i)
         selected_survives = (
@@ -568,6 +705,14 @@ def _apply_cleanup(generation=None):
     # the group is switched back on, and Transfer refuses it by name meanwhile
     # (``merge_pair_problem``).
 
+    # Record the completed scan so the cooldown can suppress redundant
+    # reconciliations; if a structural change arrived during cooldown, one
+    # further pass is scheduled after the cooldown window.
+    _last_cleanup_ts = time.monotonic()
+    if _cleanup_pending:
+        _cleanup_pending = False
+        _schedule_cleanup(delay=_CLEANUP_COOLDOWN)
+
     if changed:
         apply_object_overlays()
     return None
@@ -581,7 +726,22 @@ def _cleanup_deleted_objects(scene, depsgraph):
     mark that cleanup is needed and let a one-shot timer run the actual
     mutations from a permissive context.
     """
+    global _last_inventory_sig, _cleanup_pending
     if not _cleanup_registered or _cleanup_scheduled or _cleanup_rebuilding:
+        return
+    updates = getattr(depsgraph, 'updates', None)
+    if updates is not None and not updates:
+        return
+    sig = _inventory_signature()
+    if sig == _last_inventory_sig:
+        # No structural change: this update is a transform/pose/refresh only.
+        # The full reconciliation is unrelated to such edits.
+        return
+    _last_inventory_sig = sig
+    if time.monotonic() - _last_cleanup_ts < _CLEANUP_COOLDOWN:
+        # Within the post-scan cooldown: remember that a later pass is owed,
+        # but do not arm another full scan right now.
+        _cleanup_pending = True
         return
     _schedule_cleanup()
 
@@ -603,55 +763,56 @@ def _reset_cleanup_flag_on_load(*_args):
     If a file is saved mid-cycle (flag True), then reopened, the stale
     flag would suppress the next legitimate cleanup scheduling.
     """
-    global _cleanup_generation, _cleanup_rebuilding
+    global _cleanup_generation, _cleanup_rebuilding, _last_inventory_sig
+    global _cleanup_pending, _last_cleanup_ts, _last_cleanup_inventory_sig
     _cleanup_generation += 1
     _cleanup_rebuilding = False
+    _last_inventory_sig = None
+    _cleanup_pending = False
+    _last_cleanup_ts = 0.0
+    _last_cleanup_inventory_sig = None
     _cancel_cleanup_timer()
 
 
 def register():
     global _cleanup_registered, _cleanup_rebuilding, _cleanup_generation
+    global _last_inventory_sig, _cleanup_pending, _last_cleanup_ts, _last_cleanup_inventory_sig
+    from ...core.handler_utils import register_handler
     for cls in classes:
         _ppf_i18n.register_class(cls)
     _cleanup_registered = True
     _cleanup_rebuilding = False
     _cleanup_generation += 1
+    _last_inventory_sig = None
+    _cleanup_pending = False
+    _last_cleanup_ts = 0.0
+    _last_cleanup_inventory_sig = None
     _cancel_cleanup_timer()
-    bpy.app.handlers.depsgraph_update_post.append(_cleanup_deleted_objects)
-    for h in list(bpy.app.handlers.load_post):
-        if getattr(h, "__name__", "") == "_reset_cleanup_flag_on_load":
-            bpy.app.handlers.load_post.remove(h)
-    bpy.app.handlers.load_post.append(_reset_cleanup_flag_on_load)
+    register_handler(bpy.app.handlers.depsgraph_update_post, _cleanup_deleted_objects)
+    register_handler(bpy.app.handlers.load_post, _reset_cleanup_flag_on_load)
     for handlers, fn in ((bpy.app.handlers.undo_pre, _cleanup_before_identity_rebuild),
                          (bpy.app.handlers.redo_pre, _cleanup_before_identity_rebuild),
                          (bpy.app.handlers.undo_post, _cleanup_after_identity_rebuild),
                          (bpy.app.handlers.redo_post, _cleanup_after_identity_rebuild)):
-        for old in list(handlers):
-            if getattr(old, '__name__', '') == fn.__name__:
-                handlers.remove(old)
-        handlers.append(fn)
+        register_handler(handlers, fn)
 
 
 def unregister():
     global _cleanup_registered, _cleanup_scheduled
+    from ...core.handler_utils import unregister_handler
     _cleanup_registered = False
     _cancel_cleanup_timer()
     if bpy.app.timers.is_registered(_apply_cleanup):
         bpy.app.timers.unregister(_apply_cleanup)
     _cleanup_scheduled = False
-    # Remove all instances (handles reload where function identity changes)
-    handlers = bpy.app.handlers.depsgraph_update_post
-    for h in list(handlers):
-        if getattr(h, "__name__", "") == "_cleanup_deleted_objects":
-            handlers.remove(h)
-    for h in list(bpy.app.handlers.load_post):
-        if getattr(h, "__name__", "") == "_reset_cleanup_flag_on_load":
-            bpy.app.handlers.load_post.remove(h)
+    unregister_handler(bpy.app.handlers.depsgraph_update_post, _cleanup_deleted_objects)
+    unregister_handler(bpy.app.handlers.load_post, _reset_cleanup_flag_on_load)
     for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre,
                      bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
-        for fn in list(handlers):
-            if getattr(fn, '__name__', '') in ('_cleanup_before_identity_rebuild',
-                                              '_cleanup_after_identity_rebuild'):
-                handlers.remove(fn)
+        unregister_handler(handlers, "_cleanup_before_identity_rebuild")
+        unregister_handler(handlers, "_cleanup_after_identity_rebuild")
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

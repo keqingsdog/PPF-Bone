@@ -23,13 +23,13 @@ def fields():
         return bpy.props.FloatProperty(name=label, default=default, min=minimum,
                                        options=set(), **options)
 
-    def flag(label, description=""):
-        return bpy.props.BoolProperty(name=label, description=description, options=set())
+    def flag(label, description="", default=False):
+        return bpy.props.BoolProperty(name=label, description=description, default=default, options=set())
 
     arap = ("arap", "ARAP", "尽量保持局部刚性", 1)
     return {
         "solid_model": bpy.props.EnumProperty(name="材料模型", options=set(), items=(
-            arap, ("snhk", "Stable Neo-Hookean", "稳定 Neo-Hookean", 2))),
+            arap, ("snhk", "稳定 Neo-Hookean", "稳定 Neo-Hookean", 2))),
         "shell_model": bpy.props.EnumProperty(name="材料模型", options=set(), items=(
             arap, ("baraff-witkin", "Baraff–Witkin", "使用展开 UV 的经纬方向", 3))),
         "poisson": number("泊松比", .3, .0001, max=.4999, precision=4),
@@ -37,6 +37,10 @@ def fields():
         "solid_shrink": number("静止尺寸倍率", 1., .0001, precision=4),
         "rigid_open_base": flag("开口临时封底", "PDRD 开口临时闭合，仅用于体积和惯性；不添加碰撞面。改动后重新传输"),
         "solid_open_base": flag("开口临时封底", "仅求解副本生成体积；不改变原表面碰撞。改动后请重新传输"),
+        "shell_open_base": flag("Automatic temporary closure when inflating", "Only when inflation is enabled: use original boundary vertices for pressure only, never collision. Transfer again after changing.", default=True),
+        "shell_cap_preview": bpy.props.BoolProperty(
+            name="Preview pressure closure", description="Show the last successfully built pressure-only lid in cyan-blue. Never edit the source mesh.",
+            default=False, options=set(), update=_redraw_cap_preview),
         "solid_cap_preview": bpy.props.BoolProperty(
             name="预览封底", description="显示上次成功构建的实际外盖和共用接口；无需启动解算，不改模型",
             default=False, options=set(), update=_redraw_cap_preview),
@@ -60,7 +64,7 @@ def fields():
         "bend_initial": flag("以初始形状为弯曲静止形状"),
         "enable_limit": flag("限制拉伸", "Shell 启用时 U / V 倍率须同时为 1"),
         "strain_percent": number("允许拉伸", 5., .0001, subtype="PERCENTAGE", precision=3),
-        "enable_pressure": flag("充气", "每个闭合、朝外且可定向的 Shell 外壳须整壳同压；不能只给局部面加压"),
+        "enable_pressure": flag("充气", "Every connected Shell needs uniform pressure and outward normals; open shells require valid temporary pressure closure."),
         "pressure": number("气压 (Pa)", 1., .000001, precision=5),
         "use_damping": flag("自定形变阻尼", "关闭时使用该材质原有阻尼或组默认值"),
         "deform_damping": number("形变阻尼 (s)", precision=6),
@@ -105,12 +109,12 @@ def draw(body, slot, owner, base):
     for key in base:
         row = body.row(align=True)
         if key == "plate_stiffness":
-            row.enabled = owner.ppfmix_soft_plates
+            row.enabled = owner.s1mix_soft_plates
         if key.endswith("young"):
-            row.prop(owner, "ppfmix_" + key, text="Young 模量" if slot.young_in_pa else "Young / 密度")
+            row.prop(owner, "s1mix_" + key, text="Young 模量" if slot.young_in_pa else "Young / 密度")
             row.prop(slot, "young_in_pa")
         else:
-            row.prop(owner, "ppfmix_" + key)
+            row.prop(owner, "s1mix_" + key)
     if surface:
         body.prop(slot, "poisson")
     if kind == "RIGID":
@@ -139,7 +143,18 @@ def draw(body, slot, owner, base):
     if kind == "SHELL":
         gated("enable_pressure", "pressure")
         if slot.enable_pressure:
-            body.label(text="闭合外壳，法线朝外，整壳同压", icon="INFO")
+            row = body.row(align=True)
+            row.prop(slot, "shell_open_base")
+            row.prop(slot, "shell_cap_preview", toggle=True)
+            if slot.shell_open_base:
+                body.label(text="Pressure-only virtual lid; source and collision mesh are unchanged", icon="INFO")
+            body.label(text="Uniform pressure on the whole shell; outward normals required", icon="INFO")
+            if slot.shell_cap_preview:
+                from .cap_preview import preview_status
+                body.label(text=preview_status(slot), icon="INFO")
+                space=getattr(bpy.context,"space_data",None)
+                if getattr(space,"type",None)=="VIEW_3D" and not space.overlay.show_overlays:
+                    body.label(text="当前视图已关闭叠加层，请打开后查看", icon="HIDE_ON")
         pair("shrink_x", "shrink_y")
         pair("bend_warp", "bend_weft")
         if (slot.shell_model == "baraff-witkin" or slot.bend_warp or slot.bend_weft
@@ -209,7 +224,7 @@ def extra(slot, entry, owner):
         if slot.young_in_pa:
             key = "young" if kind == "SOLID" else kind.lower() + "_young"
             density = entry[kind.lower() + "_density"]
-            if getattr(owner, "ppfmix_" + key) <= 0 or density <= 0:
+            if getattr(owner, "s1mix_" + key) <= 0 or density <= 0:
                 raise ValueError(f"{slot.name}: 按 Pa 输入时须明确填写正的 Young 模量和密度")
             entry[key] /= density
     if slot.use_friction:

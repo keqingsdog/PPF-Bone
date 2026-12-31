@@ -128,7 +128,13 @@ def _contact_resolution(group, state, which, *, projected_proxy=None):
     if group.object_type == "SAND":
         return None, 0.0
     if group.use_group_bounding_box_diagonal:
-        from .mesh import compute_group_bounding_box_diagonal
+        from .mesh import compute_group_bounding_box_diagonal, use_object_contact_lengths
+        if use_object_contact_lengths(group):
+            # The native solver has no animated material table for Static.
+            # Route explicit relative keys through the existing refusal path.
+            if group.object_type == "STATIC":
+                return None, 0.0
+            return f"contact_{which}_rat", 1.0
         diagonal = compute_group_bounding_box_diagonal(group, projected_proxy=projected_proxy) * state.world_scaling
         return f"contact_{which}_rat", diagonal
     return f"contact_{which}", float(state.world_scaling)
@@ -228,7 +234,7 @@ _SOLID_ANIMATED_KEYS = frozenset({"friction", "contact-gap", "contact-offset"})
 
 
 def encode_param_anim(
-    state, groups, fps, start_frame, frame_count, map_schedules=None
+    state, groups, fps, start_frame, frame_count, map_schedules=None, *, contact_scale_witnesses=None,
 ):
     """Sample every keyframed material slider across the solve's frame range.
 
@@ -280,7 +286,7 @@ def encode_param_anim(
                     (
                         name
                         for name in sorted(candidates)
-                        if f"zozo_contact_solver.object_group_{slot}.{name}"
+                        if f"shower1_contact_solver.object_group_{slot}.{name}"
                         in by_path
                     ),
                     None,
@@ -294,7 +300,7 @@ def encode_param_anim(
                         "change into separate solves."
                     )
                 continue
-            fcurve = by_path.get(f"zozo_contact_solver.object_group_{slot}.{prop}")
+            fcurve = by_path.get(f"shower1_contact_solver.object_group_{slot}.{prop}")
             if fcurve is None:
                 continue
             if obj_type == "ROD":
@@ -366,7 +372,14 @@ def encode_param_anim(
     merged = {}
     for uuid, series in per_group.items():
         for key, values in series.items():
-            merged[f"{uuid}:{key}"] = values
+            contact_scale = (contact_scale_witnesses or {}).get(uuid)
+            # Apply the decimation tolerance to physical lengths. For a shared
+            # ratio the largest diagonal needs at least as many samples.
+            merged[f"{uuid}:{key}"] = (
+                [value * contact_scale for value in values]
+                if contact_scale is not None and key in ("contact-gap", "contact-offset")
+                else values
+            )
     merged.update(witness)
     keep = _drop_collinear(times, merged)
     times = [times[i] for i in keep]

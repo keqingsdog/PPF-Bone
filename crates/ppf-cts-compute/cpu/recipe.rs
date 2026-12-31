@@ -130,60 +130,79 @@ fn render_kernels(plan: &HostShim) -> (PathBuf, Vec<String>) {
     let generator = transcompiler();
     println!("cargo:rerun-if-changed={}", generator.display());
     let generated_root = plan.out_dir.join("kernelgen");
-    let mut declaring: Vec<String> = Vec::new();
-    for kernel in plan.kernels {
-        let source = plan.kernel_root.join(format!("{kernel}.kernel.cpp"));
-        if !source.exists() {
-            panic!(
-                "ppf-cts-compute: {} names no neutral kernel source. The caller's \
-                 kernel list names what its shim includes, so an entry with no \
-                 file behind it is a rename that did not reach that list.",
-                source.display()
-            );
+    // Each stem writes its own three files. Keep the build bounded by
+    // Cargo's job count and collect the names in deterministic order.
+    let workers = std::env::var("NUM_JOBS").ok()
+        .and_then(|n| n.parse::<usize>().ok()).unwrap_or(1)
+        .max(1).min(plan.kernels.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut declaring = std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for _ in 0..workers {
+            jobs.push(scope.spawn(|| {
+                let mut names = Vec::new();
+                while let Some(&kernel) = plan.kernels.get(
+                    next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ) {
+                    if render_host_kernel(plan, &generator, &generated_root, kernel) {
+                        names.push(kernel.to_owned());
+                    }
+                }
+                names
+            }));
         }
-        println!("cargo:rerun-if-changed={}", source.display());
-        let rendered = generated_root.join(format!("{kernel}.kernel.cpp"));
-        std::fs::create_dir_all(rendered.parent().unwrap()).unwrap_or_else(|e| {
-            panic!("ppf-cts-compute: cannot create {}: {e}", rendered.display())
-        });
-        let out = Command::new(std::env::var("PPF_KERNELGEN_PYTHON").unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() }))
-        .arg("-B")
-            .arg(&generator)
-            .arg("--target")
-            .arg("cpp")
-            .arg("--out")
-            .arg(&rendered)
-            .arg(&source)
-            .output()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "ppf-cts-compute: cannot run python3 {}: {e}. The host \
-                     target renders its kernels at build time, so python3 is a \
-                     build requirement for it.",
-                    generator.display()
-                )
-            });
-        if !out.status.success() {
-            panic!(
-                "ppf-cts-compute: rendering {} failed.\nstdout:\n{}\nstderr:\n{}",
-                source.display(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        if render_entry_artifacts(
-            &generator,
-            plan.kernel_root,
-            &source,
-            kernel,
-            &generated_root,
-            plan.handle_fields,
-        ) {
-            declaring.push((*kernel).to_string());
-        }
-    }
+        jobs.into_iter().flat_map(|job| job.join().expect("kernel renderer failed"))
+            .collect::<Vec<_>>()
+    });
     declaring.sort();
     (generated_root, declaring)
+}
+
+fn render_host_kernel(
+    plan: &HostShim, generator: &Path, generated_root: &Path, kernel: &str,
+) -> bool {
+    let source = plan.kernel_root.join(format!("{kernel}.kernel.cpp"));
+    if !source.exists() {
+        panic!(
+            "ppf-cts-compute: {} names no neutral kernel source. The caller's \
+             kernel list names what its shim includes, so an entry with no \
+             file behind it is a rename that did not reach that list.",
+            source.display()
+        );
+    }
+    println!("cargo:rerun-if-changed={}", source.display());
+    let rendered = generated_root.join(format!("{kernel}.kernel.cpp"));
+    std::fs::create_dir_all(rendered.parent().unwrap()).unwrap_or_else(|e| {
+        panic!("ppf-cts-compute: cannot create {}: {e}", rendered.display())
+    });
+    let out = Command::new(std::env::var("PPF_KERNELGEN_PYTHON").unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() }))
+    .arg("-B")
+        .arg(generator)
+        .arg("--target")
+        .arg("cpp")
+        .arg("--out")
+        .arg(&rendered)
+        .arg(&source)
+        .output()
+        .unwrap_or_else(|e| {
+            panic!(
+                "ppf-cts-compute: cannot run python3 {}: {e}. The host \
+                 target renders its kernels at build time, so python3 is a \
+                 build requirement for it.",
+                generator.display()
+            )
+        });
+    if !out.status.success() {
+        panic!(
+            "ppf-cts-compute: rendering {} failed.\nstdout:\n{}\nstderr:\n{}",
+            source.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    render_entry_artifacts(
+        generator, plan.kernel_root, &source, kernel, generated_root, plan.handle_fields,
+    )
 }
 
 /// Renders the entry point and argument record a neutral kernel declares.
@@ -303,7 +322,7 @@ fn compile(plan: &HostShim, generated_root: &Path) -> String {
         .flag_if_supported("-Werror=unknown-attributes")
         // Explanations for WHY these are separate translation units belong with
         // the files, so the caller supplies the list in the order it wants.
-        .files(plan.translation_units.iter().map(Path::new));
+        ;
 
     // EVERY FLAG ABOVE AND BELOW IS SPELLED FOR GCC AND CLANG, AND `cl.exe` TAKES
     // NONE OF THEM. `flag_if_supported` drops an unknown flag without a word, so
@@ -472,6 +491,29 @@ fn compile(plan: &HostShim, generated_root: &Path) -> String {
     // set on.
     build.flag_if_supported("-Wno-unknown-pragmas");
     build.flag_if_supported("-Wno-unused-function");
+    // Compile independent translation units within Cargo's job budget. Keep
+    // the original archive ordering and the same flags on every unit.
+    let workers = std::env::var("NUM_JOBS").ok().and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1).max(1).min(plan.translation_units.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut objects = std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for _ in 0..workers {
+            jobs.push(scope.spawn(|| {
+                let mut compiled = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(tu) = plan.translation_units.get(idx) else { break };
+                    let paths = build.clone().cargo_metadata(false).file(Path::new(tu)).compile_intermediates();
+                    compiled.push((idx, paths));
+                }
+                compiled
+            }));
+        }
+        jobs.into_iter().flat_map(|j| j.join().expect("host kernel compilation failed")).collect::<Vec<_>>()
+    });
+    objects.sort_by_key(|v| v.0);
+    for (_, files) in objects { build.objects(files); }
     build.compile(plan.lib_name);
     baseline
 }

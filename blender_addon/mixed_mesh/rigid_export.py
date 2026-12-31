@@ -82,6 +82,13 @@ def weld_plan(vertices, topology, rigid_faces, rod_edges, density, blocked=(), *
     x = np.asarray(vertices, dtype=np.float64)
     rigid = _elements(rigid_faces, 3, len(x), "dynamic rigid")
     rod = _elements(rod_edges, 2, len(x), "Rod")
+    lid = _elements(np.asarray(volume_only_rigid).reshape(-1, 3), 3, len(x), "volume-only rigid lid")
+    # The authoritative closed rigid mesh already carries the lid for volume
+    # and inertia; it must never enter the physical contact skin.
+    oriented = {tuple(f) for tri in rigid for f in (tri, np.roll(tri,1), np.roll(tri,2))}
+    lid_keys = {tuple(sorted(f)) for f in lid}
+    if len(lid_keys) != len(lid) or any(tuple(f) not in oriented for f in lid):
+        raise ValueError("刚体体积封盖必须是闭合刚体中方向一致的唯一三角面")
     if len(rod) and np.any(np.linalg.norm(x[rod[:,1]] - x[rod[:,0]], axis=1) <= 1e-12):
         raise ValueError("Rod 含零长度边")
     sr = topology.shell_surface_rows
@@ -109,9 +116,8 @@ def weld_plan(vertices, topology, rigid_faces, rod_edges, density, blocked=(), *
     # orientations. Remove BOTH contact copies, but not the tetrahedron,
     # the PDRD volume contribution or any solver node.
     keep = np.ones(len(surface), dtype=bool)
-    lids = {tuple(sorted(face)) for face in volume_only_rigid}
-    skin = np.asarray([tuple(sorted(f)) not in lids for f in rigid], dtype=bool)
-    interface_count = 0
+    skin = np.array([tuple(sorted(f)) not in lid_keys for f in rigid], dtype=bool)
+    interfaces = 0
     if len(np.union1d(attachments["Solid"], anchors)) >= 3:
         exterior = {tuple(sorted(f)): i for i, f in enumerate(surface)}
         for i, f in enumerate(rigid):
@@ -127,8 +133,8 @@ def weld_plan(vertices, topology, rigid_faces, rod_edges, density, blocked=(), *
             if same == (sign > 0):
                 raise ValueError("Solid / Static 与动态刚体位于接口同侧，体积发生重叠")
             keep[j] = skin[i] = False
-            interface_count += 1
-    return WeldPlan(body, shared, surface[keep], rigid[skin], interface_count, attachments)
+            interfaces += 1
+    return WeldPlan(body, shared, surface[keep], rigid[skin], interfaces, attachments)
 
 
 MANIFEST = "mixed-rigid-weld.json"

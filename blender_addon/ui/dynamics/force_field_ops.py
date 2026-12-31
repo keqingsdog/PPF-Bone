@@ -60,7 +60,7 @@ def check_unavailable_reason(context) -> str:
 class SCENE_OT_ForceFieldNewScript(Operator):
     """Create a Text holding a force field script template and use it"""
 
-    bl_idname = "scene.force_field_new_script"
+    bl_idname = "s1_scene.force_field_new_script"
     bl_label = "New Script"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -75,7 +75,7 @@ class SCENE_OT_ForceFieldNewScript(Operator):
 class SCENE_OT_ForceFieldBuiltins(Operator):
     """List every function, constant and construct a force field script may use"""
 
-    bl_idname = "scene.force_field_builtins"
+    bl_idname = "s1_scene.force_field_builtins"
     bl_label = "Built-in Functions"
 
     def execute(self, context):
@@ -110,7 +110,7 @@ class SOLVER_OT_ForceFieldCheck(AsyncOperator):
     """Compile the force field script on the connected server and report any
     error with its line, without transferring the scene"""
 
-    bl_idname = "solver.force_field_check"
+    bl_idname = "s1_solver.force_field_check"
     bl_label = "Compile and Check"
     timeout = 60.0
 
@@ -177,7 +177,7 @@ def _source(context, name):
 class SCENE_OT_ForceFieldChooseGroups(Operator):
     """Narrow this force field source to the groups you choose"""
 
-    bl_idname = "scene.force_field_choose_groups"
+    bl_idname = "s1_scene.force_field_choose_groups"
     bl_label = "Choose Groups"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -213,7 +213,7 @@ def _target_group_items(_self, context):
 class SCENE_OT_ForceFieldAddGroup(Operator):
     """Add a group this force field source pushes"""
 
-    bl_idname = "scene.force_field_add_group"
+    bl_idname = "s1_scene.force_field_add_group"
     bl_label = "Add Group"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -243,7 +243,7 @@ class SCENE_OT_ForceFieldAddGroup(Operator):
 class SCENE_OT_ForceFieldRemoveGroup(Operator):
     """Remove the highlighted group from this force field source"""
 
-    bl_idname = "scene.force_field_remove_group"
+    bl_idname = "s1_scene.force_field_remove_group"
     bl_label = "Remove Group"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -284,4 +284,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

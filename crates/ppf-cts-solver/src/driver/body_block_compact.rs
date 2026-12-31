@@ -1,5 +1,5 @@
 //! Sparse rigid projection with stable additions and contiguous pair storage.
-use super::{add_projected, all_zero, Block, FlatBodyMatrix, Joint, SparseBodyMatrix};
+use super::{add_projected, all_zero, Block, FlatBodyMatrix, FlatBodyMatrixF64, Joint, SparseBodyMatrix, SparseBodyMatrixF64};
 use std::collections::{BTreeMap, HashMap};
 
 type Matrix = [[f64; 6]; 6];
@@ -406,6 +406,23 @@ impl StreamScratch {
             blocks,
         })
     }
+
+    pub fn finish_flat_f64(&self, bodies: usize, free: &[usize]) -> Result<FlatBodyMatrixF64, &'static str> {
+        let mut blocks = reserve(self.entries.len())?;
+        for &(key, values) in &self.entries {
+            if values.iter().flatten().any(|value| !value.is_finite()) {
+                return Err("nonfinite result");
+            }
+            blocks.push((key, values));
+        }
+        let mut free_bodies = reserve(free.len())?;
+        free_bodies.extend_from_slice(free);
+        Ok(FlatBodyMatrixF64 {
+            body_count: bodies,
+            free: free_bodies,
+            blocks,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -476,6 +493,23 @@ impl Pairs {
         let mut free_bodies = reserve(free.len())?;
         free_bodies.extend_from_slice(free);
         Ok(SparseBodyMatrix {
+            body_count: bodies,
+            free: free_bodies,
+            blocks,
+        })
+    }
+
+    fn finish_f64(self, bodies: usize, free: &[usize]) -> Result<SparseBodyMatrixF64, &'static str> {
+        let mut blocks = BTreeMap::new();
+        for (key, values) in self.entries {
+            if values.iter().flatten().any(|value| !value.is_finite()) {
+                return Err("nonfinite result");
+            }
+            blocks.insert(key, values);
+        }
+        let mut free_bodies = reserve(free.len())?;
+        free_bodies.extend_from_slice(free);
+        Ok(SparseBodyMatrixF64 {
             body_count: bodies,
             free: free_bodies,
             blocks,
@@ -572,7 +606,7 @@ fn add_joint(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assemble(
+fn assemble_pairs(
     vbody: &[u32],
     prot: &[f32],
     bodies: usize,
@@ -581,7 +615,7 @@ pub(super) fn assemble(
     body_base: usize,
     joints: &[Joint<'_>],
     pair_limit: Option<usize>,
-) -> Result<SparseBodyMatrix, &'static str> {
+) -> Result<Pairs, &'static str> {
     if prot.len() != vbody.len().checked_mul(3).ok_or("extent")? {
         return Err("prot extent");
     }
@@ -646,5 +680,35 @@ pub(super) fn assemble(
     for joint in joints {
         add_joint(&mut pairs, joint, &slots, body_base, &mut joint_indices)?;
     }
-    pairs.finish(bodies, free)
+    Ok(pairs)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble(
+    vbody: &[u32],
+    prot: &[f32],
+    bodies: usize,
+    free: &[usize],
+    blocks: &[Block],
+    body_base: usize,
+    joints: &[Joint<'_>],
+    pair_limit: Option<usize>,
+) -> Result<SparseBodyMatrix, &'static str> {
+    assemble_pairs(vbody, prot, bodies, free, blocks, body_base, joints, pair_limit)?
+        .finish(bodies, free)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_f64(
+    vbody: &[u32],
+    prot: &[f32],
+    bodies: usize,
+    free: &[usize],
+    blocks: &[Block],
+    body_base: usize,
+    joints: &[Joint<'_>],
+    pair_limit: Option<usize>,
+) -> Result<SparseBodyMatrixF64, &'static str> {
+    assemble_pairs(vbody, prot, bodies, free, blocks, body_base, joints, pair_limit)?
+        .finish_f64(bodies, free)
 }

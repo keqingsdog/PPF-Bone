@@ -75,11 +75,14 @@ mod driver;
 mod cvec;
 mod cvecvec;
 mod data;
+mod fluid_sim;
+mod fluid_sim_frame;
 mod force_field;
 mod mesh;
 mod plastic_state;
 mod raw_vec;
 mod scene;
+mod shell_pressure_caps;
 #[cfg(unix)]
 mod signal_sidecar;
 mod statistics;
@@ -159,6 +162,8 @@ fn probe() -> i32 {
             // generated kernel-table and device probes.
             #[cfg(any(cuda_backend, feature = "cpu"))]
             println!("mixed-rigid-weld: 1");
+            #[cfg(any(cuda_backend, feature = "cpu"))]
+            println!("mixed-shell-pressure-caps: 1");
             println!("mixed-additive-goal: 1");
             #[cfg(any(cuda_backend, feature = "cpu"))]
             println!("mixed-static-anchors: 1");
@@ -273,7 +278,8 @@ fn main() {
         let probe = probe_restoring_backend(args::PcgPrecision::Fp32);
         println!("{}",serde_json::json!({"kind":"ppf.pmx_joints.capability","version":1,"required_feature":pmx_joints::FEATURE,
             "supported":probe.is_ok(),"backend":env!("PPF_BACKEND"),"semantic_version":1,
-            "model":"COMPLIANT_EULER_XYZ_BOX","limit_penalty_policy_versions":[1],"detail":probe.err()}));
+            "model":"COMPLIANT_EULER_XYZ_BOX","limit_penalty_policy_versions":[1],
+            "locked_mode_semantics":"soft_bullet_6dof","soft_lock_policy_version":1,"detail":probe.err()}));
         return;
     }
     if std::env::args().any(|arg|arg=="--cross-links-capability-json") {
@@ -431,6 +437,14 @@ fn main() {
         }
     }
     if program_args.load > 0 {
+        // The native checkpoint does not serialize transient pair exclusions.
+        // Both a resume with the option and a resume after removing it must fail
+        // before any file pruning or state publication.
+        if std::path::Path::new(&program_args.path).join(driver::escape::INPUT).try_exists().unwrap_or(true)
+            || std::path::Path::new(&program_args.output).join(driver::escape::EVENTS).try_exists().unwrap_or(true) {
+            eprintln!("PPF_ESCAPE_RESUME_UNSUPPORTED: temporary collision rules require a fresh solve (--load=0)");
+            std::process::exit(2);
+        }
         if let Err(e)=checkpoint_layout::validate(std::path::Path::new(&program_args.output)){eprintln!("{e}");std::process::exit(2);}
     }
     let info = git_info::get();
@@ -499,6 +513,8 @@ fn main() {
         let state_path=std::path::Path::new(&program_args.output).join(ppf_cts_formats::files::state_filename(program_args.load));
         let state_bytes=std::fs::read(&state_path).unwrap_or_else(|e|{eprintln!("CHECKPOINT_STATE_INVALID: {}: {e}",state_path.display());std::process::exit(2)});
         let decoded_state=checkpoint_state_marker::decode(&state_bytes).unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
+        shell_pressure_caps::validate_resume(scene.shell_pressure_caps.as_ref(),&dataset,decoded_state.shell_pressure_caps_binding.as_deref())
+            .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let plastic_bytes=match std::fs::read(&path_plastic) {Ok(b)=>Some(b),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>{eprintln!("CHECKPOINT_PLASTIC_INVALID: {e}");std::process::exit(2)}};
         checkpoint_state_marker::validate_plastic(&decoded_state.plastic_binding,plastic_bytes.as_deref(),plastic_state::PlasticKinds::of(&dataset).any()).unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         if let Some(plastic_data)=plastic_bytes.as_ref() {
@@ -1253,6 +1269,8 @@ fn prune_output_prefix(program_args: &ProgramArgs) {
         remove_files(&program_args.output, "display_pin", "bin", program_args.load);
         prune_pose_tail(&program_args.output, program_args.load)
             .expect("failed to retire superseded pose generations");
+        prune_fluid_tail(&program_args.output, program_args.load)
+            .expect("failed to retire superseded air generations");
         remove_files(
             &program_args.output,
             "statistics",
@@ -1679,6 +1697,7 @@ fn construct_fresh_dataset(scene:&Scene,mesh:&MeshSet,sim_args:&SimArgs,props:&m
             temp_constraint,
             pdrd_data,
             lock_data,
+            scene.shell_pressure_caps.as_ref(),
         )
 }
 fn fresh_authority_dataset(scene:&mut Scene)->DataSet {
@@ -1714,6 +1733,25 @@ fn probe_restoring_backend(precision: args::PcgPrecision) -> Result<String,Strin
     Ok(device)
 }
 
+
+// Air checkpoints may be sparse. A failed attempt may also have left air
+// without its state marker. Restrict deletion to the solver's canonical names.
+fn prune_fluid_tail(output: &str, load: i32) -> std::io::Result<()> {
+    use ppf_cts_formats::files::{FLUID_FRAME_PREFIX, FLUIDSTATE_PREFIX};
+    if load < 0 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative rewind frame")); }
+    for entry in std::fs::read_dir(output)? {
+        let item = entry?;
+        if !item.file_type()?.is_file() {continue;}
+        let filename = item.file_name();
+        let Some(name) = filename.to_str() else {continue;};
+        let Some(index) = name.strip_prefix(FLUID_FRAME_PREFIX)
+            .or_else(|| name.strip_prefix(FLUIDSTATE_PREFIX))
+            .and_then(|tail| tail.strip_suffix(".bin")) else {continue;};
+        let Ok(n) = index.parse::<i32>() else {continue;};
+        if n > load && n.to_string() == index {std::fs::remove_file(item.path())?;}
+    }
+    Ok(())
+}
 
 // Retire only previously published pose generations after a validated rewind.
 // Called by the existing post-restore prune entry, never by the publisher.

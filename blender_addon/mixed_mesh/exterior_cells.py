@@ -25,7 +25,7 @@ def scene_description(context, obj, group, features=None, *, mesh=None):
     """CBOR-friendly worker input. No active-object/selection dependencies."""
     from . import slot_data
 
-    if getattr(obj, "ppfmix_source", None):
+    if getattr(obj, "s1mix_source", None):
         raise ValueError("传输时请选择随心配原网格，不是派生解算表面")
     if mesh is None:
         with slot_data.transfer_mesh(obj) as snapshot:
@@ -37,7 +37,7 @@ def scene_description(context, obj, group, features=None, *, mesh=None):
 
     def checked_ids(kind, rows, supplied):
         ids = slot_data.indices(mesh, kind)[rows]
-        fallback = next((s.uid for s in obj.ppfmix_settings.material_slots
+        fallback = next((s.uid for s in obj.s1mix_settings.material_slots
                          if s.kind == kind), -slot_data.CODE[kind])
         ids[ids == 0] = fallback
         if not np.array_equal(ids, supplied):

@@ -80,6 +80,10 @@ struct OverlapInfo {
     // initializer rather than measurements. Set at the three sites that fill
     // the two fields above, and nowhere else.
     unsigned flagged;
+    // Internal to this one inlined query. An early return of the existing
+    // cap is not an independent equal-time collision. The host ABI is the
+    // separate three-field Overlap in shim_contact.cpp.
+    unsigned cap_exit;
 };
 
 // Flag a pair whose sweep frame has collapsed to a point. The two primitives
@@ -360,7 +364,7 @@ template <typename F, typename T, unsigned R, unsigned C, unsigned SPLIT>
 __device__ float ccd_helper(SM_THREAD const SMat<T, R, C> &x0,
                             SM_THREAD const SMat<T, R, C> &dx, float u_max,
                             F square_dist_func, float offset, float eps,
-                            float floor_gap, float max_t,
+                            float floor_gap, float max_t, float cap,
                             SM_THREAD OverlapInfo *overlap) {
     SMat<T, R, C> x = x0;
     SVec<float, R> w;
@@ -472,6 +476,21 @@ __device__ float ccd_helper(SM_THREAD const SMat<T, R, C> &x0,
     while (true) {
         if (!(d2 > park_squared)) {
             break;
+        }
+        // THE CALLER'S RUNNING MINIMUM IS REACHED (upstream 1.1.0 early
+        // exit). `cap` is the smallest time the caller has already folded (its
+        // own earlier hits, or the vertex-space fold that seeds an edge sweep),
+        // and the caller keeps `min(cap, result)`. Every state the loop has
+        // certified is a lower bound on what it would go on to return, so once
+        // a certified time is positive and at the cap, the rest of the sweep
+        // cannot lower the caller's minimum and returning the cap gives it the
+        // same minimum without the probes. The frame, parking levels and
+        // round-off allowance still use `max_t`, so every probe before this
+        // point is the same arithmetic; a caller with nothing folded passes
+        // `max_t` and this returns what the loop's own exits would.
+        if (toi > 0.0f && toi >= cap) {
+            overlap->cap_exit = 1u;
+            return cap;
         }
         lower_t = toi;
         float dist = SM_SQRT(d2);
@@ -659,8 +678,9 @@ __device__ inline float point_triangle_ccd_impl(
     SM_THREAD const Vec3f &t00, SM_THREAD const Vec3f &t01,
     SM_THREAD const Vec3f &t02, SM_THREAD const Vec3f &t10,
     SM_THREAD const Vec3f &t11, SM_THREAD const Vec3f &t12, float offset,
-    float ghat, float max_t, float ccd_eps,
+    float ghat, float max_t, float cap, float ccd_eps,
     SM_THREAD OverlapInfo *overlap) {
+    overlap->cap_exit = 0u;
     Vec3f dp = p1 - p0;
     Vec3f dt0 = t10 - t00;
     Vec3f dt1 = t11 - t01;
@@ -684,7 +704,7 @@ __device__ inline float point_triangle_ccd_impl(
         return ccd_helper<PointTriangleSquaredDist<_coord_, float, RetainInterior>, _coord_, 3,
                           4, 1>(x0.cast<_coord_>(), dx.cast<_coord_>(), u_max,
                                 dist_func, scale * offset, scale * ccd_eps,
-                                scale * park_floor(ghat), max_t, overlap);
+                                scale * park_floor(ghat), max_t, cap, overlap);
     } else {
         // A stationary pair still has the original strict separated-start
         // requirement. Do not bypass it merely because u_max is zero.
@@ -707,7 +727,8 @@ __device__ inline float point_triangle_ccd(
     SM_THREAD const Vec3f &t00, SM_THREAD const Vec3f &t01,
     SM_THREAD const Vec3f &t02, SM_THREAD const Vec3f &t10,
     SM_THREAD const Vec3f &t11, SM_THREAD const Vec3f &t12, float offset,
-    float ghat, float max_t, float ccd_eps, SM_THREAD OverlapInfo *overlap) {
+    float ghat, float max_t, float cap, float ccd_eps,
+    SM_THREAD OverlapInfo *overlap) {
 // Restrict the specialized arithmetic to the three CUDA sweep queries.
 #if defined(__CUDA_ARCH__)
     constexpr bool retain = Sweep;
@@ -715,15 +736,16 @@ __device__ inline float point_triangle_ccd(
     constexpr bool retain = false;
 #endif
     return point_triangle_ccd_impl<retain>(p0, p1, t00, t01, t02, t10, t11, t12,
-                                           offset, ghat, max_t, ccd_eps, overlap);
+                                           offset, ghat, max_t, cap, ccd_eps, overlap);
 }
 
 __device__ inline float point_edge_ccd(
     SM_THREAD const Vec3f &p0, SM_THREAD const Vec3f &p1,
     SM_THREAD const Vec3f &e00, SM_THREAD const Vec3f &e01,
     SM_THREAD const Vec3f &e10, SM_THREAD const Vec3f &e11, float offset,
-    float ghat, float max_t, float ccd_eps,
+    float ghat, float max_t, float cap, float ccd_eps,
     SM_THREAD OverlapInfo *overlap) {
+    overlap->cap_exit = 0u;
     Vec3f dp = p1 - p0;
     Vec3f dt0 = e10 - e00;
     Vec3f dt1 = e11 - e01;
@@ -746,7 +768,7 @@ __device__ inline float point_edge_ccd(
         return ccd_helper<PointEdgeSquaredDist<_coord_, float>, _coord_, 3, 3,
                           1>(x0.cast<_coord_>(), dx.cast<_coord_>(), u_max,
                              dist_func, scale * offset, scale * ccd_eps,
-                             scale * park_floor(ghat), max_t, overlap);
+                             scale * park_floor(ghat), max_t, cap, overlap);
     } else {
         return max_t;
     }
@@ -755,8 +777,9 @@ __device__ inline float point_edge_ccd(
 __device__ inline float point_point_ccd(
     SM_THREAD const Vec3f &p0, SM_THREAD const Vec3f &p1,
     SM_THREAD const Vec3f &q0, SM_THREAD const Vec3f &q1, float offset,
-    float ghat, float max_t, float ccd_eps,
+    float ghat, float max_t, float cap, float ccd_eps,
     SM_THREAD OverlapInfo *overlap) {
+    overlap->cap_exit = 0u;
     Vec3f dp = p1 - p0;
     Vec3f dq = q1 - q0;
     Mat3x2f x0;
@@ -778,7 +801,7 @@ __device__ inline float point_point_ccd(
         return ccd_helper<PointPointSquaredDist<_coord_, float>, _coord_, 3, 2,
                           1>(x0.cast<_coord_>(), dx.cast<_coord_>(), u_max,
                              dist_func, scale * offset, scale * ccd_eps,
-                             scale * park_floor(ghat), max_t, overlap);
+                             scale * park_floor(ghat), max_t, cap, overlap);
     } else {
         return max_t;
     }
@@ -789,8 +812,9 @@ __device__ inline float edge_edge_ccd(
     SM_THREAD const Vec3f &eb00, SM_THREAD const Vec3f &eb01,
     SM_THREAD const Vec3f &ea10, SM_THREAD const Vec3f &ea11,
     SM_THREAD const Vec3f &eb10, SM_THREAD const Vec3f &eb11, float offset,
-    float ghat, float max_t, float ccd_eps,
+    float ghat, float max_t, float cap, float ccd_eps,
     SM_THREAD OverlapInfo *overlap) {
+    overlap->cap_exit = 0u;
     Vec3f dea0 = ea10 - ea00;
     Vec3f dea1 = ea11 - ea01;
     Vec3f deb0 = eb10 - eb00;
@@ -814,7 +838,7 @@ __device__ inline float edge_edge_ccd(
         return ccd_helper<EdgeEdgeSquaredDist<_coord_, float>, _coord_, 3, 4,
                           2>(x0.cast<_coord_>(), dx.cast<_coord_>(), u_max,
                              dist_func, scale * offset, scale * ccd_eps,
-                             scale * park_floor(ghat), max_t, overlap);
+                             scale * park_floor(ghat), max_t, cap, overlap);
     } else {
         return max_t;
     }

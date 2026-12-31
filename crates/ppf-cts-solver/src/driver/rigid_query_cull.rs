@@ -19,6 +19,7 @@ fn cull_opt_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         !std::env::var_os("PPF_CPU_RIGID_CULL_OPT").is_some_and(|v| v == "0")
+            && !std::env::var_os("PPF_CPU_RIGID_QUERY_CULL_OPT").is_some_and(|v| v == "0")
     })
 }
 
@@ -355,6 +356,18 @@ impl<T> View<T> {
             let ptr = raw.cast::<T>();
             if ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 {
                 return Ok(Some(Self { ptr, count }));
+            }
+        }
+        // Wave 1 W1-D (AGG-14): the host backend serves `cpu_host_view`, not
+        // `host_view`; without this fallback every tree/query/prop read copied
+        // into scratch (prep_ms ~0.91 ms/solve on 24x32). Zero-copy is exact.
+        // PPF_CPU_RIGID_QUERY_CULL_OPT=0 restores the old copy path.
+        if device.info().backend == "host" && cull_opt_enabled() {
+            if let Some(raw) = unsafe { device.cpu_host_view(handle, 0, bytes)? } {
+                let ptr = raw.cast::<T>();
+                if ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 {
+                    return Ok(Some(Self { ptr, count }));
+                }
             }
         }
         // The Rust CPU backend serves this exact span through Device::read.

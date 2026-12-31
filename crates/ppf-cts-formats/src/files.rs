@@ -190,6 +190,18 @@ pub const DISPLAY_PIN_PREFIX: &str = "display_pin_";
 /// Trailing fragment of a per-frame display-pin name.
 pub const DISPLAY_PIN_SUFFIX: &str = ".bin";
 
+/// Leading fragment of a per-frame fluid simulator frame (`fluid_<N>.bin`).
+pub const FLUID_FRAME_PREFIX: &str = "fluid_";
+
+/// Trailing fragment of a per-frame fluid simulator frame.
+pub const FLUID_FRAME_SUFFIX: &str = ".bin";
+
+/// Leading fragment of a per-frame fluid simulator checkpoint (`fluidstate_<N>.bin`).
+pub const FLUIDSTATE_PREFIX: &str = "fluidstate_";
+
+/// Trailing fragment of a per-frame fluid simulator checkpoint.
+pub const FLUIDSTATE_SUFFIX: &str = ".bin";
+
 /// The scene's build-time solver payload (mesh topology, per-element
 /// properties and parameters, constraints). Written once per run, since
 /// nothing in it changes as the simulation advances; the one part that does,
@@ -261,4 +273,14 @@ pub fn plastic_filename(frame: i32) -> String {
 /// fragment and full-name forms cannot drift.
 pub fn display_pin_filename(frame: i32) -> String {
     format!("{DISPLAY_PIN_PREFIX}{frame}{DISPLAY_PIN_SUFFIX}")
+}
+
+/// Per-frame fluid simulator air frame written as `fluid_<N>.bin`.
+pub fn fluid_frame_filename(frame: i32) -> String {
+    format!("{FLUID_FRAME_PREFIX}{frame}{FLUID_FRAME_SUFFIX}")
+}
+
+/// Per-frame fluid simulator checkpoint written as `fluidstate_<N>.bin`.
+pub fn fluidstate_filename(frame: i32) -> String {
+    format!("{FLUIDSTATE_PREFIX}{frame}{FLUIDSTATE_SUFFIX}")
 }

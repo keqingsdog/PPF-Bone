@@ -627,6 +627,11 @@ pub(super) struct SymbolicPlan {
     /// Exact write position in `values` for each `(i, k in pat_i)`.
     pat_write_pos: Vec<u32>,
     total_nnz: usize,
+    /// True when this plan's ordering/factor pattern was borrowed from a cached
+    /// superset topology (W2-A `PPF_MIXED_SCHUR_SUPERSET`). Pattern arrays are the
+    /// superset plan's; `r_src_pos` maps into the subset's `upper_blocks` and uses
+    /// `old_col == u32::MAX` as a zero-block sentinel for superset-only edges.
+    superset_adapted: bool,
 }
 
 #[inline]
@@ -662,6 +667,84 @@ impl SymbolicPlan {
             }
         }
         true
+    }
+
+    /// Exact subset test `A ⊆ self.orig` on coalesced sorted upper columns:
+    /// every `(col, row)` edge of `upper_blocks` must appear in this plan's original
+    /// column rows. Never guesses by pair count or hash.
+    fn is_superset_of(&self, n: usize, upper_blocks: &[Vec<(u32, Mat3)>]) -> bool {
+        if self.n != n || upper_blocks.len() != n {
+            return false;
+        }
+        for col in 0..n {
+            let list = &upper_blocks[col];
+            let start = self.orig_col_ptr[col];
+            let end = self.orig_col_ptr[col + 1];
+            if list.len() > end - start {
+                return false;
+            }
+            let s_rows = &self.orig_row_idx[start..end];
+            for &(row, _) in list {
+                if s_rows.binary_search(&row).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Build a plan for a strict subset topology `upper_blocks` that reuses a
+    /// superset plan's minimum-degree permutation and filled L pattern. For a fixed
+    /// ordering, elimination fill of a subgraph is contained in elimination fill
+    /// of its supergraph, so `col_ptr`/`row_idx`/`pat_*` remain a valid (possibly
+    /// slightly wider) exact Cholesky pattern for the subset; superset-only `r_src_pos`
+    /// entries gather exact zero blocks so the numeric loop runs unchanged.
+    fn adapt_from_superset(
+        sup: &Self,
+        topo_hash: u64,
+        upper_blocks: &[Vec<(u32, Mat3)>],
+    ) -> Self {
+        let n = sup.n;
+        let mut orig_col_ptr = Vec::with_capacity(n + 1);
+        let mut orig_row_idx = Vec::new();
+        orig_col_ptr.push(0);
+        for list in upper_blocks.iter().take(n) {
+            for &(row, _) in list {
+                orig_row_idx.push(row);
+            }
+            orig_col_ptr.push(orig_row_idx.len());
+        }
+        let mut r_src_pos = Vec::with_capacity(sup.r_src_pos.len());
+        for &(oc, os, tr) in &sup.r_src_pos {
+            if oc == u32::MAX {
+                r_src_pos.push((u32::MAX, 0, false));
+                continue;
+            }
+            let oc_u = oc as usize;
+            let s_row = sup.orig_row_idx[sup.orig_col_ptr[oc_u] + os as usize];
+            match upper_blocks[oc_u].binary_search_by_key(&s_row, |&(r, _)| r) {
+                Ok(a_slot) => r_src_pos.push((oc, a_slot as u32, tr)),
+                Err(_) => r_src_pos.push((u32::MAX, 0, false)),
+            }
+        }
+        Self {
+            n,
+            topo_hash,
+            orig_col_ptr,
+            orig_row_idx,
+            perm: sup.perm.clone(),
+            iperm: sup.iperm.clone(),
+            r_col_ptr: sup.r_col_ptr.clone(),
+            r_row_idx: sup.r_row_idx.clone(),
+            r_src_pos,
+            col_ptr: sup.col_ptr.clone(),
+            row_idx: sup.row_idx.clone(),
+            pat_ptr: sup.pat_ptr.clone(),
+            pat_nodes: sup.pat_nodes.clone(),
+            pat_write_pos: sup.pat_write_pos.clone(),
+            total_nnz: sup.total_nnz,
+            superset_adapted: true,
+        }
     }
 
     fn analyze(n: usize, topo_hash: u64, upper_blocks: &[Vec<(u32, Mat3)>]) -> Option<Self> {
@@ -818,6 +901,7 @@ impl SymbolicPlan {
             pat_nodes,
             pat_write_pos,
             total_nnz,
+            superset_adapted: false,
         })
     }
 }
@@ -825,7 +909,11 @@ impl SymbolicPlan {
 /// Reusable symbolic plan cache + numeric/assembly scratch buffers.
 #[derive(Default)]
 pub(super) struct SymbolicCache {
-    plan: Option<Arc<SymbolicPlan>>,
+    /// Exact-topology symbolic plans, most-recently-used first. Every hit is
+    /// verified against the full `(col, row)` topology by `SymbolicPlan::matches`
+    /// (never by pair count or hash alone); only the elimination plan is reused,
+    /// numeric values are always refactored.
+    plans: Vec<Arc<SymbolicPlan>>,
     x_acc: Vec<Mat3>,
     r_vals: Vec<Mat3>,
     shifted_diag: Vec<Mat3>,
@@ -843,27 +931,185 @@ pub(super) struct SymbolicCache {
     pub(super) upper_blocks: Vec<Vec<(u32, Mat3)>>,
     pub(super) cache_hits: u64,
     pub(super) cache_misses: u64,
+    pub(super) superset_hits: u64,
+    pub(super) superset_resets: u64,
     pub(super) last_cache_hit: bool,
+    /// Last symbolic lookup class for `W2A_AMM_SYMNUM` probe: 1 = exact hit on an
+    /// exact-analyzed plan, 2 = new superset adaptation, 3 = full `analyze` miss,
+    /// 4 = exact hit on a previously adapted plan.
+    last_plan_kind: u8,
+    last_sym_ms: f64,
+    last_nnz_ratio: f64,
 }
 
 impl SymbolicCache {
-    fn get_or_analyze(
+    /// W1-B gate: exact symbolic-plan reuse is ON by default. `PPF_MIXED_SCHUR_SYMBOLIC_REUSE=0`
+    /// restores the uncached path; `PPF_MIXED_SCHUR_SYMBOLIC_SLOTS` (default 4, 1..=16)
+    /// bounds the number of retained exact-topology plans.
+    fn symbolic_slots() -> usize {
+        static SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *SLOTS.get_or_init(|| {
+            if std::env::var_os("PPF_MIXED_SCHUR_SYMBOLIC_REUSE").is_some_and(|v| v == "0") {
+                return 0;
+            }
+            std::env::var_os("PPF_MIXED_SCHUR_SYMBOLIC_SLOTS")
+                .and_then(|v| v.to_str().and_then(|s| s.parse::<usize>().ok()))
+                .map_or(4, |n| n.clamp(1, 16))
+        })
+    }
+
+    /// W2-A superset SymbolicPlan reuse: `Some((max_edge_ratio, max_l_ratio))` or None.
+    /// `PPF_MIXED_SCHUR_SUPERSET` defaults OFF (`=1` enables; `=0`/unset = Wave 1 exact-only).
+    /// Anti-bloat guards: candidate superset's original off-diagonal nnz must be at
+    /// most `max_edge_ratio` times current nnz (`PPF_MIXED_SCHUR_SUPERSET_MAX_EDGE_RATIO`,
+    /// default 1.35, 1.0..=4.0) and its filled L nnz at most `max_l_ratio` times the
+    /// minimum L nnz among same-size cached plans (`PPF_MIXED_SCHUR_SUPERSET_MAX_L_RATIO`,
+    /// default 1.5, 1.0..=4.0).
+    fn superset_cfg_from_env() -> Option<(f64, f64)> {
+        static PARAMS: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+        *PARAMS.get_or_init(|| {
+            let enabled = std::env::var_os("PPF_MIXED_SCHUR_SUPERSET")
+                .is_some_and(|v| v == "1" || v == "on" || v == "ON");
+            if !enabled {
+                return None;
+            }
+            let parse = |key: &str, def: f64| {
+                std::env::var_os(key)
+                    .and_then(|v| v.to_str().and_then(|s| s.parse::<f64>().ok()))
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(def)
+            };
+            let er = parse("PPF_MIXED_SCHUR_SUPERSET_MAX_EDGE_RATIO", 1.35).clamp(1.0, 4.0);
+            let lr = parse("PPF_MIXED_SCHUR_SUPERSET_MAX_L_RATIO", 1.5).clamp(1.0, 4.0);
+            Some((er, lr))
+        })
+    }
+
+    fn get_or_analyze_with(
         &mut self,
         n: usize,
         upper_blocks: &[Vec<(u32, Mat3)>],
+        sup_cfg: Option<(f64, f64)>,
     ) -> Option<Arc<SymbolicPlan>> {
+        let w1b_probe = std::env::var_os("PPF_W1B_PROBE").is_some_and(|v| v == "1");
+        let sym_t0 = w1b_probe.then(std::time::Instant::now);
         let topo_hash = hash_upper_topology(n, upper_blocks);
-        if let Some(plan) = &self.plan {
-            if plan.matches(n, topo_hash, upper_blocks) {
+        let slots = Self::symbolic_slots();
+        if slots > 0 {
+            if let Some(pos) = self
+                .plans
+                .iter()
+                .position(|plan| plan.matches(n, topo_hash, upper_blocks))
+            {
+                let plan = Arc::clone(&self.plans[pos]);
+                if pos != 0 {
+                    let moved = self.plans.remove(pos);
+                    self.plans.insert(0, moved);
+                }
                 self.cache_hits = self.cache_hits.saturating_add(1);
                 self.last_cache_hit = true;
-                return Some(Arc::clone(plan));
+                self.last_plan_kind = if plan.superset_adapted { 4 } else { 1 };
+                self.last_nnz_ratio = 1.0;
+                self.last_sym_ms = sym_t0
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                return Some(plan);
+            }
+            if let Some((max_er, max_lr)) = sup_cfg {
+                let nnz_a: usize = upper_blocks.iter().map(Vec::len).sum();
+                if nnz_a > 0 {
+                    let min_l_nnz = self
+                        .plans
+                        .iter()
+                        .filter(|p| p.n == n && !p.superset_adapted)
+                        .map(|p| p.total_nnz)
+                        .min()
+                        .unwrap_or(usize::MAX);
+                    // Pick tightest superset (fewest extra edges), then MRU tie-break.
+                    // Only exact-analyzed plans may serve as superset sources: an
+                    // adapted plan's `r_src_pos` indexes its ancestor superset's
+                    // `upper_blocks` (and holds `u32::MAX` zero-block sentinels),
+                    // not the adapted plan's own `orig_*` subset columns.
+                    let mut best: Option<(usize, usize)> = None;
+                    for (idx, p) in self.plans.iter().enumerate() {
+                        if p.n != n || p.superset_adapted {
+                            continue;
+                        }
+                        let nnz_s = p.orig_row_idx.len();
+                        if nnz_s < nnz_a || nnz_s as f64 > nnz_a as f64 * max_er {
+                            continue;
+                        }
+                        if p.total_nnz as f64 > min_l_nnz as f64 * max_lr {
+                            continue;
+                        }
+                        if p.is_superset_of(n, upper_blocks) {
+                            let extra = nnz_s - nnz_a;
+                            if best.map_or(true, |(be, _)| extra < be) {
+                                best = Some((extra, idx));
+                            }
+                        }
+                    }
+                    if let Some((_, idx)) = best {
+                        let src = Arc::clone(&self.plans[idx]);
+                        if idx != 0 {
+                            let moved = self.plans.remove(idx);
+                            self.plans.insert(0, moved);
+                        }
+                        let plan = Arc::new(SymbolicPlan::adapt_from_superset(
+                            &src,
+                            topo_hash,
+                            upper_blocks,
+                        ));
+                        // Retain the adapted subset topology itself in the MRU slots:
+                        // its `orig_*` is the exact subset topology (so `matches` and
+                        // `is_superset_of` are exact) and its pattern is a valid
+                        // Cholesky pattern for that subset.
+                        self.plans.insert(0, Arc::clone(&plan));
+                        self.plans.truncate(slots);
+                        self.superset_hits = self.superset_hits.saturating_add(1);
+                        self.last_cache_hit = true;
+                        self.last_plan_kind = 2;
+                        self.last_nnz_ratio = src.orig_row_idx.len() as f64 / nnz_a as f64;
+                        self.last_sym_ms = sym_t0
+                            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        if w1b_probe {
+                            eprintln!(
+                                "W2A_SUPERSET_HIT n={} nnz_a={} nnz_s={} l_nnz={} nnz_ratio={:.4} sym_ms={:.3}",
+                                n,
+                                nnz_a,
+                                src.orig_row_idx.len(),
+                                plan.total_nnz,
+                                self.last_nnz_ratio,
+                                self.last_sym_ms
+                            );
+                        }
+                        return Some(plan);
+                    }
+                }
             }
         }
+        let analyze_started = w1b_probe.then(std::time::Instant::now);
         let plan = Arc::new(SymbolicPlan::analyze(n, topo_hash, upper_blocks)?);
-        self.plan = Some(Arc::clone(&plan));
+        if let Some(started) = analyze_started {
+            eprintln!(
+                "W1B_SYMBOLIC_MISS analyze_ms={:.3} n={} nnz={}",
+                started.elapsed().as_secs_f64() * 1000.0,
+                n,
+                plan.orig_row_idx.len()
+            );
+        }
+        if slots > 0 {
+            self.plans.insert(0, Arc::clone(&plan));
+            self.plans.truncate(slots);
+        }
         self.cache_misses = self.cache_misses.saturating_add(1);
         self.last_cache_hit = false;
+        self.last_plan_kind = 3;
+        self.last_nnz_ratio = 0.0;
+        self.last_sym_ms = sym_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         Some(plan)
     }
 }
@@ -908,14 +1154,85 @@ impl MeshAmmPrecond {
         upper_blocks: &mut [Vec<(u32, Mat3)>],
         cache: &mut SymbolicCache,
     ) -> Option<Self> {
+        let sup_cfg = SymbolicCache::superset_cfg_from_env();
+        Self::factor_from_blocks_cached_with_sup(n, diag_blocks, upper_blocks, cache, sup_cfg)
+    }
+
+    fn factor_from_blocks_cached_with_sup(
+        n: usize,
+        diag_blocks: &[Mat3],
+        upper_blocks: &mut [Vec<(u32, Mat3)>],
+        cache: &mut SymbolicCache,
+        sup_cfg: Option<(f64, f64)>,
+    ) -> Option<Self> {
         if n == 0 || n > MAX_VERTICES || diag_blocks.len() < n || upper_blocks.len() < n {
             return None;
         }
+        let w1b_probe = std::env::var_os("PPF_W1B_PROBE").is_some_and(|v| v == "1");
         let upper = &mut upper_blocks[..n];
         coalesce_upper_blocks(upper);
-        let plan = cache.get_or_analyze(n, upper)?;
+        let plan = cache.get_or_analyze_with(n, upper, sup_cfg)?;
+        let kind = Self::sym_kind_str(cache.last_plan_kind);
+        let sym_ms = cache.last_sym_ms;
+        let nnz_ratio = cache.last_nnz_ratio;
+        let numeric_t0 = w1b_probe.then(std::time::Instant::now);
         Self::gather_r_vals(&plan, upper, &mut cache.r_vals);
-        Self::numeric_factor(plan, &diag_blocks[..n], false, cache).map(|(p, _)| p)
+        let mut l_nnz = plan.total_nnz;
+        let mut did_reset = false;
+        let out = if plan.superset_adapted {
+            if let Some((p, _)) = Self::numeric_factor(Arc::clone(&plan), &diag_blocks[..n], false, cache) {
+                Some(p)
+            } else {
+                // Safety net: never let superset pattern reuse cause a refusal that an
+                // exact plan would avoid. Re-analyze exact topology and factor afresh.
+                cache.superset_resets = cache.superset_resets.saturating_add(1);
+                did_reset = true;
+                if w1b_probe {
+                    eprintln!("W2A_SUPERSET_RESET n={n} reason=numeric_refusal");
+                }
+                let fresh = Arc::new(SymbolicPlan::analyze(n, hash_upper_topology(n, upper), upper)?);
+                l_nnz = fresh.total_nnz;
+                let slots = SymbolicCache::symbolic_slots();
+                if slots > 0 {
+                    cache.plans.insert(0, Arc::clone(&fresh));
+                    cache.plans.truncate(slots);
+                }
+                Self::gather_r_vals(&fresh, upper, &mut cache.r_vals);
+                Self::numeric_factor(fresh, &diag_blocks[..n], false, cache).map(|(p, _)| p)
+            }
+        } else {
+            Self::numeric_factor(plan, &diag_blocks[..n], false, cache).map(|(p, _)| p)
+        };
+        if w1b_probe {
+            let numeric_ms = numeric_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+            let nnz_a: usize = upper.iter().map(Vec::len).sum();
+            eprintln!(
+                "W2A_AMM_SYMNUM kind={} symbolic_ms={:.4} numeric_ms={:.4} l_nnz={} nnz_a={} nnz_ratio={:.4} ok={} reset={} sup_hits={} exact_hits={} misses={} resets={}",
+                kind,
+                sym_ms,
+                numeric_ms,
+                l_nnz,
+                nnz_a,
+                nnz_ratio,
+                u8::from(out.is_some()),
+                u8::from(did_reset),
+                cache.superset_hits,
+                cache.cache_hits,
+                cache.cache_misses,
+                cache.superset_resets
+            );
+        }
+        out
+    }
+
+    fn sym_kind_str(k: u8) -> &'static str {
+        match k {
+            1 => "exact",
+            2 => "sup",
+            3 => "miss",
+            4 => "exact_adapted",
+            _ => "unknown",
+        }
     }
 
     /// Escalating strictly-SPD fallback for rare f32-rounding-induced indefiniteness
@@ -938,44 +1255,119 @@ impl MeshAmmPrecond {
         upper_blocks: &mut [Vec<(u32, Mat3)>],
         cache: &mut SymbolicCache,
     ) -> Option<(Self, bool)> {
+        Self::factor_from_blocks_allow_modified_cached_with_sup(
+            n,
+            diag_blocks,
+            upper_blocks,
+            cache,
+            SymbolicCache::superset_cfg_from_env(),
+        )
+    }
+
+    fn factor_from_blocks_allow_modified_cached_with_sup(
+        n: usize,
+        diag_blocks: &[Mat3],
+        upper_blocks: &mut [Vec<(u32, Mat3)>],
+        cache: &mut SymbolicCache,
+        sup_cfg: Option<(f64, f64)>,
+    ) -> Option<(Self, bool)> {
         if n == 0 || n > MAX_VERTICES || diag_blocks.len() < n || upper_blocks.len() < n {
             return None;
         }
+        let w1b_probe = std::env::var_os("PPF_W1B_PROBE").is_some_and(|v| v == "1");
         let upper = &mut upper_blocks[..n];
         coalesce_upper_blocks(upper);
-        let plan = cache.get_or_analyze(n, upper)?;
+        let plan = cache.get_or_analyze_with(n, upper, sup_cfg)?;
+        let kind = Self::sym_kind_str(cache.last_plan_kind);
+        let sym_ms = cache.last_sym_ms;
+        let nnz_ratio = cache.last_nnz_ratio;
+        let numeric_t0 = w1b_probe.then(std::time::Instant::now);
         Self::gather_r_vals(&plan, upper, &mut cache.r_vals);
-        if let Some((p, _)) = Self::numeric_factor(Arc::clone(&plan), &diag_blocks[..n], false, cache) {
-            return Some((p, false));
-        }
-        let mut shifted = std::mem::take(&mut cache.shifted_diag);
-        shifted.resize(n, ZERO_MAT3);
-        for &rel_shift in &[1e-6_f64, 1e-5, 1e-4, 1e-3, 1e-2] {
-            for (dst, src) in shifted[..n].iter_mut().zip(&diag_blocks[..n]) {
-                let mut s = *src;
-                for k in 0..3 {
-                    if s[k][k] > 0.0 && s[k][k].is_finite() {
-                        s[k][k] *= 1.0 + rel_shift;
+        let (res, l_nnz, did_reset) = (|| {
+            if let Some((p, _)) = Self::numeric_factor(Arc::clone(&plan), &diag_blocks[..n], false, cache) {
+                return (Some((p, false)), plan.total_nnz, false);
+            }
+            let mut cur = plan;
+            let mut did_reset = false;
+            if cur.superset_adapted {
+                cache.superset_resets = cache.superset_resets.saturating_add(1);
+                did_reset = true;
+                if w1b_probe {
+                    eprintln!("W2A_SUPERSET_RESET n={n} reason=numeric_refusal");
+                }
+                let Some(fresh) = SymbolicPlan::analyze(n, hash_upper_topology(n, upper), upper).map(Arc::new) else {
+                    return (None, 0, did_reset);
+                };
+                let slots = SymbolicCache::symbolic_slots();
+                if slots > 0 {
+                    cache.plans.insert(0, Arc::clone(&fresh));
+                    cache.plans.truncate(slots);
+                }
+                Self::gather_r_vals(&fresh, upper, &mut cache.r_vals);
+                if let Some((p, _)) = Self::numeric_factor(Arc::clone(&fresh), &diag_blocks[..n], false, cache) {
+                    return (Some((p, false)), fresh.total_nnz, did_reset);
+                }
+                cur = fresh;
+            }
+            let mut shifted = std::mem::take(&mut cache.shifted_diag);
+            shifted.resize(n, ZERO_MAT3);
+            for &rel_shift in &[1e-6_f64, 1e-5, 1e-4, 1e-3, 1e-2] {
+                for (dst, src) in shifted[..n].iter_mut().zip(&diag_blocks[..n]) {
+                    let mut s = *src;
+                    for k in 0..3 {
+                        if s[k][k] > 0.0 && s[k][k].is_finite() {
+                            s[k][k] *= 1.0 + rel_shift;
+                        }
                     }
+                    *dst = s;
                 }
-                *dst = s;
-            }
-            if let Some((p, _)) = Self::numeric_factor(Arc::clone(&plan), &shifted[..n], false, cache) {
-                cache.shifted_diag = shifted;
-                if std::env::var_os("PPF_MIXED_PRECOND_TRACE").is_some_and(|v| v == "1") {
-                    eprintln!("PPF_MIXED_AMM_SHIFTED rel_shift={rel_shift:.0e} n={n}");
+                if let Some((p, _)) = Self::numeric_factor(Arc::clone(&cur), &shifted[..n], false, cache) {
+                    cache.shifted_diag = shifted;
+                    if std::env::var_os("PPF_MIXED_PRECOND_TRACE").is_some_and(|v| v == "1") {
+                        eprintln!("PPF_MIXED_AMM_SHIFTED rel_shift={rel_shift:.0e} n={n}");
+                    }
+                    return (Some((p, true)), cur.total_nnz, did_reset);
                 }
-                return Some((p, true));
             }
+            cache.shifted_diag = shifted;
+            (
+                Self::numeric_factor(Arc::clone(&cur), &diag_blocks[..n], true, cache)
+                    .map(|(p, _)| (p, true)),
+                cur.total_nnz,
+                did_reset,
+            )
+        })();
+        if w1b_probe {
+            let numeric_ms = numeric_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+            let nnz_a: usize = upper.iter().map(Vec::len).sum();
+            eprintln!(
+                "W2A_AMM_SYMNUM kind={} symbolic_ms={:.4} numeric_ms={:.4} l_nnz={} nnz_a={} nnz_ratio={:.4} ok={} reset={} sup_hits={} exact_hits={} misses={} resets={}",
+                kind,
+                sym_ms,
+                numeric_ms,
+                l_nnz,
+                nnz_a,
+                nnz_ratio,
+                u8::from(res.is_some()),
+                u8::from(did_reset),
+                cache.superset_hits,
+                cache.cache_hits,
+                cache.cache_misses,
+                cache.superset_resets
+            );
         }
-        cache.shifted_diag = shifted;
-        Self::numeric_factor(plan, &diag_blocks[..n], true, cache).map(|(p, _)| (p, true))
+        res
     }
 
     #[inline]
     fn gather_r_vals(plan: &SymbolicPlan, upper_blocks: &[Vec<(u32, Mat3)>], r_vals: &mut Vec<Mat3>) {
         r_vals.resize(plan.r_src_pos.len(), ZERO_MAT3);
         for (rp, &(old_col, old_slot, tr)) in plan.r_src_pos.iter().enumerate() {
+            if old_col == u32::MAX {
+                // Superset-only edge absent from current subset topology: exact zero.
+                r_vals[rp] = ZERO_MAT3;
+                continue;
+            }
             let blk = &upper_blocks[old_col as usize][old_slot as usize].1;
             r_vals[rp] = if tr { transpose3(blk) } else { *blk };
         }
@@ -2239,6 +2631,183 @@ mod tests {
         assert!(mod4);
         assert_eq!((cache.cache_hits, cache.cache_misses), (2, 2));
         p4.recycle_into(&mut cache);
+    }
+
+    #[test]
+    fn symbolic_cache_multi_slot_reuses_exact_prior_topology() {
+        let diag = vec![
+            [[10.0, 0.1, 0.0], [0.1, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            [[10.0, 0.0, 0.1], [0.0, 10.0, 0.1], [0.1, 0.1, 10.0]],
+            [[10.0, 0.2, 0.0], [0.2, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        ];
+        let e: Mat3 = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
+        let mut upper_a = vec![Vec::new(), Vec::new(), vec![(1u32, e)]];
+        let mut upper_b = vec![Vec::new(), Vec::new(), vec![(0u32, e)]];
+        let mut cache = SymbolicCache::default();
+        let (p, _) = MeshAmmPrecond::factor_from_blocks_allow_modified_cached(3, &diag, &mut upper_a, &mut cache)
+            .expect("A");
+        assert_eq!((cache.cache_hits, cache.cache_misses), (0, 1));
+        p.recycle_into(&mut cache);
+        let (p, _) = MeshAmmPrecond::factor_from_blocks_allow_modified_cached(3, &diag, &mut upper_b, &mut cache)
+            .expect("B");
+        assert_eq!((cache.cache_hits, cache.cache_misses), (0, 2));
+        p.recycle_into(&mut cache);
+        // A returns after B: same `(col,row)` topology, so the retained slot hits.
+        let (p, _) = MeshAmmPrecond::factor_from_blocks_allow_modified_cached(3, &diag, &mut upper_a, &mut cache)
+            .expect("A again");
+        assert_eq!((cache.cache_hits, cache.cache_misses), (1, 2));
+        p.recycle_into(&mut cache);
+    }
+
+    #[test]
+    fn symbolic_cache_superset_adapts_subset_and_matches_exact_factor() {
+        let n = 6usize;
+        let mut diag = vec![[[0.0; 3]; 3]; n];
+        for i in 0..n {
+            diag[i] = [[20.0, 0.1, 0.05], [0.1, 22.0, -0.08], [0.05, -0.08, 19.0]];
+        }
+        let edge = |s: f64| -> Mat3 {
+            [[-0.7 * s, 0.05 * s, 0.02], [0.03 * s, -0.6 * s, -0.04], [0.01, -0.02, -0.8 * s]]
+        };
+        let mut upper_s = vec![
+            Vec::new(),
+            vec![(0u32, edge(1.0))],
+            vec![(0u32, edge(1.3)), (1u32, edge(0.7))],
+            vec![(1u32, edge(0.9)), (2u32, edge(1.2))],
+            vec![(0u32, edge(0.6)), (2u32, edge(1.1))],
+            vec![(1u32, edge(0.8)), (3u32, edge(1.4)), (4u32, edge(0.5))],
+        ];
+        let mut upper_a = upper_s.clone();
+        // Remove one S-only edge: (0, col 2) -> nnz 10 -> 9 (ratio 1.11 < 1.25).
+        upper_a[2].remove(0);
+
+        let cfg = Some((1.35, 1.5));
+        let mut shared = SymbolicCache::default();
+        let ps = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            n, &diag, &mut upper_s, &mut shared, cfg,
+        )
+        .expect("superset S factor");
+        assert_eq!((shared.cache_hits, shared.cache_misses, shared.superset_hits), (0, 1, 0));
+        ps.recycle_into(&mut shared);
+
+        let mut pa = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            n, &diag, &mut upper_a, &mut shared, cfg,
+        )
+        .expect("subset A superset factor");
+        assert!(pa.plan.superset_adapted);
+        assert_eq!(shared.superset_hits, 1);
+        assert_eq!(shared.cache_misses, 1);
+        assert_eq!(shared.cache_hits, 0);
+
+        // Repeating A now exact-hits the retained adapted plan (kind=4), not re-analyze.
+        let mut pa2 = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            n, &diag, &mut upper_a, &mut shared, cfg,
+        )
+        .expect("subset A repeat hit");
+        assert_eq!((shared.cache_hits, shared.cache_misses, shared.superset_hits), (1, 1, 1));
+
+        // Transitive subset B of A (and S): adapted-of-adapted must remain exact.
+        let mut upper_b = upper_a.clone();
+        upper_b[4].remove(0);
+        let mut pb = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            n, &diag, &mut upper_b, &mut shared, cfg,
+        )
+        .expect("subset B transitive superset factor");
+        assert!(pb.plan.superset_adapted);
+        assert!(shared.superset_hits >= 2);
+
+        let mut fresh = SymbolicCache::default();
+        let mut upper_a_ref = upper_a.clone();
+        let mut pa_exact = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            n, &diag, &mut upper_a_ref, &mut fresh, None,
+        )
+        .expect("subset A exact factor");
+        assert!(!pa_exact.plan.superset_adapted);
+        let mut upper_b_ref = upper_b.clone();
+        let mut pb_exact = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            n, &diag, &mut upper_b_ref, &mut fresh, None,
+        )
+        .expect("subset B exact factor");
+        assert!(!pb_exact.plan.superset_adapted);
+
+        let rhss: Vec<Vec<f64>> = vec![
+            (0..3 * n).map(|i| 0.3 * (i as f64) - 2.1).collect(),
+            (0..3 * n).map(|i| -0.7 * (i as f64) + 1.3 * ((i % 5) as f64)).collect(),
+        ];
+        // Adapted plans reuse the superset AMD ordering while exact plans use
+        // their own; raw diag_l arrays are therefore in different permutations.
+        // Equivalence of the exact Cholesky operators is asserted by two
+        // independent RHS solves instead.
+        let check_solve = |p_sup: &mut MeshAmmPrecond, p_ex: &mut MeshAmmPrecond| {
+            for rhs in &rhss {
+                let mut sol_sup = vec![0.0; 3 * n];
+                let mut sol_exact = vec![0.0; 3 * n];
+                assert!(p_sup.solve_f64_in_place(rhs, &mut sol_sup));
+                assert!(p_ex.solve_f64_in_place(rhs, &mut sol_exact));
+                let max_sol_diff = sol_sup.iter().zip(&sol_exact).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(max_sol_diff < 1e-11, "superset vs exact solution diff {max_sol_diff:e}");
+            }
+        };
+        check_solve(&mut pa, &mut pa_exact);
+        check_solve(&mut pa2, &mut pa_exact);
+        check_solve(&mut pb, &mut pb_exact);
+    }
+
+    #[test]
+    fn symbolic_cache_superset_rejects_non_subset_and_bloat() {
+        let n = 4usize;
+        let diag = vec![[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]; n];
+        let e: Mat3 = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
+        let cfg = Some((1.35, 1.5));
+        let mut upper_s = vec![Vec::new(), vec![(0u32, e)], vec![(1u32, e)], vec![(0u32, e), (1u32, e)]];
+        let mut cache = SymbolicCache::default();
+        let p = MeshAmmPrecond::factor_from_blocks_cached_with_sup(n, &diag, &mut upper_s, &mut cache, cfg).expect("S");
+        p.recycle_into(&mut cache);
+
+        // Same length as S col3 (2 entries) but row 2 not in S -> NOT a subset.
+        let mut upper_not_sub = vec![Vec::new(), vec![(0u32, e)], vec![(1u32, e)], vec![(0u32, e), (2u32, e)]];
+        let p2 = MeshAmmPrecond::factor_from_blocks_cached_with_sup(n, &diag, &mut upper_not_sub, &mut cache, cfg).expect("not sub");
+        p2.recycle_into(&mut cache);
+        assert_eq!(cache.superset_hits, 0);
+        assert_eq!(cache.cache_misses, 2);
+
+        // Strict subset with too many extra superset edges (ratio 12/4 = 3.0 > 1.35).
+        let mut wide = vec![Vec::new(); 8];
+        for col in 1..8usize {
+            wide[col].push(((col - 1) as u32, e));
+            if col >= 3 {
+                wide[col].push(((col - 3) as u32, e));
+            }
+        }
+        let mut few = wide.clone();
+        for col in 1..8usize {
+            few[col].clear();
+        }
+        few[1].push((0u32, e));
+        few[3].push((0u32, e));
+        few[5].push((2u32, e));
+        few[7].push((4u32, e)); // 4 edges vs 12 in wide -> ratio 3.0
+        let mut cache2 = SymbolicCache::default();
+        let pw = MeshAmmPrecond::factor_from_blocks_cached_with_sup(8, &vec![diag[0]; 8], &mut wide, &mut cache2, cfg).expect("wide");
+        pw.recycle_into(&mut cache2);
+        let pf = MeshAmmPrecond::factor_from_blocks_cached_with_sup(8, &vec![diag[0]; 8], &mut few, &mut cache2, cfg).expect("few");
+        pf.recycle_into(&mut cache2);
+        assert_eq!(cache2.superset_hits, 0);
+        assert_eq!(cache2.cache_misses, 2);
+
+        // Same `few` must superset-hit when max_edge_ratio is relaxed to 4.0,
+        // using a cache that holds only `wide` (otherwise exact `few` hits first).
+        let mut cache3 = SymbolicCache::default();
+        let pw3 = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            8, &vec![diag[0]; 8], &mut wide, &mut cache3, cfg,
+        ).expect("wide3");
+        pw3.recycle_into(&mut cache3);
+        let pf2 = MeshAmmPrecond::factor_from_blocks_cached_with_sup(
+            8, &vec![diag[0]; 8], &mut few, &mut cache3, Some((4.0, 4.0)),
+        ).expect("few relaxed");
+        pf2.recycle_into(&mut cache3);
+        assert_eq!(cache3.superset_hits, 1);
+        assert_eq!(cache3.cache_misses, 1);
     }
 
     #[test]

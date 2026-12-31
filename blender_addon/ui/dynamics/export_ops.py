@@ -30,9 +30,10 @@ Design notes (verified against Blender 5.1.2, live):
     the file is complete on return), so the finally-block state restore is safe.
     Alembic keeps ``as_background_job=False`` for the same reason; do NOT flip it
     on, or the restore would race the still-running export and corrupt the tail.
-  * Rods (CURVE objects) deform through a frame-change handler rather than a
-    MESH_CACHE modifier, and the built-in exporters do not fire it reliably, so
-    they are excluded and reported as a WARNING rather than silently dropped.
+  * Rods (CURVE objects) and Hair Curves deform through a frame-change handler
+    rather than a MESH_CACHE modifier, and the built-in exporters do not fire it
+    reliably, so they are excluded and reported as a WARNING rather than
+    silently dropped.
 """
 
 from __future__ import annotations
@@ -161,15 +162,16 @@ def _cache_frame_range(scene, pairs):
 
 
 def _excluded_sim_curves(context):
-    """Names of CURVE (rod) objects in the view layer that carry a solver cache.
+    """Names of CURVE (rod) and Hair Curves objects in the view layer that
+    carry a solver cache.
 
-    Rods deform via a frame-change handler the built-in exporters do not fire,
+    Both deform via a frame-change handler the built-in exporters do not fire,
     so they cannot be exported faithfully through this path; we list them so the
     user is warned rather than silently losing them.
     """
     names = []
     for obj in context.view_layer.objects:
-        if obj.type == "CURVE" and has_mesh_cache(obj):
+        if obj.type in ("CURVE", "CURVES") and has_mesh_cache(obj):
             names.append(obj.name)
     return names
 
@@ -243,7 +245,7 @@ def _particle_export_meshes(context, pairs, start, end):
             mesh.update()
             # The original GN's Set Material is the authoring source of truth.
             materials = list(source.data.materials)
-            display = source.modifiers.get("Particle Mesh")
+            display = source.modifiers.get("SHOWER1 Particle Mesh")
             if display and display.type == 'NODES' and display.node_group:
                 for node in display.node_group.nodes:
                     if node.bl_idname == 'GeometryNodeSetMaterial':
@@ -513,7 +515,7 @@ class SOLVER_OT_ExportUSD(Operator, _ExportSimCacheBase):
     other DCC tools can play back and retime.
     """
 
-    bl_idname = "solver.export_usd"
+    bl_idname = "s1_solver.export_usd"
     bl_label = "Export USD"
     bl_options = {"REGISTER"}
 
@@ -565,7 +567,7 @@ class SOLVER_OT_ExportAlembic(Operator, _ExportSimCacheBase):
     and other DCC tools can play back and retime.
     """
 
-    bl_idname = "solver.export_alembic"
+    bl_idname = "s1_solver.export_alembic"
     bl_label = "Export Alembic (ABC)"
     bl_options = {"REGISTER"}
 
@@ -600,5 +602,8 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
 

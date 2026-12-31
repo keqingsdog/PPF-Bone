@@ -46,11 +46,14 @@ def _valid(v, padded, faces, points):
         shifted = _normals(q, tris)
         if np.any(np.linalg.norm(shifted, axis=1) < 2.e-14) or np.any(np.sum(normals * shifted, axis=1) <= 0):
             return False
-        ref = [frozenset(f) for f in tris]
         tree = BVHTree.FromPolygons(q.tolist(), tris, all_triangles=True)
-        if any(i < j and not ref[i] & ref[j] for i, j in tree.overlap(tree)):
-            return False
-        if not _covered(q, tris, points):
+        for i, j in tree.overlap(tree):
+            if i < j:
+                a, b, c = tris[i]
+                other = tris[j]
+                if a not in other and b not in other and c not in other:
+                    return False
+        if not _covered(q, tris, points, _tree=tree):
             return False
     return True
 

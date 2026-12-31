@@ -4,7 +4,7 @@ from . import integration as mode
 
 
 class PPFMIX_OT_edit_partition(bpy.types.Operator):
-    bl_idname = "ppf_mix.edit_partition"
+    bl_idname = "s1_mix.edit_partition"
     bl_label = "编辑分区"
     bl_description = "进入原网格的编辑模式；选面指定材质，选独立边指定 Rod，选点创建 Pin"
     bl_options = {"UNDO"}
@@ -46,10 +46,10 @@ def draw(layout, context, cfg, group):
     row = layout.row(align=True)
     edit = row.row(align=True)
     edit.enabled = cfg is not None and context.mode == "OBJECT"
-    edit.operator("ppf_mix.edit_partition", icon="EDITMODE_HLT")
+    edit.operator("s1_mix.edit_partition", icon="EDITMODE_HLT")
     row.prop(group, "show_overlay_color", text="颜色预览")
     material_slots.draw(layout, context, cfg, group)
     # The standard server owns solver selection and tetrahedralisation.
     # Keep old RNA for migration, never offer the old standalone file paths.
     if cfg is not None and any(mode.legacy_values(context.scene)):
-        layout.operator("ppf_mix.import_settings", icon="IMPORT")
+        layout.operator("s1_mix.import_settings", icon="IMPORT")

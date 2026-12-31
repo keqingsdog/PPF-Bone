@@ -62,7 +62,7 @@ _CONNECT_REQUIREMENTS = {
 
 # The operator in the connection panel that installs each module a transport
 # imports, which is what a refusal for a missing one tells the caller to run.
-_MODULE_INSTALLERS = {"paramiko": "ssh.install_paramiko", "docker": "ssh.install_docker"}
+_MODULE_INSTALLERS = {"paramiko": "s1_ssh.install_paramiko", "docker": "s1_ssh.install_docker"}
 
 
 def connect_refusal(context) -> str | None:
@@ -203,7 +203,7 @@ class REMOTE_OT_Connect(Operator):
     redraw, and run from the persistent tick in ``core.facade`` instead.
     """
 
-    bl_idname = "ssh.run_command"
+    bl_idname = "s1_ssh.run_command"
     bl_label = "Connect"
 
     _timer = None
@@ -389,7 +389,7 @@ class REMOTE_OT_Connect(Operator):
 class REMOTE_OT_CancelConnect(Operator):
     """Cancel a pending connection attempt."""
 
-    bl_idname = "ssh.cancel_connect"
+    bl_idname = "s1_ssh.cancel_connect"
     bl_label = "Cancel"
 
     @classmethod
@@ -405,7 +405,7 @@ class REMOTE_OT_CancelConnect(Operator):
 class REMOTE_OT_Disconnect(Operator):
     """Disconnect the SSH connection."""
 
-    bl_idname = "ssh.disconnect"
+    bl_idname = "s1_ssh.disconnect"
     bl_label = "Disconnect"
 
     @classmethod
@@ -421,7 +421,7 @@ class REMOTE_OT_Disconnect(Operator):
 class REMOTE_OT_Abort(Operator):
     """Abort the current in-progress operation."""
 
-    bl_idname = "ssh.abort"
+    bl_idname = "s1_ssh.abort"
     bl_label = "Abort"
 
     def execute(self, context):
@@ -433,7 +433,7 @@ class REMOTE_OT_Abort(Operator):
 class REMOTE_OT_StartServer(AsyncOperator):
     """Start the remote server process."""
 
-    bl_idname = "ssh.start_server"
+    bl_idname = "s1_ssh.start_server"
     bl_label = "Start Server on Remote"
 
     timeout: float = 60.0
@@ -485,7 +485,7 @@ class REMOTE_OT_StartServer(AsyncOperator):
 class REMOTE_OT_CancelStartServer(Operator):
     """Cancel a pending server start."""
 
-    bl_idname = "ssh.cancel_start_server"
+    bl_idname = "s1_ssh.cancel_start_server"
     bl_label = "Cancel"
 
     @classmethod
@@ -501,7 +501,7 @@ class REMOTE_OT_CancelStartServer(Operator):
 class REMOTE_OT_StopServer(AsyncOperator):
     """Stop the remote server process."""
 
-    bl_idname = "ssh.stop_server"
+    bl_idname = "s1_ssh.stop_server"
     bl_label = "Stop Server on Remote"
 
     timeout: float = 60.0
@@ -631,7 +631,7 @@ class SOLVER_OT_ForceTerminatePort(AsyncOperator):
     the poll refuses it and the panel does not draw the button then.
     """
 
-    bl_idname = "solver.force_terminate_port"
+    bl_idname = "s1_solver.force_terminate_port"
     bl_label = "Force Terminate Process"
     bl_description = (
         "End the solver server process on the configured port, whether or "
@@ -732,7 +732,7 @@ class SOLVER_OT_ForceTerminatePort(AsyncOperator):
 class REMOTE_OT_OpenProfile(Operator):
     """Open a TOML connection profile file."""
 
-    bl_idname = "ssh.open_profile"
+    bl_idname = "s1_ssh.open_profile"
     bl_label = "Open Profile"
 
     filepath: StringProperty(subtype="FILE_PATH")  # pyright: ignore
@@ -768,7 +768,7 @@ class REMOTE_OT_OpenProfile(Operator):
 class REMOTE_OT_ClearProfile(Operator):
     """Clear the loaded connection profile."""
 
-    bl_idname = "ssh.clear_profile"
+    bl_idname = "s1_ssh.clear_profile"
     bl_label = "Clear Profile"
 
     def execute(self, context):
@@ -782,7 +782,7 @@ class REMOTE_OT_ClearProfile(Operator):
 class REMOTE_OT_ReloadProfile(Operator):
     """Re-apply the currently selected connection profile."""
 
-    bl_idname = "ssh.reload_profile"
+    bl_idname = "s1_ssh.reload_profile"
     bl_label = "Reload Profile"
 
     def execute(self, context):
@@ -792,7 +792,7 @@ class REMOTE_OT_ReloadProfile(Operator):
         props = root.ssh_state
         selected = connection_profile_selection_name(props)
         if not props.profile_path or not selected:
-            self.report({"WARNING"}, "Select a named connection profile before reloading")
+            self.report({"WARNING"}, iface_("Select a named connection profile before reloading"))
             return {"CANCELLED"}
         abs_path = bpy.path.abspath(props.profile_path)
         try:
@@ -812,7 +812,7 @@ class REMOTE_OT_ReloadProfile(Operator):
 class REMOTE_OT_RefreshGpuDevices(Operator):
     """Re-run nvidia-smi and rebuild the GPU list."""
 
-    bl_idname = "ssh.refresh_gpu_devices"
+    bl_idname = "s1_ssh.refresh_gpu_devices"
     bl_label = "Refresh GPU List"
 
     def execute(self, context):
@@ -832,7 +832,7 @@ class REMOTE_OT_RefreshGpuDevices(Operator):
 class REMOTE_OT_SaveProfile(Operator):
     """Save current connection settings to a profile."""
 
-    bl_idname = "ssh.save_profile"
+    bl_idname = "s1_ssh.save_profile"
     bl_label = "Save Profile"
 
     filepath: StringProperty(subtype="FILE_PATH", options={'SKIP_SAVE'})  # pyright: ignore

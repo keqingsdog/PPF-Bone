@@ -4,7 +4,7 @@ import json
 import uuid
 import bpy
 
-KEY = 'ppf_source_materials_v1'
+KEY = 's1_source_materials_v1'
 PREFIX = 'PPF Source Materials '
 SCHEMA = 1
 

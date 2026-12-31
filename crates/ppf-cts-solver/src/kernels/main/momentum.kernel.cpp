@@ -34,7 +34,7 @@
     const Vec3f *current,
     const Vec3f *target,
     const VertexProp *prop,
-    const PullPair *pull, unsigned pull_count,
+    const PullPair *pull, unsigned pull_count, unsigned pull_indexed,
     const TorqueVertex *torque_vertex,
     unsigned torque_vertex_count,
     const TorqueGroupResult *torque_result,
@@ -45,6 +45,7 @@
     float time_f32, float wind_x, float wind_y, float wind_z, float air_density,
     float air_friction, float isotropic_air_friction, float fix_xz,
     const float *field_air_velocity, unsigned has_field_air,
+    const unsigned *air_coupled, unsigned has_air_coupled,
     float *force, Mat3x3f *diagonal,
     DiagHandle diag, unsigned i) {
     const Vec3f wind_vector(wind_x, wind_y, wind_z);
@@ -105,21 +106,32 @@
         }
     }
 
+    const bool in_sim = has_air_coupled != 0u && air_coupled[i] != 0u;
     Vec3f f = Vec3f::Zero();
     Mat3x3f H = Mat3x3f::Zero();
-    if (normal.isZero() == false && air_density) {
+    if (!in_sim && normal.isZero() == false && air_density) {
         f += area * air_density *
              air_damper::face_gradient(dt, y, x, normal, wind, air_friction);
         H += area * air_density *
              air_damper::face_hessian(dt, normal, air_friction);
     }
 
-    // FIRST MATCH WINS, and the scan is over the whole pin array, which is
-    // what the device does. `pull_index` on the vertex prop names the same
-    // pin, but reading it instead would be a second rule for which pin
-    // applies, and the two could disagree after a rebuild.
+    // Index only after host certification of every row, including uniqueness.
+    // The legacy scan remains authoritative for duplicates, mixed additive
+    // constraints or stale associations. Preserve the force/Hessian arithmetic.
+    uint32_t row_begin = 0u;
+    uint32_t row_end = pull_count;
+    if (pull_indexed != 0u) {
+        const uint32_t slot = prop[i].pull_index;
+        if (slot == 0u) {
+            row_end = 0u;
+        } else if (slot <= pull_count && pull[slot - 1u].index == i) {
+            row_begin = slot - 1u;
+            row_end = slot;
+        }
+    }
     bool pulled = false;
-    for (uint32_t j = 0; j < pull_count; ++j) {
+    for (uint32_t j = row_begin; j < row_end; ++j) {
         if (i == pull[j].index) {
             const Vec3f position = pull[j].position;
             const float weight = pull[j].weight;
@@ -189,7 +201,7 @@
         H += mass * momentum::hessian(dt);
     }
 
-    if (isotropic_air_friction) {
+    if (!in_sim && isotropic_air_friction) {
         f += momentum::isotropic_drag_gradient(dt, y, x,
                                                isotropic_air_friction);
         H += momentum::isotropic_drag_hessian(dt,

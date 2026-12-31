@@ -49,15 +49,61 @@ def read_jobs_file(path: str) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        if os.name != "nt":
-            raise
-        # build-cuda.bat writes jobs with cmd.exe's console code page.
-        # The OEM page is the default when the build has no attached console.
-        import ctypes
-        code_page = ctypes.windll.kernel32.GetConsoleOutputCP()
-        if code_page in (0, 65001):
-            code_page = ctypes.windll.kernel32.GetOEMCP()
-        return data.decode(f"cp{code_page}")
+        pass
+    if os.name != "nt":
+        raise UnicodeDecodeError("utf-8", data, 0, len(data), "invalid utf-8")
+    # cmd.exe can switch its console code page during a build, leaving a
+    # single jobs file with lines written in different encodings (e.g. the
+    # GBK path in early lines and UTF-8 in later lines). Decode per line so
+    # each echoed command is recovered with the encoding it was written in.
+    decoded: list[str] = []
+    for raw in data.splitlines(keepends=True):
+        try:
+            decoded.append(raw.decode("utf-8"))
+            continue
+        except UnicodeDecodeError:
+            pass
+        try:
+            decoded.append(raw.decode("cp936"))
+            continue
+        except UnicodeDecodeError:
+            pass
+        # A single echoed line can itself mix code pages: cmd writes an
+        # expanded Chinese path once as GBK and once as UTF-8. Walk the line
+        # and decode each non-ASCII run with the encoding that accepts it.
+        chars: list[str] = []
+        i = 0
+        while i < len(raw):
+            byte = raw[i]
+            if byte < 0x80:
+                chars.append(chr(byte))
+                i += 1
+                continue
+            accepted = False
+            for width in (3, 2, 4):
+                if i + width <= len(raw):
+                    try:
+                        text = raw[i:i + width].decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    if len(text) == 1:
+                        chars.append(text)
+                        i += width
+                        accepted = True
+                        break
+            if accepted:
+                continue
+            if i + 1 < len(raw):
+                try:
+                    chars.append(raw[i:i + 2].decode("cp936"))
+                    i += 2
+                    continue
+                except UnicodeDecodeError:
+                    pass
+            chars.append(raw[i:i + 1].decode("cp936", errors="replace"))
+            i += 1
+        decoded.append("".join(chars))
+    return "".join(decoded)
 
 
 def main() -> int:

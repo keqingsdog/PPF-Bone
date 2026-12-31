@@ -72,6 +72,11 @@ def effective_preview_color(settings, physical_model):
 def _refresh_proxy_color(settings, context):
     from ..ui.dynamics.overlay import refresh_bone_proxy_color
     refresh_bone_proxy_color(settings, getattr(context, 'scene', None))
+    try:
+        from ..ui import bone_overlay
+        bone_overlay.wake_overlay()
+    except Exception:
+        pass
 
 
 def _update_bone_collision(settings, context):
@@ -110,7 +115,7 @@ def _material_groups_of(self):
     :func:`_owned_group`, which additionally requires sole ownership, because a
     shared or unrelated group must never be steered by a bone pointer.
     """
-    from .groups import get_group_by_uuid, has_addon_data
+    from .groups import get_group_by_uuid, has_addon_data, iterate_object_groups
     proxy=self.proxy
     if not (self.group_uuid and self.body_uuid and proxy):
         return []
@@ -140,19 +145,19 @@ def _owned_group(self, object_type, *, snapshot=None):
     """Only the unique bone/armature may synchronize its dedicated material."""
     if not self.body_uuid or self.proxy is None:return None
     proxy=self.proxy;owner=proxy_parent_armature(proxy)
-    if not proxy.get('ppf_bone_proxy_owned') or len(proxy.users_scene)!=1:return None
+    if not proxy.get('s1_bone_proxy_owned') or len(proxy.users_scene)!=1:return None
     if owner is not None and owner.type=='ARMATURE' and owner.data!=self.id_data:return None
-    if proxy.get('ppf_bone_uuid')!=self.bone_uuid or proxy.get('_solver_uuid')!=self.body_uuid:return None
+    if proxy.get('s1_bone_uuid')!=self.bone_uuid or proxy.get('_s1_solver_uuid')!=self.body_uuid:return None
     if isinstance(self.id_data,bpy.types.Armature):
-        if (sum(b.ppf_bone_physics.proxy==proxy for b in self.id_data.bones) if snapshot is None else snapshot['proxy_counts'].get(proxy.as_pointer(),0))!=1:return None
+        if (sum(b.s1_bone_physics.proxy==proxy for b in self.id_data.bones) if snapshot is None else snapshot['proxy_counts'].get(proxy.as_pointer(),0))!=1:return None
     arms=([o for o in bpy.data.objects if o.type=='ARMATURE' and o.data==self.id_data] if snapshot is None else snapshot['arms_by_data'].get(self.id_data.as_pointer(),()))
     if len(arms)!=1 or len(arms[0].users_scene)!=1:return None
     scene=proxy.users_scene[0];arm=arms[0]
-    if scene.objects.get(arm.name)!=arm or proxy.get('ppf_armature_uuid')!=arm.ppf_armature_uuid:return None
-    if (sum(o.get('_solver_uuid')==self.body_uuid for o in scene.objects) if snapshot is None else snapshot['body_counts'].get(scene.as_pointer(),{}).get(self.body_uuid,0))!=1:return None
+    if scene.objects.get(arm.name)!=arm or proxy.get('s1_armature_uuid')!=arm.s1_armature_uuid:return None
+    if (sum(o.get('_s1_solver_uuid')==self.body_uuid for o in scene.objects) if snapshot is None else snapshot['body_counts'].get(scene.as_pointer(),{}).get(self.body_uuid,0))!=1:return None
     if owner is None or owner.type!='ARMATURE':
         if any(o.type=='ARMATURE' and o.data!=self.id_data and
-               o.ppf_armature_uuid==proxy.get('ppf_armature_uuid') for o in (bpy.data.objects if snapshot is None else snapshot['arms_by_uuid'].get(proxy.get('ppf_armature_uuid'),()))):return None
+               o.s1_armature_uuid==proxy.get('s1_armature_uuid') for o in (bpy.data.objects if snapshot is None else snapshot['arms_by_uuid'].get(proxy.get('s1_armature_uuid'),()))):return None
     for group in _material_groups_of(self):
         if group.object_type==object_type and len(group.assigned_objects)==1 and group.assigned_objects[0].uuid==self.body_uuid:
             return group
@@ -167,11 +172,11 @@ def proxy_parent_armature(proxy):
         return None
     if parent.type == 'ARMATURE':
         return parent
-    if parent.get('ppf_bone_proxy_object_container'):
+    if parent.get('s1_bone_proxy_object_container'):
         arm = parent.parent
         if (parent.type != 'EMPTY' or arm is None or arm.type != 'ARMATURE'
-                or parent.get('ppf_bone_proxy_object_container') != proxy.get('ppf_armature_uuid')
-                or getattr(arm, 'ppf_armature_uuid', '') != proxy.get('ppf_armature_uuid')):
+                or parent.get('s1_bone_proxy_object_container') != proxy.get('s1_armature_uuid')
+                or getattr(arm, 's1_armature_uuid', '') != proxy.get('s1_armature_uuid')):
             raise ValueError('Bone proxy container owner identity is invalid')
         return arm
     return None
@@ -185,47 +190,90 @@ def validate_proxy_owner(armature,bone, *, data_owner_counts=None, scene_user_co
     if arm_scene_users>1:raise _error('骨架被多个场景共享；请使用独立的场景副本来编辑骨骼物理')
     if data_owner_counts is None:data_owner_counts=armature_data_owner_counts()
     if data_owner_counts[armature.data.as_pointer()]>1:raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
-    s=bone.ppf_bone_physics;proxy=s.proxy
+    s=bone.s1_bone_physics;proxy=s.proxy
     if proxy is None:
-        if s.body_uuid and any(o.get('_solver_uuid')==s.body_uuid for o in bpy.data.objects):
+        if s.body_uuid and any(o.get('_s1_solver_uuid')==s.body_uuid for o in bpy.data.objects):
             raise _error('Duplicate bone or body identity; do not share a proxy between bones')
         return
     proxy_scene_users = (len(proxy.users_scene) if scene_user_counts is None
                          else scene_user_counts.get(proxy.as_pointer(), 0))
     if proxy_scene_users>1:raise _error('物理代理被多个场景共享；请先创建独立副本')
-    if (proxy.type!='MESH' or not proxy.get('ppf_bone_proxy_owned') or
-        proxy.get('ppf_bone_uuid')!=s.bone_uuid or proxy.get('ppf_armature_uuid')!=armature.ppf_armature_uuid or
-        proxy.get('_solver_uuid')!=s.body_uuid):raise _error('{name}: proxy UUID changed; update its binding',name=bone.name)
+    if (proxy.type!='MESH' or not proxy.get('s1_bone_proxy_owned') or
+        proxy.get('s1_bone_uuid')!=s.bone_uuid or proxy.get('s1_armature_uuid')!=armature.s1_armature_uuid or
+        proxy.get('_s1_solver_uuid')!=s.body_uuid):raise _error('{name}: proxy UUID changed; update its binding',name=bone.name)
     owner = proxy_parent_armature(proxy)
     if owner is not None and owner!=armature:
         raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
     if owner is None and any(
-            o!=armature and o.type=='ARMATURE' and o.ppf_armature_uuid==armature.ppf_armature_uuid for o in (bpy.data.objects if arms_by_uuid is None else arms_by_uuid.get(armature.ppf_armature_uuid, ()))):
+            o!=armature and o.type=='ARMATURE' and o.s1_armature_uuid==armature.s1_armature_uuid for o in (bpy.data.objects if arms_by_uuid is None else arms_by_uuid.get(armature.s1_armature_uuid, ()))):
         raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
-    duplicate = (any(other != bone and other.ppf_bone_physics.proxy == proxy for other in armature.data.bones)
+    duplicate = (any(other != bone and other.s1_bone_physics.proxy == proxy for other in armature.data.bones)
                  if proxy_counts is None else proxy_counts.get(proxy.as_pointer(), 0) > 1)
     if duplicate:
         raise _error('Duplicate bone or body identity; do not share a proxy between bones')
 
 
-def validate_final_binding_ids(scene,selected_armature,selected_bones):
+def binding_validation_snapshot(scene):
+    """One-pass read-only snapshots shared by the binding validators.
+
+    The individual checks used to rescan every armature bone for each proxy
+    (O(N^2) RNA reads) and rebuild the same owner tables per call. Nothing in
+    validation mutates the scene, so one snapshot per validation pass preserves
+    every rule while letting the staged Run preflight yield between bones.
+    """
+    from collections import Counter
+    data_owner_counts = armature_data_owner_counts()
+    scene_user_counts = {}
+    proxy_counts = Counter()
+    arms_by_uuid = {}
+    for obj in scene.objects:
+        scene_user_counts[obj.as_pointer()] = len(obj.users_scene)
+        if obj.type != 'ARMATURE':
+            continue
+        arms_by_uuid.setdefault(obj.s1_armature_uuid, []).append(obj)
+        for bone in obj.data.bones:
+            proxy = bone.s1_bone_physics.proxy
+            if proxy is not None:
+                proxy_counts[proxy.as_pointer()] += 1
+    return {
+        "data_owner_counts": data_owner_counts,
+        "scene_user_counts": scene_user_counts,
+        "proxy_counts": proxy_counts,
+        "arms_by_uuid": arms_by_uuid,
+    }
+
+
+def validate_final_binding_ids(scene,selected_armature,selected_bones, *, snapshot=None):
     """Check the complete final producer set before assigning IDs or meshes."""
+    validator_kwargs = snapshot or {}
     selected={b.name for b in selected_bones};seen={kind:{} for kind in ('armature','bone','body','joint','group')}
     for arm in scene.objects:
         if arm.type!='ARMATURE':continue
-        producing=[b for b in arm.data.bones if b.ppf_bone_physics.enabled or
+        producing=[b for b in arm.data.bones if b.s1_bone_physics.enabled or
                    arm==selected_armature and b.name in selected]
         if not producing:continue
-        aid=arm.ppf_armature_uuid
+        aid=arm.s1_armature_uuid
         if aid:
             if aid in seen['armature'] and seen['armature'][aid]!=arm:
                 raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
             seen['armature'][aid]=arm
         # Playback resolves every Bone in an active producer rig by UUID.
         # A disabled copied Bone must not make an enabled binding ambiguous.
+        checks = validator_kwargs
+        if snapshot is None and len(producing) > 1:
+            # Same-arm duplicate lookup, including disabled bones. Do not
+            # retain RNA references after this read-only validation pass.
+            counts = {}
+            for other in arm.data.bones:
+                proxy = other.s1_bone_physics.proxy
+                if proxy is not None:
+                    key = proxy.as_pointer()
+                    counts[key] = counts.get(key, 0) + 1
+            checks = {'proxy_counts': counts}
+        producers = {b.name for b in producing}
         for bone in arm.data.bones:
-            if bone in producing:validate_proxy_owner(arm,bone)
-            settings=bone.ppf_bone_physics
+            if bone.name in producers:validate_proxy_owner(arm,bone,**checks)
+            settings=bone.s1_bone_physics
             for kind,prop in (('bone','bone_uuid'),('body','body_uuid'),('joint','joint_uuid'),('group','group_uuid')):
                 value=getattr(settings,prop)
                 if not value:continue
@@ -233,23 +281,41 @@ def validate_final_binding_ids(scene,selected_armature,selected_bones):
                 seen[kind][value]=(arm,bone)
 
 
-def validate_proxy_participation(scene):
+def validate_proxy_participation(scene, *, snapshot=None):
     """Do not silently export a disabled bone-owned proxy as an ordinary mesh."""
     from .groups import get_group_by_uuid,has_addon_data,iterate_active_object_groups
     if not has_addon_data(scene):return
     included={a.uuid for g in iterate_active_object_groups(scene) for a in g.assigned_objects if a.included}
-    for proxy in scene.objects:
-        if not proxy.get('ppf_bone_proxy_owned') or proxy.get('_solver_uuid') not in included:continue
-        body_id=proxy.get('_solver_uuid');bone_id=proxy.get('ppf_bone_uuid');arm_id=proxy.get('ppf_armature_uuid')
-        owners=[]
+    validator_kwargs = snapshot or {}
+    owners_by_bone = {}
+    if snapshot is not None:
+        # Snapshot validation is read-only; index the same identity triple the
+        # nested scan below matches, so each proxy resolves in O(1).
         for arm in scene.objects:
-            if arm.type!='ARMATURE' or arm.ppf_armature_uuid!=arm_id:continue
+            if arm.type!='ARMATURE':continue
+            arm_uuid=arm.s1_armature_uuid
             for bone in arm.data.bones:
-                settings=bone.ppf_bone_physics
-                if settings.bone_uuid!=bone_id or settings.body_uuid!=body_id or settings.proxy!=proxy:continue
-                try:validate_proxy_owner(arm,bone)
-                except ValueError:continue
-                owners.append(settings)
+                settings=bone.s1_bone_physics
+                proxy=settings.proxy
+                if proxy is None:continue
+                owners_by_bone.setdefault((arm_uuid,settings.bone_uuid,settings.body_uuid,proxy.as_pointer()),[]).append((arm,bone,settings))
+    for proxy in scene.objects:
+        if not proxy.get('s1_bone_proxy_owned') or proxy.get('_s1_solver_uuid') not in included:continue
+        body_id=proxy.get('_s1_solver_uuid');bone_id=proxy.get('s1_bone_uuid');arm_id=proxy.get('s1_armature_uuid')
+        owners=[]
+        if snapshot is not None:
+            candidates=owners_by_bone.get((arm_id,bone_id,body_id,proxy.as_pointer()),())
+        else:
+            candidates=[(arm,bone,bone.s1_bone_physics) for arm in scene.objects
+                        if arm.type=='ARMATURE' and arm.s1_armature_uuid==arm_id
+                        for bone in arm.data.bones
+                        if bone.s1_bone_physics.bone_uuid==bone_id
+                        and bone.s1_bone_physics.body_uuid==body_id
+                        and bone.s1_bone_physics.proxy==proxy]
+        for arm,bone,settings in candidates:
+            try:validate_proxy_owner(arm,bone,**validator_kwargs)
+            except ValueError:continue
+            owners.append(settings)
         if len(owners)!=1 or not owners[0].enabled:
             raise _error('{name}: included bone-owned proxy needs one enabled owning bone; remove stale assignments before transfer',name=proxy.name)
 
@@ -348,6 +414,26 @@ def _set_young_mpa(self, value):
     self.solid_young_modulus = value * 1e6
 
 
+_OWNED_GROUP_SYNC_OVERRIDE = ContextVar('ppf_owned_group_sync_override', default=None)
+
+
+@contextmanager
+def owned_group_sync_batch(mapping):
+    """Bounded batch cache for the enabled RNA callback.
+
+    ``set_bone_participation`` already validated every owner and resolved the
+    exclusive group for the whole batch.  Without this cache each bone's
+    callback scans every group in the scene, turning one P toggle into
+    O(bones x groups) RNA work.  Outside the batch the original ownership
+    checks remain authoritative.
+    """
+    token = _OWNED_GROUP_SYNC_OVERRIDE.set(mapping)
+    try:
+        yield
+    finally:
+        _OWNED_GROUP_SYNC_OVERRIDE.reset(token)
+
+
 def _sync_enabled(self, _context):
     """Mirror the enable flag onto the bone's own group membership.
 
@@ -355,10 +441,27 @@ def _sync_enabled(self, _context):
     left a disabled SOLID bone still assigned and ``included`` in its material
     group, so the encoder kept simulating a proxy the author had switched off.
     """
+    override = _OWNED_GROUP_SYNC_OVERRIDE.get()
+    if override is False:
+        # Delete already removed every group membership before clearing the
+        # proxy fields; scanning all groups for each bone is wasted RNA work.
+        return
+    if override is not None:
+        entry = override.get((self.body_uuid, self.group_uuid, self.id_data.as_pointer()))
+        if entry is not None and len(entry) == 2:
+            group, item = entry
+            if group.uuid == self.group_uuid and item.uuid == self.body_uuid:
+                item.included = self.enabled
+                return
     for object_type in ("PDRD", "SOLID"):
         group = _owned_group(self, object_type)
         if group is not None:
             group.assigned_objects[0].included = self.enabled
+    try:
+        from ..ui import bone_overlay
+        bone_overlay.wake_overlay()
+    except Exception:
+        pass
 
 
 def sync_owned_material(settings):
@@ -549,7 +652,7 @@ class PPF_BonePhysics(PropertyGroup):
     solid_young_modulus: FloatProperty(name="Young's Modulus (Pa)", description="True Young's modulus in pascals for the soft body material; the encoder divides it by the group density for the solver's density-normalized convention", default=SOFT_DEFAULT_YOUNG_PA, min=1.0, max=1.0e12, precision=1, update=_solid_update('solid_young_modulus'), options=NOT_ANIMATED)
     solid_young_mpa: FloatProperty(name='材料硬度（MPa）', min=0.000001, max=1000000., precision=6, get=_get_young_mpa, set=_set_young_mpa, options={'SKIP_SAVE'})
     solid_poisson_ratio: FloatProperty(name="Poisson's Ratio", description="Poisson's ratio for the soft body material", default=SOFT_DEFAULT_POISSON, min=0., max=0.4999, precision=4, update=_solid_update('solid_poisson_ratio'), options=NOT_ANIMATED)
-    anchor_stiffness: FloatProperty(name="Anchor Stiffness (N/m)", default=200000., min=0., options=NOT_ANIMATED)
+    anchor_stiffness: FloatProperty(name="Anchor Stiffness (N/m)", default=100000., min=0., options=NOT_ANIMATED)
     angular_stiffness: FloatVectorProperty(name="Angular Stiffness (Nm/rad)", size=3, default=(.02, .04, .04), min=0., precision=5, options=NOT_ANIMATED)
     angular_damping: FloatVectorProperty(name="Angular Damping (Nms/rad)", size=3, default=(.001, .001, .001), min=0., precision=5, options=NOT_ANIMATED)
     mmd_auto_epoch: StringProperty(default='', options={'HIDDEN'})
@@ -608,15 +711,21 @@ def active_bone(context):
     arm = active_armature(context)
     if not arm:
         return None
+    if context.mode == 'EDIT_ARMATURE':
+        eb = arm.data.edit_bones.active if arm.mode == 'EDIT' else None
+        if eb is not None:
+            bone = arm.data.bones.get(eb.name)
+            if bone is not None:
+                return bone
     return arm.data.bones.active
 
 
 def ensure_binding_ids(armature, bone):
     if armature.library or armature.data.library:
         raise _error("Make the armature local before authoring bone physics")
-    if not armature.ppf_armature_uuid:
-        armature.ppf_armature_uuid = str(uuid.uuid4())
-    settings = bone.ppf_bone_physics
+    if not armature.s1_armature_uuid:
+        armature.s1_armature_uuid = str(uuid.uuid4())
+    settings = bone.s1_bone_physics
     if not settings.bone_uuid:
         settings.bone_uuid = str(uuid.uuid4())
     if not settings.joint_uuid:
@@ -659,13 +768,23 @@ def similarity_frame_scale(matrix, name):
     return rigid_matrix(frame, name), scale
 
 
-_bone_frame_cache = ContextVar('ppf_bone_frame_cache', default=None)
+_bone_frame_cache = ContextVar('s1_bone_frame_cache', default=None)
 
 
 @contextmanager
-def bone_frame_cache():
-    """Cache only while the caller guarantees an unchanged evaluation frame."""
-    token = _bone_frame_cache.set({'rest': {}, 'frame': {}, 'armature': {}})
+def bone_frame_cache(cache=None):
+    """Cache only while the caller guarantees an unchanged evaluation frame.
+
+    An optional caller-owned dict lets a staged preflight reuse rest/drift
+    results across timer ticks without leaving this ContextVar active while
+    the generator is suspended between chunks.
+    """
+    if cache is None:
+        cache = {}
+    cache.setdefault('rest', {})
+    cache.setdefault('frame', {})
+    cache.setdefault('armature', {})
+    token = _bone_frame_cache.set(cache)
     try:
         yield
     finally:
@@ -710,18 +829,72 @@ def _animated_rest_drift_frame(armature, bone):
     Blender handles inheritance and local-location semantics during both
     conversions. Nothing in the live armature is written or cached.
     """
+    cache = _bone_frame_cache.get()
+    result_cache = cache.setdefault('drift_result', {}) if cache is not None else None
+    start_key = _bone_key(bone)
+    if result_cache is not None and start_key in result_cache:
+        return result_cache[start_key]
+    memo = cache.setdefault('drift_status', {}) if cache is not None else {}
+    if start_key in memo:
+        if memo[start_key] is not True:
+            if result_cache is not None:
+                result_cache[start_key] = None
+            return None
+    else:
+        # Memoised chain scan: rest framing is static per frame, so visiting
+        # each ancestor once is enough. Previously every sampled root walked
+        # its full parent chain, i.e. O(N^2) over a long FK skeleton.
+        nodes = []
+        seen = set()
+        current = bone
+        invalid = False
+        has_drift = False
+        while current is not None:
+            key = _bone_key(current)
+            if key in seen:
+                invalid = True
+                break
+            seen.add(key)
+            if key in memo:
+                status = memo[key]
+                if status is None:
+                    invalid = True
+                elif status:
+                    has_drift = True
+                break
+            info = _cached_rest_frame(current)
+            nodes.append(key)
+            if info is None:
+                invalid = True
+                break
+            if info[1] > 5.e-7:
+                has_drift = True
+            current = getattr(current, 'parent', None)
+        status = None if invalid else has_drift
+        for key in nodes:
+            memo[key] = status
+        if status is not True:
+            if result_cache is not None:
+                result_cache[start_key] = None
+            return None
     chain, seen = [], set()
     current = bone
     while current is not None:
         if current.name in seen:
+            if result_cache is not None:
+                result_cache[start_key] = None
             return None
         seen.add(current.name)
         info = _cached_rest_frame(current)
         if info is None:
+            if result_cache is not None:
+                result_cache[start_key] = None
             return None
         chain.append((current, info[0], info[1]))
         current = getattr(current, 'parent', None)
     if not any(error > 5.e-7 for _, _, error in chain):
+        if result_cache is not None:
+            result_cache[start_key] = None
         return None
     chain.reverse()
     try:
@@ -741,7 +914,10 @@ def _animated_rest_drift_frame(armature, bone):
             }
             corrected_parent = item.convert_local_to_pose(local_frame, corrected_rest, **corrected_parent_args)
             corrected_parent_rest = corrected_rest
-        return similarity_frame_scale(corrected_parent, bone.name)
+        value = similarity_frame_scale(corrected_parent, bone.name)
+        if result_cache is not None:
+            result_cache[start_key] = value
+        return value
     except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as failure:
         # Constraints may make the recovered basis non-similar even if the
         # authored channels are valid. Do not let a valid delta conceal an
@@ -762,8 +938,13 @@ def _animated_rest_drift_frame(armature, bone):
             frame, scale = similarity_frame_scale(delta, bone.name)
             frame = frame @ chain[-1][1]
             frame.translation = pose.translation
-            return rigid_matrix(frame, bone.name), scale
+            value = rigid_matrix(frame, bone.name), scale
+            if result_cache is not None:
+                result_cache[start_key] = value
+            return value
         except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+            if result_cache is not None:
+                result_cache[start_key] = None
             return None
 
 
@@ -853,15 +1034,15 @@ def _frame(settings, prefix):
 
 def has_physical_joint_parent(bone, enabled_names=None, *, arm=None):
     """Whether this bone authors a generated PPF joint or automatic anchor."""
-    if bone is None or bone.parent is None or not getattr(bone.ppf_bone_physics, 'use_hierarchy_joint', True):
+    if bone is None or bone.parent is None or not getattr(bone.s1_bone_physics, 'use_hierarchy_joint', True):
         return False
     if arm is not None:
-        from ..core.encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
-        if effective_parent_joint_pair(bone, parent_joint_pairs(arm), enabled_names=enabled_names) is not None:
+        from ..core.encoder.pmx_joints import parent_joint_pairs, suppresses_native_hierarchy_joint
+        if suppresses_native_hierarchy_joint(bone, parent_joint_pairs(arm), arm, enabled_names=enabled_names):
             return False
     parent_enabled = (bone.parent.name in enabled_names if enabled_names is not None
-                      else bool(bone.parent.ppf_bone_physics.enabled))
-    return bool(parent_enabled or getattr(bone.ppf_bone_physics, 'auto_follow_parent', True))
+                      else bool(bone.parent.s1_bone_physics.enabled))
+    return bool(parent_enabled or getattr(bone.s1_bone_physics, 'auto_follow_parent', True))
 
 
 def soft_material_refusal(settings, bone_name, has_parent, assumed_model=None):
@@ -904,13 +1085,13 @@ def collect_body_controls_contract(context):
     for arm in context.scene.objects:
         if arm.type!='ARMATURE':continue
         for bone in arm.data.bones:
-            settings=bone.ppf_bone_physics
+            settings=bone.s1_bone_physics
             if not settings.enabled or (settings.root_mode=='FREE' and not settings.root_control_events):continue
             events=[{'frame':float(event.frame),'mode':event.mode,'pose_binding':event.pose_binding if event.mode!='FREE' else 'ABSOLUTE'} for event in settings.root_control_events]
             controls.append({'body_uuid':settings.body_uuid,'mode':settings.root_mode,'source':settings.root_motion_source,'events':events})
-            incoming=bool(bone.parent and (bone.parent.ppf_bone_physics.enabled
+            incoming=bool(bone.parent and (bone.parent.s1_bone_physics.enabled
                                             or getattr(settings, 'auto_follow_parent', True)))
-            outgoing=any(child.ppf_bone_physics.enabled for child in bone.children)
+            outgoing=any(child.s1_bone_physics.enabled for child in bone.children)
             if (settings.physical_model=='SOFT' or incoming or not outgoing or settings.root_mode=='STATIC'
                     or settings.root_mode=='FREE' and events
                     or any(event['mode']=='STATIC' or event['mode']!='FREE' and event['pose_binding']=='CURRENT' for event in events)):
@@ -940,6 +1121,14 @@ def hard_settings(settings):
 
 
 def collect_bindings(context, *, project_author_pose=False):
+    """Collect the authoring contract inside one unchanged-frame cache."""
+    from ..core.utils import finish_encode_steps
+    with bone_frame_cache():
+        return finish_encode_steps(_collect_bindings_steps(
+            context, project_author_pose=project_author_pose))
+
+
+def _collect_bindings_steps(context, *, project_author_pose=False, chunked=False):
     """JSON-safe authoring contract for the original transfer/build encoder.
 
     Matrices/positions use Blender Z-up scene units. The encoder owns the single
@@ -954,45 +1143,66 @@ def collect_bindings(context, *, project_author_pose=False):
     redundant marker here would only have to be ignored -- or, as the strict
     mixed-joint installer actually does, refused as an unsupported field.
     """
-    from .groups import get_group_by_uuid, has_addon_data
+    from .groups import get_group_by_uuid, has_addon_data, iterate_object_groups
     from ..core.uuid_registry import get_object_uuid
     from mathutils import Euler
     from .bone_collision import settings_record
-    from ..core.encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
+    from ..core.encoder.pmx_joints import active_pmx_connected_bodies, parent_joint_pairs, suppresses_native_hierarchy_joint
     out = {"schema": "PPF_BLENDER_BONES_V1", "coordinate_space": "BLENDER_Z_UP", "scene_unit_scale_m": float(context.scene.unit_settings.scale_length), "frame_start": int(context.scene.frame_current), "armatures": [], "bindings": []}
+    group_index = None
+    if has_addon_data(context.scene):
+        group_index = {}
+        for indexed_group in iterate_object_groups(context.scene):
+            group_index.setdefault(indexed_group.uuid, indexed_group)
+    progress_total = sum(1 for arm in context.scene.objects if arm.type == "ARMATURE"
+                         for bone in arm.data.bones if bone.s1_bone_physics.enabled)
+    progress_total = max(progress_total, 1)
+    progress_done = 0
     # Preserve legacy enum values for old files, but refuse their transfer.
     for arm in context.scene.objects:
         if arm.type == 'ARMATURE':
             for bone in arm.data.bones:
-                settings = bone.ppf_bone_physics
+                settings = bone.s1_bone_physics
                 if settings.enabled and settings.joint_mode != 'SOFT':
                     raise _error('{name}: 已保存的硬关节不再支持；请显式选择柔性关节', name=bone.name)
-    has_hard = any(b.ppf_bone_physics.enabled and b.parent and (b.parent.ppf_bone_physics.enabled or getattr(b.ppf_bone_physics, 'auto_follow_parent', True)) and b.ppf_bone_physics.joint_mode in {'HINGE', 'D6'} for arm in context.scene.objects if arm.type == 'ARMATURE' for b in arm.data.bones)
-    validate_final_binding_ids(context.scene,None,[])
-    validate_proxy_participation(context.scene)
+    has_hard = any(b.s1_bone_physics.enabled and b.parent and (b.parent.s1_bone_physics.enabled or getattr(b.s1_bone_physics, 'auto_follow_parent', True)) and b.s1_bone_physics.joint_mode in {'HINGE', 'D6'} for arm in context.scene.objects if arm.type == 'ARMATURE' for b in arm.data.bones)
+    snapshot = binding_validation_snapshot(context.scene)
+    validate_final_binding_ids(context.scene,None,[], snapshot=snapshot)
+    validate_proxy_participation(context.scene, snapshot=snapshot)
     seen_armatures, seen_bones, seen_bodies = set(), set(), set()
     automatic_parent_sources = {}
     mass_directives=[]
     for arm in sorted((o for o in context.scene.objects if o.type == "ARMATURE"), key=lambda o: o.name):
-        enabled = [b for b in arm.data.bones if b.ppf_bone_physics.enabled]
+        enabled = [b for b in arm.data.bones if b.s1_bone_physics.enabled]
         if not enabled:
             continue
         for bone in enabled:
-            validate_proxy_owner(arm,bone)
-            settings=bone.ppf_bone_physics
-            if not arm.ppf_armature_uuid or any(not getattr(settings,key) for key in ('bone_uuid','body_uuid','joint_uuid','group_uuid')):
+            validate_proxy_owner(arm,bone,**snapshot)
+            settings=bone.s1_bone_physics
+            if not arm.s1_armature_uuid or any(not getattr(settings,key) for key in ('bone_uuid','body_uuid','joint_uuid','group_uuid')):
                 raise _error("{name}: create/update a physics proxy before transfer",name=bone.name)
-        if arm.ppf_armature_uuid in seen_armatures:
+            progress_done += 1
+            if chunked:
+                yield ("Checking bone owners: {done}/{total} bones", progress_done, progress_total)
+        if arm.s1_armature_uuid in seen_armatures:
             raise _error("Duplicate armature identity; duplicated rigs need independent bindings")
-        seen_armatures.add(arm.ppf_armature_uuid)
-        out["armatures"].append({"armature_uuid": arm.ppf_armature_uuid, "object_name": arm.name, "matrix_world_blender": _matrix_rows(arm.matrix_world)})
+        seen_armatures.add(arm.s1_armature_uuid)
+        out["armatures"].append({"armature_uuid": arm.s1_armature_uuid, "object_name": arm.name, "matrix_world_blender": _matrix_rows(arm.matrix_world)})
         stored_pmx_pairs = parent_joint_pairs(arm)
+        active_pmx_bodies = active_pmx_connected_bodies(arm)
         if project_author_pose:
             from ..core.bone_author_follow import time_driven_bones
-            from ..core.encoder.proxy_start import projected
+            from ..core.encoder.proxy_start import projection_lookup
+            from ..core.encoder import captured_bone_motion
             driven = time_driven_bones(arm)
+            projected_proxy = projection_lookup(context.scene)
+            frozen_bones = captured_bone_motion.start_bone_frames_for(context.scene)
+        else:
+            projected_proxy = None
+            frozen_bones = None
+        progress_done = 0
         for bone in sorted(enabled, key=lambda b: b.name):
-            s = bone.ppf_bone_physics; proxy = s.proxy
+            s = bone.s1_bone_physics; proxy = s.proxy
             if not proxy or proxy.type != "MESH" or context.scene.objects.get(proxy.name) != proxy:
                 raise _error("{name}: create/update a physics proxy before transfer", name=bone.name)
             if get_object_uuid(proxy) != s.body_uuid or not s.body_uuid:
@@ -1000,8 +1210,8 @@ def collect_bindings(context, *, project_author_pose=False):
             if s.bone_uuid in seen_bones or s.body_uuid in seen_bodies:
                 raise _error("Duplicate bone or body identity; do not share a proxy between bones")
             seen_bones.add(s.bone_uuid);seen_bodies.add(s.body_uuid)
-            hierarchy_parent = bone.parent if s.use_hierarchy_joint and effective_parent_joint_pair(bone, stored_pmx_pairs) is None else None
-            parent = hierarchy_parent if hierarchy_parent and hierarchy_parent.ppf_bone_physics.enabled else None
+            hierarchy_parent = bone.parent if s.use_hierarchy_joint and not suppresses_native_hierarchy_joint(bone, stored_pmx_pairs, arm, active_bodies=active_pmx_bodies) else None
+            parent = hierarchy_parent if hierarchy_parent and hierarchy_parent.s1_bone_physics.enabled else None
             nonphysical_parent = hierarchy_parent if hierarchy_parent and parent is None else None
             auto_parent = bool(nonphysical_parent and getattr(s, 'auto_follow_parent', True))
             has_joint_parent = bool(parent or auto_parent)
@@ -1010,7 +1220,7 @@ def collect_bindings(context, *, project_author_pose=False):
             # The physical body choice is validated before any material field is
             # read, and it refuses rather than dropping an unsupported control.
             check_soft_supported(s, bone.name, has_joint_parent)
-            group = get_group_by_uuid(context.scene, s.group_uuid) if has_addon_data(context.scene) else None
+            group = group_index.get(s.group_uuid) if group_index is not None else None
             expected_type = "SOLID" if s.physical_model == 'SOFT' else "PDRD"
             if not group or not group.active or group.object_type != expected_type or not any(a.uuid == s.body_uuid and a.included for a in group.assigned_objects):
                 raise _error("{name}: proxy must be included in its actual {kind} group", name=bone.name, kind="SOLID" if s.physical_model == 'SOFT' else "PDRD")
@@ -1026,16 +1236,26 @@ def collect_bindings(context, *, project_author_pose=False):
             if any(lo > hi for lo, hi in zip(s.soft_lower, s.soft_upper)):
                 raise _error("{name}: soft lower bound exceeds upper bound", name=bone.name)
             if parent:
-                ps = parent.ppf_bone_physics
+                ps = parent.s1_bone_physics
                 if not ps.proxy or not ps.body_uuid:
                     raise _error("{name}: enabled parent needs its physics proxy", name=bone.name)
-            if has_joint_parent and s.joint_mode == 'BALL_FIXED' and parent and parent.ppf_bone_physics.physical_model == 'SOFT':
+            if has_joint_parent and s.joint_mode == 'BALL_FIXED' and parent and parent.s1_bone_physics.physical_model == 'SOFT':
                 raise _error('{name}: 硬球关节不支持软体父级', name=bone.name)
-            bone_world, author_scale = bone_world_frame_scale(arm, bone)
-            proxy_start = projected(arm, bone, proxy, driven) if project_author_pose else None
+            if frozen_bones is not None:
+                frozen_bone = frozen_bones.get((arm.as_pointer(), arm.s1_armature_uuid, bone.name))
+            else:
+                frozen_bone = None
+            frozen_density = None
+            if frozen_bone is not None:
+                bone_world, author_scale = frozen_bone[0].copy(), frozen_bone[1]
+                if len(frozen_bone) > 2:
+                    frozen_density = frozen_bone[2]
+            else:
+                bone_world, author_scale = bone_world_frame_scale(arm, bone)
+            proxy_start = projected_proxy(proxy) if project_author_pose else None
             proxy_world = rigid_matrix(proxy_start if proxy_start is not None else proxy.matrix_world.copy(), proxy.name)
             axis = Matrix.Rotation(math.pi/2, 4, 'Z') @ Euler(tuple(s.joint_axis_euler)).to_matrix().to_4x4()
-            physics = {"density_kg_per_m3": float(s.density if s.is_property_set("density") else (group.solid_density if expected_type == "SOLID" else group.pdrd_density)), "anchor_stiffness_N_per_m": float(s.anchor_stiffness), "collide_connected": bool(s.collide_connected), "angular_control_v1": _angular_control(s), "angular_soft_limits_v1": {"coordinate_model": MODEL, **{a: {"enabled": bool(s.soft_limits_enabled[i]), "lower_rad": float(s.soft_lower[i]), "upper_rad": float(s.soft_upper[i]), "stiffness_Nm_per_rad": float(s.soft_stiffness[i])} for i, a in enumerate(AXES)}}}
+            physics = {"density_kg_per_m3": float(frozen_density if frozen_density is not None else (s.density if s.is_property_set("density") else (group.solid_density if expected_type == "SOLID" else group.pdrd_density))), "anchor_stiffness_N_per_m": float(s.anchor_stiffness), "collide_connected": bool(s.collide_connected), "angular_control_v1": _angular_control(s), "angular_soft_limits_v1": {"coordinate_model": MODEL, **{a: {"enabled": bool(s.soft_limits_enabled[i]), "lower_rad": float(s.soft_lower[i]), "upper_rad": float(s.soft_upper[i]), "stiffness_Nm_per_rad": float(s.soft_stiffness[i])} for i, a in enumerate(AXES)}}}
             if s.soft_limit_mode=='CONE':
                 limits=physics['angular_soft_limits_v1']
                 for a in AXES[1:]:limits[a]['enabled']=False
@@ -1056,17 +1276,17 @@ def collect_bindings(context, *, project_author_pose=False):
                 if s.joint_mode == 'D6':
                     physics['angular_control_v1']['stiffness_Nm_per_rad'] = dict.fromkeys(AXES, 0.)
                     physics['angular_control_v1']['damping_Nms_per_rad'] = dict.fromkeys(AXES, 0.)
-            row = {"armature_uuid": arm.ppf_armature_uuid, "bone_uuid": s.bone_uuid, "bone_name": bone.name, "body_uuid": s.body_uuid, "proxy_object_name": proxy.name, "group_uuid": s.group_uuid, "parent_bone_uuid": parent.ppf_bone_physics.bone_uuid if parent else None, "parent_body_uuid": parent.ppf_bone_physics.body_uuid if parent else None, "joint_uuid": s.joint_uuid, "enabled": True, "root_mode": s.root_mode, "root_boundary": {"is_root": parent is None, "nonphysical_parent_bone": nonphysical_parent.name if nonphysical_parent else None}, "bone_world_matrix_blender": _rigid_matrix_rows(bone_world, bone.name), "proxy_world_matrix_blender": _rigid_matrix_rows(proxy_world, proxy.name), "body_to_bone_rest_blender": _rigid_matrix_rows(proxy_world.inverted() @ bone_world, bone.name), "joint_world_matrix_blender": _rigid_matrix_rows(bone_world @ axis, bone.name), "use_auto_frames": bool(s.use_auto_frames), "physics": physics}
+            row = {"armature_uuid": arm.s1_armature_uuid, "bone_uuid": s.bone_uuid, "bone_name": bone.name, "body_uuid": s.body_uuid, "proxy_object_name": proxy.name, "group_uuid": s.group_uuid, "parent_bone_uuid": parent.s1_bone_physics.bone_uuid if parent else None, "parent_body_uuid": parent.s1_bone_physics.body_uuid if parent else None, "joint_uuid": s.joint_uuid, "enabled": True, "root_mode": s.root_mode, "root_boundary": {"is_root": parent is None, "nonphysical_parent_bone": nonphysical_parent.name if nonphysical_parent else None}, "bone_world_matrix_blender": _rigid_matrix_rows(bone_world, bone.name), "proxy_world_matrix_blender": _rigid_matrix_rows(proxy_world, proxy.name), "body_to_bone_rest_blender": _rigid_matrix_rows(proxy_world.inverted() @ bone_world, bone.name), "joint_world_matrix_blender": _rigid_matrix_rows(bone_world @ axis, bone.name), "use_auto_frames": bool(s.use_auto_frames), "physics": physics}
             if author_scale != 1.:
                 row['author_uniform_scale'] = author_scale
             if auto_parent:
                 from ..core.encoder.automatic_parent_anchors import parent_anchor_identity
                 parent_bone_uuid, anchor_body_uuid = parent_anchor_identity(
-                    arm.ppf_armature_uuid,
-                    getattr(nonphysical_parent.ppf_bone_physics, 'bone_uuid', '') or None,
+                    arm.s1_armature_uuid,
+                    getattr(nonphysical_parent.s1_bone_physics, 'bone_uuid', '') or None,
                     nonphysical_parent.name,
                 )
-                source = (arm.ppf_armature_uuid, nonphysical_parent.name)
+                source = (arm.s1_armature_uuid, nonphysical_parent.name)
                 previous = automatic_parent_sources.setdefault(anchor_body_uuid, source)
                 if previous != source:
                     raise _error('Automatic parent identity conflict between {first} and {second}; rename the parent without a bone UUID before transfer', first=previous[1], second=nonphysical_parent.name)
@@ -1086,9 +1306,12 @@ def collect_bindings(context, *, project_author_pose=False):
                 target=float(s.target_mass_kg)
                 if not math.isfinite(target) or target<=0:
                     raise _error('{name}: target mass must be finite and positive',name=bone.name)
-                mass_directives.append({'armature_uuid':arm.ppf_armature_uuid,'bone_uuid':s.bone_uuid,
+                mass_directives.append({'armature_uuid':arm.s1_armature_uuid,'bone_uuid':s.bone_uuid,
                     'body_uuid':s.body_uuid,'proxy_object_uuid':s.body_uuid,'target_mass_kg':target,
                     'physical_model':'PDRD_UNIFORM_POINTS_V1','source':'AUTHOR_TARGET_KG'})
+            progress_done += 1
+            if chunked:
+                yield ("Collecting bone bindings: {done}/{total} bones", progress_done, len(enabled))
     from .bone_collision import collect_collision_filters
     collision = collect_collision_filters(context)["objects"]
     if collision:
@@ -1102,8 +1325,8 @@ def register():
     from . import bone_collision
     bone_collision.register()
     for cls in (PPF_BoneControlEvent, PPF_BoneDriveTarget, PPF_BoneDriveChannel, PPF_BoneDriveAxis, PPF_BoneD6Axis, PPF_BonePhysics):_ppf_i18n.register_class(cls)
-    bpy.types.Bone.ppf_bone_physics = PointerProperty(type=PPF_BonePhysics)
-    bpy.types.Object.ppf_armature_uuid = StringProperty(options=NOT_ANIMATED)
+    bpy.types.Bone.s1_bone_physics = PointerProperty(type=PPF_BonePhysics)
+    bpy.types.Object.s1_armature_uuid = StringProperty(options=NOT_ANIMATED)
     from ..core import bone_mass
     bone_mass.register()
     bone_collision.schedule_collision_baseline()
@@ -1112,8 +1335,12 @@ def register():
 def unregister():
     from ..core import bone_mass
     bone_mass.unregister()
-    del bpy.types.Object.ppf_armature_uuid
-    del bpy.types.Bone.ppf_bone_physics
-    for cls in reversed((PPF_BoneControlEvent, PPF_BoneDriveTarget, PPF_BoneDriveChannel, PPF_BoneDriveAxis, PPF_BoneD6Axis, PPF_BonePhysics)):bpy.utils.unregister_class(cls)
+    del bpy.types.Object.s1_armature_uuid
+    del bpy.types.Bone.s1_bone_physics
+    for cls in reversed((PPF_BoneControlEvent, PPF_BoneDriveTarget, PPF_BoneDriveChannel, PPF_BoneDriveAxis, PPF_BoneD6Axis, PPF_BonePhysics)):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
     from . import bone_collision
     bone_collision.unregister()

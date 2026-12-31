@@ -22,7 +22,7 @@ _SNAP_SRC_POINT_SIZE = 7.0
 _SNAP_DST_POINT_SIZE = 5.0
 
 
-def _build_rod_batches(scene, depsgraph):
+def _build_rod_batches(scene, depsgraph, *, groups=None):
     """Build GPU batches for all rod overlays. Returns list of (batch, color)."""
     batches = []
     thickness = 0.003
@@ -30,7 +30,7 @@ def _build_rod_batches(scene, depsgraph):
     # Collect triangles grouped by color
     color_triangles = {}
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
         if group.object_type == "ROD" and group.show_overlay_color:
             color = tuple(group.color)
 
@@ -186,11 +186,12 @@ def _edit_mode_pin_positions(obj, vg_index):
     return out
 
 
-def _build_pin_data(scene, depsgraph):
+def _build_pin_data(scene, depsgraph, *, groups=None):
     """Build pin vertex data. Returns list of (vertex, size, color) tuples."""
     pin_data = []
+    current_frame = None
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
         if group.object_type != "STATIC":
             # Frames elapsed since the solve began. A pin duration is a COUNT
             # of frames measured from simulated time zero (the encoder emits
@@ -198,8 +199,11 @@ def _build_pin_data(scene, depsgraph):
             # an absolute Blender frame only lines up when the solve starts at
             # frame 1. Rebasing here keeps the overlay's release moment on the
             # solver's.
-            from ....core.encoder import resolve_start_frame_or_default
-            current_frame = scene.frame_current - resolve_start_frame_or_default(scene)
+            if not group.pin_vertex_groups:
+                continue
+            if current_frame is None:
+                from ....core.encoder import resolve_start_frame_or_default
+                current_frame = scene.frame_current - resolve_start_frame_or_default(scene)
             # UUIDs of objects that have at least one pin to draw this
             # frame. Only these objects can contribute a pin dot, so
             # objects with no matching visible pin are skipped before the
@@ -344,6 +348,40 @@ def _build_pin_data(scene, depsgraph):
                                         group.pin_overlay_size,
                                         color,
                                     ))
+
+                elif obj.type == "CURVES":
+                    # Hair Curves: a pin holds points, and a dot sits where
+                    # the viewport shows the point (the frame being played
+                    # back, or the groom before any solve).
+                    from ....core.hair_curves import (
+                        displayed_local_positions,
+                        pin_indices as hair_pin_indices,
+                    )
+                    world_matrix = obj.matrix_world
+                    hair_local = displayed_local_positions(obj)
+                    for pin_ref in group.pin_vertex_groups:
+                        if not pin_ref.show_overlay:
+                            continue
+                        if pin_ref.use_pin_duration and current_frame >= pin_ref.pin_duration:
+                            continue
+                        resolve_pin(pin_ref)
+                        _, pin_vg_name = decode_vertex_group_identifier(
+                            pin_ref.name
+                        )
+                        if pin_ref.object_uuid != _obj_uuid:
+                            continue
+                        moves = pin_ref.has_captured_anim or any(
+                            op.op_type in ("SPIN", "SCALE", "MOVE_BY", "TORQUE")
+                            for op in pin_ref.operations
+                        )
+                        color = (0.5, 0.5, 1.0, 0.8) if moves else (1.0, 1.0, 1.0, 0.8)
+                        for point in hair_pin_indices(obj, pin_vg_name):
+                            if point < len(hair_local):
+                                pin_data.append((
+                                    world_matrix @ Vector(hair_local[point]),
+                                    group.pin_overlay_size,
+                                    color,
+                                ))
 
                 elif obj.type == "CURVE":
                     world_matrix = obj.matrix_world

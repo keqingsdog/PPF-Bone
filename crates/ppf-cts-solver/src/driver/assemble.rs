@@ -1168,6 +1168,7 @@ pub unsafe fn momentum<D: Device>(
         prop: state.prop_vertex.handle(),
         pull: state.pull.handle(),
         pull_count: state.pull.len() as u32,
+        pull_indexed: u32::from(state.pull_indexed),
         // THE MEMBER ARRAY IS SCANNED WHOLE, as the pin array above is: a
         // vertex can be named by more than one group and every match
         // contributes, so there is no per-vertex run to hand it instead.
@@ -1191,6 +1192,8 @@ pub unsafe fn momentum<D: Device>(
         fix_xz: (*param).fix_xz,
         field_air_velocity,
         has_field_air: u32::from(has_field_air),
+        air_coupled: state.air.coupled(),
+        has_air_coupled: u32::from(!state.air.is_empty()),
         force: state.force.handle(),
         diagonal: state.diagonal.handle(),
         count: vertices as u32,
@@ -1752,8 +1755,10 @@ pub unsafe fn shell_membrane<D: Device>(
         }
     }
     let mesh: &[crate::data::Vec3u] = scene::slice(&data.mesh.mesh.face);
-    let props: &[FaceProp] = scene::slice(&data.prop.face);
-    let params: &[FaceParam] = scene::slice(&data.param_arrays.face);
+    // The same host mirrors that supply the staged device buffers; animation
+    // does not write its material tables back into the original DataSet.
+    let props: &[FaceProp] = state.prop_face.host();
+    let params: &[FaceParam] = state.param_face.host();
     let inv_rest: &[crate::data::Mat2x2f] = scene::slice(&data.inv_rest2x2);
     // Each of the three is indexed over the PREFIX, so each must cover it. The
     // rest matrices are the one that is sized over the prefix itself rather
@@ -1908,6 +1913,33 @@ pub unsafe fn shell_membrane<D: Device>(
         count,
         seam_arena_count: 0,
     };
+    #[cfg(feature = "cuda")]
+    if !state.air.is_empty() && device.info().backend == "cuda" {
+        let order = &mut state.air_shell_order;
+        if !order.face_ready {
+            // Rest matrices may have been updated by device-side plasticity.
+            // Fetch once per trial, never once per colour or Newton iteration.
+            state.inv_rest2x2.download(device)?;
+            order.prepare_faces(device, state.sizes.vertices,
+                &state.mesh_face.host()[..3 * faces], state.prop_face.host(),
+                state.inv_rest2x2.host())?;
+        }
+        device.run("assemble.face.elastic", |encoder| {
+            for &(first, n) in order.face_batches() {
+                let vertices = order.faces.span(3 * first, 3 * n);
+                let batch = FaceElasticEmbedFromRecordsArgs {
+                    face: vertices, face_vertex: vertices,
+                    inverse_rest: order.inverse_rest.span(4 * first, 4 * n),
+                    prop: order.face_prop.span(first, n),
+                    count: n as u32, ..args
+                };
+                // The colours share a stream and one completion boundary.
+                unsafe { encoder.elements(&batch, batch.count)?; }
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
     device.launch("assemble.face.elastic", &args, count)?;
     Ok(())
 }
@@ -2132,6 +2164,25 @@ pub unsafe fn shell_bending<D: Device>(
         h.remapped_hinges = hinges;
     }
 
+    // Wave 1 W1-C (AGG-06): a PDRD/rigid shell whose every hinge material has
+    // zero bending stiffness and zero damping contributes exactly nothing; the
+    // kernel gates each hinge on stiffness > 0, so skipping the embed dispatch
+    // is exact. Host-only and default ON; PPF_CPU_SKIP_ZERO_SHELL=0 escapes.
+    // Hinge materials are deduplicated and immutable for the run, so the scan
+    // is a handful of comparisons per assembly. Suzanne has non-zero materials
+    // and is untouched.
+    static SKIP_ZERO_SHELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let skip_zero_shell = device.info().backend == "host"
+        && *SKIP_ZERO_SHELL.get_or_init(|| {
+            !std::env::var_os("PPF_CPU_SKIP_ZERO_SHELL").is_some_and(|v| v == "0")
+        })
+        && params.iter().all(|p| {
+            p.bend == 0.0 && p.bend_warp == 0.0 && p.bend_weft == 0.0 && p.bend_damping == 0.0
+        });
+    if skip_zero_shell {
+        return Ok(());
+    }
+
     let count = hinges as u32;
     // MESH ORDER, not the permutation: see the note on the areal density above.
     // THE TWO PREP DISPATCHES ARE GONE, and their work is inside
@@ -2208,6 +2259,37 @@ pub unsafe fn shell_bending<D: Device>(
         count,
         seam_arena_count: 0,
     };
+    #[cfg(feature = "cuda")]
+    if !state.air.is_empty() && device.info().backend == "cuda" {
+        let order = &mut state.air_shell_order;
+        if !order.hinge_ready {
+            order.prepare_hinges(device, vertices, &state.hinge.remapped.host()[..4 * hinges],
+                state.prop_hinge.host(), state.hinge_kind.host(), state.hinge_hess_slots.host())?;
+        }
+        device.run("assemble.hinge.embed", |encoder| {
+            for &(first, n) in order.hinge_batches() {
+                let quad = order.hinges.span(4 * first, 4 * n);
+                let batch = ShellBendEmbedArgs {
+                    hinge: quad, quad,
+                    prop: order.hinge_prop.span(first, n),
+                    kind: order.kind.span(first, n),
+                    hess_slots: if embed_args.has_hess_slots != 0 {
+                        order.slots.span(16 * first, 16 * n)
+                    } else { embed_args.hess_slots },
+                    count: n as u32, ..embed_args
+                };
+                unsafe { encoder.elements(&batch, batch.count)?; }
+            }
+            Ok(())
+        }).map_err(|fault| match fault {
+            // A launch-local index cannot name an element in the author's mesh.
+            Fault::Device { diag, .. } => Fatal::device_assert(format!(
+                "shell hinge check failed during ordered CUDA air assembly ({} failures, colour-local payload {:?})",
+                diag.failures, diag.first)),
+            other => Fatal::from(other),
+        })?;
+        return fixed.report_refusals(device, &mut state.push, "shell hinge");
+    }
     // A DEGENERATE HINGE STOPS THE RUN FROM INSIDE THE KERNEL, as it did from
     // the separate evaluation: a zero triangle normal or a zero shared edge
     // leaves the dihedral angle undefined, and the diagnostic names which.

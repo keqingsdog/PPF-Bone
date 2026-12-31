@@ -8,8 +8,8 @@
 # instead of hardcoding literals.
 
 DEFAULT_SERVER_PORT = 9090
-DEFAULT_MCP_PORT = 9633
-DEFAULT_RELOAD_PORT = 8765
+DEFAULT_MCP_PORT = 9634
+DEFAULT_RELOAD_PORT = 8766
 
 # SSH transport keepalive interval (seconds). Shared between the facade's
 # connect_ssh default and the create_backend fallback so the two cannot

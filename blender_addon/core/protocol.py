@@ -284,7 +284,9 @@ def socket_data_receive(
             f"Invalid metadata response from server. Raw bytes: {metadata_json[:50]}"
         ) from e
 
-    data = remaining_data
+    # Extend a mutable buffer, so each incoming block is copied once instead
+    # of copying all previously received bytes on every iteration.
+    data = bytearray(remaining_data)
     bytes_received = len(remaining_data)
 
     while bytes_received < total_size:
@@ -298,7 +300,7 @@ def socket_data_receive(
         if not chunk:
             raise Exception("Connection closed during data transfer")
 
-        data += chunk
+        data.extend(chunk)
         bytes_received += len(chunk)
         bps_calculator.add_sample(bytes_received)
         bps = bps_calculator.get_bytes_per_second()
@@ -309,4 +311,4 @@ def socket_data_receive(
                 format_traffic(bps),
             )
 
-    return data
+    return bytes(data)

@@ -62,7 +62,7 @@ def _orient(v,f,o,regions):
 
 
 def _read_mesh(path):
-    output=path.read_text('ascii').splitlines()
+    output=path.read_text(encoding='utf-8',errors='replace').splitlines()
     n=output.index('$Nodes')
     nodes={}
     for row in output[n+2:n+2+int(output[n+1])]:
@@ -119,7 +119,12 @@ def mesh_constrained_cells(vertices,faces,owners,library=""):
         try:
             env=os.environ.copy()
             env['PYTHONPATH']=str(Path(np.__file__).resolve().parent.parent)
-            r=subprocess.run(args,capture_output=True,text=True,timeout=120,env=env)
+            r=subprocess.run(
+                args,capture_output=True,text=True,
+                encoding='utf-8',errors='replace',
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                timeout=120,env=env,
+            )
             if r.returncode or not out.is_file():
                 msg=(r.stderr or r.stdout).strip().splitlines()
                 raise ValueError("凹区网格生成失败："+(msg[-1][:300] if msg else "Gmsh 无输出"))

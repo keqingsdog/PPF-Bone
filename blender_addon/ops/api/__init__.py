@@ -1,8 +1,8 @@
-"""Object-oriented API for ZOZO's Contact Solver.
+"""Object-oriented API for SHOWER1's Contact Solver.
 
 Usage in Blender scripts::
 
-    from bl_ext.user_default.ppf_contact_solver.ops.api import solver
+    from bl_ext.user_default.shower1_contact_solver.ops.api import solver
 
     # Scene parameters (attribute access)
     solver.param.step_size = 0.004

@@ -47,7 +47,7 @@ def _edit_presentation(context,proxy):
     """Expose only this real mesh; leave hidden/excluded owner collections alone."""
     fields=('display_type','show_in_front','show_wire','show_all_edges','hide_viewport','hide_select')
     state=dict(proxy=proxy,view_layer=context.view_layer,active=context.object,mode=context.mode,fields={key:getattr(proxy,key) for key in fields},
-               editing_flag=('ppf_bone_proxy_visibility_editing' in proxy,proxy.get('ppf_bone_proxy_visibility_editing')),
+               editing_flag=('s1_bone_proxy_visibility_editing' in proxy,proxy.get('s1_bone_proxy_visibility_editing')),
                root=context.scene.collection,root_linked=proxy.name in context.scene.collection.objects,
                layers=[(layer,proxy.hide_get(view_layer=layer)) for layer in context.scene.view_layers
                        if proxy.name in layer.objects])
@@ -73,8 +73,8 @@ def _restore_presentation(state):
         if return_owner and proxy.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
         for key,value in state['fields'].items():setattr(proxy,key,value)
         present,value=state['editing_flag']
-        if present:proxy['ppf_bone_proxy_visibility_editing']=value
-        else:proxy.pop('ppf_bone_proxy_visibility_editing',None)
+        if present:proxy['s1_bone_proxy_visibility_editing']=value
+        else:proxy.pop('s1_bone_proxy_visibility_editing',None)
         if not state['root_linked'] and proxy.name in state['root'].objects:
             state['root'].objects.unlink(proxy)
         for layer,hidden in state['layers']:

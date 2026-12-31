@@ -25,6 +25,8 @@ struct PmxJointGpu {
     float limit_weight[2];
     float frame_a[4];
     float frame_b[4];
+    float damping[6];
+    float soft_lock_weight[2];
 };
 struct FemJointGpu {
     FemEndpointGpu a;
@@ -396,8 +398,19 @@ struct EcExpansion { float x[32]; unsigned n; };
     }
 }
 [[seam::host_device_fn]] inline bool pmx_evaluate(const FemJointGpu& row, const FemFrameGpu* cache,
-        float g[24], float h[576], [[seam::thread]] float& energy) {
+        float dt, float g[24], float h[576], [[seam::thread]] float& energy) {
     if (row.a.kind != RIGID || row.b.kind != RIGID) return false;
+    if (!(dt > 0.f) || !finite(dt)) return false;
+    bool has_damping = false;
+    for (int a = 0; a < 6; ++a) {
+        const float d = row.pmx.damping[a];
+        if (!finite(d) || d < 0.f) return false;
+        if (d > 0.f) has_damping = true;
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (!finite(row.pmx.limit_weight[k]) || row.pmx.limit_weight[k] < 0.f) return false;
+        if (!finite(row.pmx.soft_lock_weight[k]) || row.pmx.soft_lock_weight[k] < 0.f) return false;
+    }
     float qa[9], qb[9], row_major[9], sa[9], sb[9], r[9];
     joint_angular::quat_matrix(row.pmx.frame_a, row_major);
     joint_angular::transpose(row_major, qa);
@@ -442,6 +455,20 @@ struct EcExpansion { float x[32]; unsigned n; };
     }
 
     constexpr float pi = 3.14159265358979323846f;
+    float q0[6]{};
+    if (has_damping) {
+        float sa0[9], sb0[9], r0[9], delta0[3];
+        mm(cache[2].rotation, qa, sa0);
+        mm(cache[3].rotation, qb, sb0);
+        tm(sa0, sb0, r0);
+        for (int c=0; c<3; ++c) delta0[c] = cache[3].anchor[c] - cache[2].anchor[c];
+        for (int a=0; a<3; ++a) {
+            const float* axis0 = sa0 + 3*a;
+            for (int c=0; c<3; ++c) q0[a] += axis0[c] * delta0[c];
+        }
+        pmx_euler_xyz(r0, q0+3);
+    }
+
     for (int a=0; a<6; ++a) {
         const unsigned mode = row.pmx.modes[a];
         const float lower = row.pmx.lower[a], upper = row.pmx.upper[a], ks = row.pmx.springs[a];
@@ -453,10 +480,23 @@ struct EcExpansion { float x[32]; unsigned n; };
         }
         const bool active = mode==2u || (mode==1u && (coordinate<lower || coordinate>upper));
         const float error = active ? coordinate - fmath::min(upper, fmath::max(lower, coordinate)) : 0.f;
-        const float kl = active ? row.pmx.limit_weight[a/3] : 0.f;
+        // PMX mode 2 is Bullet-style soft locked: finite mass-scaled stiffness
+        // and damping from pmx_joints::prepare, not the hard limit barrier.
+        const float kl = active ? (mode==2u ? row.pmx.soft_lock_weight[a/3] : row.pmx.limit_weight[a/3]) : 0.f;
         energy += .5f*(ks*q[a]*q[a] + kl*error*error);
-        const float effort = ks*q[a] + kl*error;
-        const float weight = ks + kl;
+        float effort = ks*q[a] + kl*error;
+        float weight = ks + kl;
+        if (row.pmx.damping[a] > 0.f) {
+            float dq = q[a] - q0[a];
+            if (a >= 3) {
+                if (dq > pi) dq -= 2.f * pi;
+                if (dq < -pi) dq += 2.f * pi;
+            }
+            const float cd = row.pmx.damping[a] / dt;
+            energy += .5f * cd * dq * dq;
+            effort += cd * dq;
+            weight += cd;
+        }
         if (!finite(effort) || !finite(weight)) return false;
         if (weight == 0.f) continue;
         for (int k=0; k<12; ++k) {
@@ -479,7 +519,7 @@ struct EcExpansion { float x[32]; unsigned n; };
     for(int k=0;k<4;++k)if(cache[k].status!=OK){fault=cache[k].status;return false;}
     if(!(dt>0.f)||!finite(dt)){fault=BAD_STEP;return false;}
     if(row.pmx.enabled) {
-        if(pmx_evaluate(row,cache,g,h,energy)) return true;
+        if(pmx_evaluate(row,cache,dt,g,h,energy)) return true;
         fault=BAD_ARITHMETIC;
         return false;
     }

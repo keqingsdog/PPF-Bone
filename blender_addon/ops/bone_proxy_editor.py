@@ -5,7 +5,7 @@ import bpy
 from ..i18n.props import BoolProperty,FloatVectorProperty,EnumProperty
 from ..i18n import pgettext_iface as iface_
 from mathutils import Vector, Matrix
-from ..core.compat import pose_bone_selected,set_pose_bone_selected
+from ..core.compat import pose_bone_hidden,pose_bone_selected,set_pose_bone_selected
 
 _editor=None
 _scaler=None
@@ -24,7 +24,7 @@ def transform_owns_input(context, window=None):
         elif candidate.scene!=context.scene:continue
         for operator in getattr(candidate,'modal_operators',()):
             identifiers=(getattr(operator,'bl_idname',''),getattr(getattr(operator,'bl_rna',None),'identifier',''))
-            if any(name.startswith('TRANSFORM_OT_') for name in identifiers):return True
+            if any(name.startswith(('TRANSFORM_OT_','MESH_OT_','VIEW3D_OT_')) for name in identifiers):return True
     return False
 
 
@@ -34,8 +34,8 @@ def _cycle_shapes(context,bones):
     shapes=['CAPSULE','SPHERE','BOX']
     checked=set()
     for bone in bones:
-        source=bone.ppf_bone_physics.custom_object
-        if (source is None or source.type!='MESH' or source.get('ppf_bone_proxy_owned')
+        source=bone.s1_bone_physics.custom_object
+        if (source is None or source.type!='MESH' or source.get('s1_bone_proxy_owned')
                 or context.scene.objects.get(source.name)!=source):return shapes
         key=source.as_pointer()
         if key in checked:continue
@@ -61,7 +61,7 @@ def shape_hotkey(context,event):
     arm,bones=selected_bones(context,scope=editor_scope(context))
     shapes=_cycle_shapes(context,bones)
     active=arm.data.bones.active
-    current=(active if active in bones else bones[0]).ppf_bone_physics.shape
+    current=(active if active in bones else bones[0]).s1_bone_physics.shape
     return shapes[(shapes.index(current)+1)%len(shapes)] if current in shapes else shapes[0]
 
 
@@ -74,7 +74,8 @@ def _restore_editor_header(area=None, force=False):
         if area is not None and area!=editor._area:return
         transforming=transform_owns_input(bpy.context, window=editor._window)
         eligible=(editor._window.scene==editor._scene and
-                  editor._window.view_layer.objects.active==editor._arm and editor._arm.mode=='POSE')
+                  editor._window.view_layer.objects.active==editor._arm and
+                  editor._arm.mode in {'POSE','EDIT'})
         if transforming or not eligible:
             editor._header_dirty=True
             return
@@ -111,7 +112,7 @@ def _prepare_editor_pose(context):
     before=(arm,original,selected,active.name if active else None)
     try:
         if original=='OBJECT' and not selected:
-            candidates=[b for b in arm.data.bones if not b.hide and not b.hide_select]
+            candidates=[b for b in arm.data.bones if not (pose_bone_hidden(arm.pose.bones.get(b.name)) if arm.pose is not None and arm.pose.bones.get(b.name) is not None else b.hide) and not b.hide_select]
             target=active if active in candidates else next((b for b in candidates if b.parent is None),next(iter(candidates),None))
             if target is None:raise ValueError('骨架没有可选骨骼，请先显示或解锁骨骼')
             set_pose_bone_selected(arm.pose.bones[target.name],True)
@@ -139,12 +140,98 @@ def _restore_entry_context(before):
     except (ReferenceError,RuntimeError):pass
 
 
+def _prepare_editor_edit(context):
+    """Prepare an Exiting/Entering Edit-mode proxy-edit session without leaving Edit."""
+    from ..core.bone_geometry_edit import preflight
+    preflight(context)
+    arm=context.object
+    if arm is None or arm.type!='ARMATURE':raise ValueError('请先选择一个骨架')
+    if sum(obj.type=='ARMATURE' for obj in context.selected_objects)>1:
+        raise ValueError('请选择一个骨架，避免跨骨架选择歧义')
+    original=context.mode
+    if original=='EDIT_ARMATURE' and arm.mode=='EDIT':
+        active=arm.data.edit_bones.active
+        selected=tuple(b.name for b in arm.data.edit_bones if b.select)
+        if active is None and selected:
+            active=arm.data.edit_bones.get(selected[0])
+            arm.data.edit_bones.active=active
+        before=(arm,original,selected,active.name if active else None)
+        if active is not None:
+            arm.data.bones.active=arm.data.bones.get(active.name)
+        return before,'EDIT'
+    active_bone=arm.data.bones.active
+    selected=tuple(p.name for p in arm.pose.bones if pose_bone_selected(p))
+    if not selected and active_bone is not None:
+        selected=(active_bone.name,)
+    before=(arm,original,selected,active_bone.name if active_bone else None)
+    try:
+        if context.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        arm.hide_set(False);arm.select_set(True);context.view_layer.objects.active=arm
+        bpy.ops.object.mode_set(mode='EDIT')
+        eb=arm.data.edit_bones
+        for bone in eb:
+            sel=bone.name in selected
+            bone.select=sel;bone.select_head=sel;bone.select_tail=sel
+        eb.active=eb.get(before[3]) if before[3] else None
+        arm.data.bones.active=arm.data.bones.get(before[3]) if before[3] else None
+    except BaseException:
+        _restore_entry_context(before)
+        raise
+    return before,'EDIT'
+
+
+def _prepare_editor_entry(context,entry_mode):
+    if entry_mode=='EDIT':
+        return _prepare_editor_edit(context)
+    return _prepare_editor_pose(context),'POSE'
+
+
+def _switch_editor_mode(context,target):
+    from ..core.bone_geometry_edit import preflight
+    preflight(context)
+    editor=_editor
+    if editor is None:raise ValueError('代理编辑未处于活动状态')
+    arm=editor._arm
+    if context.object!=arm or arm is None or arm.type!='ARMATURE':
+        raise ValueError('请保持在当前骨架的视图层与活动物体上')
+    if target=='POSE':
+        if context.mode=='POSE':return
+        if context.mode=='EDIT_MESH' or pending_mesh_proxy(editor) is not None:
+            raise ValueError('请先完成当前代理网格编辑')
+        names=[b.name for b in arm.data.edit_bones if b.select]
+        eb=arm.data.edit_bones.active
+        active_name=eb.name if eb is not None else (arm.data.bones.active.name if arm.data.bones.active else None)
+        if context.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.mode_set(mode='POSE')
+        for pb in arm.pose.bones:set_pose_bone_selected(pb,pb.name in names)
+        if active_name:arm.data.bones.active=arm.data.bones.get(active_name)
+    else:
+        if context.mode=='EDIT_ARMATURE':return
+        if context.mode=='EDIT_MESH' or pending_mesh_proxy(editor) is not None:
+            raise ValueError('请先完成当前代理网格编辑')
+        names=[p.name for p in arm.pose.bones if pose_bone_selected(p)] if context.mode=='POSE' else []
+        active_name=arm.data.bones.active.name if arm.data.bones.active else None
+        if context.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        arm.select_set(True);context.view_layer.objects.active=arm
+        bpy.ops.object.mode_set(mode='EDIT')
+        eb=arm.data.edit_bones
+        for bone in eb:
+            sel=bone.name in names
+            bone.select=sel;bone.select_head=sel;bone.select_tail=sel
+        eb.active=eb.get(active_name) if active_name else None
+        arm.data.bones.active=arm.data.bones.get(active_name) if active_name else None
+    editor._header_dirty=True
+    _restore_editor_header(force=True)
+
+
 def editor_active(context):
     return _editor is not None and not _editor._stop and _editor._scene==context.scene
 
 
 def editor_scope(context):
-    return getattr(context.window_manager,'ppf_bone_editor_scope','SELECTED')
+    return getattr(context.window_manager,'s1_bone_editor_scope','SELECTED')
 
 
 def in_editor_window(editor,context,event):
@@ -152,26 +239,71 @@ def in_editor_window(editor,context,event):
     if context.area!=editor._area:return False
     return any(r.type=='WINDOW' and r.x<=event.mouse_x<r.x+r.width and r.y<=event.mouse_y<r.y+r.height for r in context.area.regions)
 
-def pending_mesh_proxy(editor):
+def pending_mesh_proxies(editor):
+    """Return every owned proxy in the active MESH lease (multi-object edit)."""
     from ..core.bone_geometry_edit import leased_proxies
     leased = leased_proxies(kind='MESH')
-    if not leased:
-        return None
+    if not leased or editor is None:
+        return ()
     try:
-        candidates = {proxy.as_pointer(): proxy for proxy in leased}
-        for bone in editor._arm.data.bones:
-            proxy=bone.ppf_bone_physics.proxy
-            if proxy is not None and proxy.as_pointer() in candidates:
-                return proxy
-    except ReferenceError:pass
-    return None
+        owned = {
+            bone.s1_bone_physics.proxy.as_pointer()
+            for bone in editor._arm.data.bones
+            if bone.s1_bone_physics.proxy is not None
+        }
+        return tuple(proxy for proxy in leased if proxy is not None and proxy.as_pointer() in owned)
+    except ReferenceError:
+        return ()
+
+
+def pending_mesh_proxy(editor):
+    proxies = pending_mesh_proxies(editor)
+    return proxies[0] if proxies else None
 
 
 def pending_mesh_message(editor):
-    return f'请返回场景「{editor._scene.name}」的「{editor._arm.name}」完成当前代理网格编辑（Tab 返回或 Esc 退出）'
+    return f'请返回场景「{editor._scene.name}」的「{editor._arm.name}」完成当前代理网格编辑（Tab/Esc 返回代理编辑）'
 
 
-def close_editor(editor):
+def _restore_display_if_changed(display,values):
+    if display is None:return
+    for key,value in values.items():
+        try:
+            if getattr(display,key)!=value:setattr(display,key,value)
+        except (AttributeError,ReferenceError,RuntimeError):pass
+
+
+_pending_display_restores=[]
+_pending_display_timer=None
+
+
+def _restore_pending_display():
+    global _pending_display_timer
+    pending=list(_pending_display_restores)
+    _pending_display_restores.clear()
+    _pending_display_timer=None
+    for (scene_name,uid),values in pending:
+        scene=bpy.data.scenes.get(scene_name)
+        if scene is None:continue
+        try:
+            if int(scene.session_uid)!=uid:continue
+        except ReferenceError:continue
+        _restore_display_if_changed(getattr(scene,'s1_bone_display',None),values)
+    return None
+
+
+def _queue_display_restore(scene,values):
+    global _pending_display_timer
+    if scene is None or not values:return
+    try:key=(scene.name,int(scene.session_uid))
+    except (AttributeError,ReferenceError):return
+    _pending_display_restores.append((key,dict(values)))
+    if _pending_display_timer is None or not bpy.app.timers.is_registered(_pending_display_timer):
+        _pending_display_timer=_restore_pending_display
+        bpy.app.timers.register(_pending_display_timer,first_interval=0.05)
+
+
+def close_editor(editor,restore_display=True):
     global _editor
     # A scene/object switch is not a lifecycle reset: preserve the owner of
     # real mesh edits until Return can commit them in the original context.
@@ -183,9 +315,11 @@ def close_editor(editor):
     try:
         # The viewport display RNA may already be removed during unregister.
         # Only skip restoration in that lifecycle case; ordinary close restores it.
-        display=getattr(editor._scene,'ppf_bone_display',None)
-        if display is not None:
-            for key,value in editor._display_before.items():setattr(display,key,value)
+        display=getattr(editor._scene,'s1_bone_display',None)
+        if restore_display:
+            _restore_display_if_changed(display,editor._display_before)
+        elif editor._display_before:
+            _queue_display_restore(editor._scene,editor._display_before)
     except (ReferenceError,RuntimeError):pass
     try:editor._area.header_text_set(None);editor._area.tag_redraw()
     except (ReferenceError,RuntimeError):pass
@@ -206,7 +340,8 @@ def scaled_coordinates(coordinates,factors):
     if any(not math.isfinite(v) for co in result for v in co):raise ValueError('缩放后代理坐标超出有限范围')
     return result
 
-def targets(context):
+def targets(context, *, validate_topology=True):
+    from collections import Counter
     from ..core.bone_geometry_edit import preflight
     preflight(context)
     from .bone_proxy import selected_bones,validate_closed_mesh
@@ -214,27 +349,31 @@ def targets(context):
     from ..models.bone_bindings import validate_final_binding_ids
     arm,bones=selected_bones(context,scope=editor_scope(context))
     validate_final_binding_ids(context.scene,arm,bones)
+    mesh_owners=Counter(obj.data.as_pointer() for obj in bpy.data.objects if obj.data is not None)
     result=[]
     for bone in bones:
         validate_proxy_owner(arm,bone)
-        proxy=bone.ppf_bone_physics.proxy
+        proxy=bone.s1_bone_physics.proxy
         if not proxy:raise ValueError('选中的骨骼还没有代理；请先按 C 添加')
         # Recovery records hold additional ID references to the same mesh.
         # Only another object using it makes geometry editing non-independent.
-        owners=sum(1 for obj in bpy.data.objects if obj.data == proxy.data)
+        owners=mesh_owners.get(proxy.data.as_pointer(), 0)
         if proxy.library or proxy.data.library or owners != 1:
             raise ValueError('代理网格必须独立且可编辑')
         if proxy.data.shape_keys is not None:
             raise ValueError('代理含形态键，当前代理缩放不支持；未修改网格')
+        if len(proxy.data.vertices) < 4 or len(proxy.data.polygons) < 4:
+            raise ValueError('代理网格必须是闭合多面体')
         result.append(proxy)
     if len({p.as_pointer() for p in result})!=len(result):raise ValueError('选中的骨骼共享了代理')
-    # The production validator triangulates and recalculates normals. Validate
-    # disposable copies only, after every target's ownership is checked, so a
-    # cancelled scale or invalid later target cannot change authored topology.
-    for proxy in result:
-        candidate=proxy.data.copy()
-        try:validate_closed_mesh(candidate)
-        finally:bpy.data.meshes.remove(candidate)
+    if validate_topology:
+        # The production validator triangulates and recalculates normals. Validate
+        # disposable copies only, after every target's ownership is checked, so a
+        # cancelled scale or invalid later target cannot change authored topology.
+        for proxy in result:
+            candidate=proxy.data.copy()
+            try:validate_closed_mesh(candidate)
+            finally:bpy.data.meshes.remove(candidate)
     return result
 
 def restore_geometry(snapshots):
@@ -329,12 +468,12 @@ def apply_geometry(snapshots,factors,orientation='LOCAL',matrices=None,*,preview
         raise
 
 class PPF_OT_BoneProxyScale(bpy.types.Operator):
-    bl_idname='ppf.bone_proxy_scale';bl_label='缩放选中骨骼的代理';bl_options={'REGISTER','UNDO'}
+    bl_idname='s1_ppf.bone_proxy_scale';bl_label='缩放选中骨骼的代理';bl_options={'REGISTER','UNDO'}
     bl_description='鼠标或数字设比例；X/Y/Z 循环本地轴、世界轴和自由缩放，Shift 加轴键约束平面；左键/Enter 确认，右键/Esc 取消'
     factors:FloatVectorProperty(name='代理缩放',size=3,default=(1.,1.,1.),min=.000001)
     orientation:EnumProperty(name='缩放坐标系',items=[('LOCAL','本地',''),('WORLD','世界','')],default='LOCAL')
     @classmethod
-    def poll(cls,context):return context.mode=='POSE' and context.object is not None and context.object.type=='ARMATURE'
+    def poll(cls,context):return context.mode in {'POSE','EDIT_ARMATURE'} and context.object is not None and context.object.type=='ARMATURE'
     def execute(self,context):
         from ..core.bone_geometry_edit import acquire
         self._lease=None
@@ -359,20 +498,29 @@ class PPF_OT_BoneProxyScale(bpy.types.Operator):
         if not context.region_data:return self.execute(context)
         self._lease=None
         self._mutated=False
-        try:self._snapshots=[(p,[tuple(v.co) for v in p.data.vertices]) for p in targets(context)]
+        try:self._snapshots=[(p,[tuple(v.co) for v in p.data.vertices]) for p in targets(context, validate_topology=False)]
         except (ValueError,RuntimeError) as exc:self.report({'ERROR'},iface_(str(exc)));return {'CANCELLED'}
         if any(not math.isfinite(v) for _,coords in self._snapshots for co in coords for v in co):
             self.report({'ERROR'},iface_('代理坐标超出有限范围'));return {'CANCELLED'}
         from bpy_extras.view3d_utils import location_3d_to_region_2d
-        # Use the same placement that draws the proxy. Hidden proxy object
-        # matrices can lag behind a posed or animated bone.
+        # Use the same placement that draws the proxy without scanning all
+        # non-selected bones in a large rig.
         from ..ui import bone_overlay
-        depsgraph=context.evaluated_depsgraph_get()
-        pose_matrices=bone_overlay._pose_display_matrices(context,depsgraph)
+        target_ids = {p.as_pointer() for p, _ in self._snapshots}
+        if context.mode == 'EDIT_ARMATURE':
+            pose_matrices = bone_overlay._edit_bone_display_matrices(context, filter_ids=target_ids)
+            depsgraph = None
+        else:
+            depsgraph = context.evaluated_depsgraph_get()
+            cached_snap = bone_overlay._snapshots.get(bone_overlay._viewport_key(context))
+            snap_entries = cached_snap[1] if cached_snap and len(cached_snap) > 1 and isinstance(cached_snap[1], (tuple, list)) else ()
+            pose_matrices = {item[5][0]: item[6] for item in snap_entries if item[5][0] in target_ids}
         centers=[]
         for proxy,coords in self._snapshots:
             token=pose_matrices.get(proxy.as_pointer())
             if token is None:
+                if depsgraph is None:
+                    depsgraph = context.evaluated_depsgraph_get()
                 token=bone_overlay._model_matrix(context,proxy,depsgraph)
             matrix=Matrix(tuple(token[i:i+4] for i in range(0,16,4)))
             local_center=sum((Vector(co) for co in coords),Vector())/len(coords) if coords else Vector()
@@ -387,8 +535,8 @@ class PPF_OT_BoneProxyScale(bpy.types.Operator):
         from ..core import bone_scale_preview
         from .bone_proxy import selected_bones
         arm, bones = selected_bones(context,scope=editor_scope(context))
-        shapes = {bone.ppf_bone_physics.proxy.as_pointer():bone.ppf_bone_physics.shape
-                  for bone in bones if bone.ppf_bone_physics.proxy is not None}
+        shapes = {bone.s1_bone_physics.proxy.as_pointer():bone.s1_bone_physics.shape
+                  for bone in bones if bone.s1_bone_physics.proxy is not None}
         proxies = [proxy for proxy,_coords in self._snapshots]
         self._owner=(context.scene,context.view_layer,context.window,arm)
         self._view_key=bone_overlay._viewport_key(context)
@@ -446,7 +594,7 @@ class PPF_OT_BoneProxyScale(bpy.types.Operator):
     def modal(self,context,event):
         if self._cancelled:return {'CANCELLED'}
         from ..core.bone_geometry_edit import owns
-        if (not owns(self._lease) or context.mode!='POSE'
+        if (not owns(self._lease) or context.mode not in {'POSE','EDIT_ARMATURE'}
                 or (context.scene,context.view_layer,context.window,context.object)!=self._owner):
             self.cancel(context);return {'CANCELLED'}
         if not in_editor_window(self,context,event):return {'PASS_THROUGH'}
@@ -518,7 +666,7 @@ class PPF_OT_BoneProxyScale(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
-    bl_idname='ppf.bone_proxy_generate';bl_label='应用生成参数到范围';bl_options={'REGISTER','UNDO'}
+    bl_idname='s1_ppf.bone_proxy_generate';bl_label='应用生成参数到范围';bl_options={'REGISTER','UNDO'}
     bl_description='按范围重建代理；替换已有手工网格，可撤销。快捷键只改形状，按钮同时复制活动骨骼的生成参数'
     scope:EnumProperty(name='范围',items=SCOPES,default='SELECTED')
     shape:EnumProperty(items=[(key,label,'') for key,label in [('ACTIVE','活动骨骼'),('CAPSULE','胶囊'),('SPHERE','球'),('BOX','盒'),('CUSTOM','自定义')]],default='ACTIVE')
@@ -531,11 +679,12 @@ class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
         from ..models.bone_bindings import active_armature
         return active_armature(context) is not None and context.mode in {'OBJECT','POSE','EDIT_ARMATURE'}
     def execute(self,context):
-        from .bone_proxy import enter_proxy_pose,selected_bones,update_proxies
+        from .bone_proxy import enter_proxy_pose,selected_bones,update_proxies,restore_proxy_entry_mode,edit_selection_snapshot
         from ..models.proxy_generation import effective_proxy_quality,effective_proxy_face_mode
         from ..core.bone_geometry_edit import preflight
         previous=[]
         original=context.mode
+        edit_arm=None;edit_selection=None
         try:
             preflight(context)
             # Bone RNA edited from the panel while in armature Edit mode is
@@ -547,6 +696,7 @@ class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
                 edit_arm=active_armature(context)
                 edit_bones=edit_arm.data.edit_bones
                 active_edit=edit_bones.active
+                edit_selection=edit_selection_snapshot(edit_arm)
                 if self.scope=='ALL':
                     names={bone.name for bone in edit_bones}
                 elif self.scope=='CHAIN' and active_edit:
@@ -558,14 +708,14 @@ class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
                 for name in names:
                     bone=edit_arm.data.bones.get(name)
                     if bone is not None:
-                        settings=bone.ppf_bone_physics
+                        settings=bone.s1_bone_physics
                         edit_values[name]={key:(settings.is_property_set(key),getattr(settings,key)) for key in fields}
             enter_proxy_pose(context,self.scope)
             arm,bones=selected_bones(context,scope=self.scope)
             for name,snapshot in edit_values.items():
                 bone=arm.data.bones.get(name)
                 if bone is None:raise ValueError(name+'：切换模式后骨骼不存在')
-                settings=bone.ppf_bone_physics
+                settings=bone.s1_bone_physics
                 for key,(was_set,value) in snapshot.items():
                     if was_set:
                         if not settings.is_property_set(key) or getattr(settings,key)!=value:setattr(settings,key,value)
@@ -573,31 +723,31 @@ class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
             if self.reset_default_size:
                 if self.shape!='ACTIVE' or self.quality!='ACTIVE' or self.face_mode!='ACTIVE':
                     raise ValueError('重算默认尺寸不能同时切换形状、LOD或面类型')
-                if any(bone.ppf_bone_physics.shape=='CUSTOM' for bone in bones):
+                if any(bone.s1_bone_physics.shape=='CUSTOM' for bone in bones):
                     raise ValueError('重算默认尺寸不适用于自定义网格；保留全部选中代理和源网格')
                 count=update_proxies(context,scope=self.scope,rebuild=True,reset_default_size=True)
                 self.report({'INFO'},iface_(f'已按当前骨长重算 {count} 根骨骼的默认尺寸；可撤销'))
                 return {'FINISHED'}
             active=arm.data.bones.active
             if active is None:raise ValueError('请先指定活动骨骼')
-            source=active.ppf_bone_physics
+            source=active.s1_bone_physics
             dimensions=('length_ratio','radius','box_width','box_depth','custom_object')
             fields=('shape','proxy_quality','proxy_face_mode')+dimensions
             # Snapshot field values AND unset state before any batch setters.
             for bone in bones:
-                settings=bone.ppf_bone_physics
+                settings=bone.s1_bone_physics
                 previous.append((settings,{key:(settings.is_property_set(key),getattr(settings,key)) for key in fields}))
             shape=source.shape if self.shape=='ACTIVE' else self.shape
             quality=effective_proxy_quality(source) if self.quality=='ACTIVE' else self.quality
             face=effective_proxy_face_mode(source) if self.face_mode=='ACTIVE' else self.face_mode
             values={key:getattr(source,key) for key in dimensions}
             for bone in bones:
-                settings=bone.ppf_bone_physics
+                settings=bone.s1_bone_physics
                 target_shape=settings.shape if self.shape=='ACTIVE' and not self.copy_settings else shape
                 if target_shape=='CUSTOM' and (values['custom_object'] if self.copy_settings else settings.custom_object) is None:
                     raise ValueError(bone.name+'：自定义形状需要源网格；保留原代理')
             for bone in bones:
-                settings=bone.ppf_bone_physics
+                settings=bone.s1_bone_physics
                 if self.copy_settings or self.shape!='ACTIVE':settings.shape=shape
                 if self.copy_settings:
                     settings.proxy_quality=quality;settings.proxy_face_mode=face
@@ -607,8 +757,8 @@ class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
                     if self.face_mode!='ACTIVE':settings.proxy_face_mode=face
             shape_changed_from={bone.name:snapshot['shape'][1]
                 for bone,(_settings,snapshot) in zip(bones,previous)
-                if snapshot['shape'][1]!=bone.ppf_bone_physics.shape
-                and bone.ppf_bone_physics.shape=='CAPSULE'}
+                if snapshot['shape'][1]!=bone.s1_bone_physics.shape
+                and bone.s1_bone_physics.shape=='CAPSULE'}
             count=update_proxies(context,scope=self.scope,rebuild=True,shape_changed_from=shape_changed_from)
             self.report({'INFO'},iface_(f'已更新 {count} 根骨骼的代理形状；可撤销'))
             return {'FINISHED'}
@@ -619,13 +769,15 @@ class PPF_OT_BoneProxyGenerate(bpy.types.Operator):
                     if not was_set:settings.property_unset(key)
             self.report({'ERROR'},iface_(str(exc)));return {'CANCELLED'}
         finally:
-            if original!='POSE' and context.object is not None:
-                try:bpy.ops.object.mode_set(mode='EDIT' if original=='EDIT_ARMATURE' else 'OBJECT')
+            if original=='EDIT_ARMATURE' and edit_arm is not None and edit_selection is not None:
+                restore_proxy_entry_mode(context,edit_arm,original,edit_selection[0],edit_selection[1])
+            elif original!='POSE' and context.object is not None:
+                try:bpy.ops.object.mode_set(mode='OBJECT')
                 except RuntimeError:pass
 
 
 class PPF_OT_BoneEditorAction(bpy.types.Operator):
-    bl_idname='ppf.bone_editor_action';bl_label='代理编辑操作';bl_options={'REGISTER','UNDO'}
+    bl_idname='s1_ppf.bone_editor_action';bl_label='代理编辑操作';bl_options={'REGISTER','UNDO'}
     bl_description='对统一范围操作代理；删除和重建需确认，均可撤销'
     action:EnumProperty(items=[(key,label,'') for key,label in [('UPDATE','添加 / 更新'),('DELETE','删除代理'),('ENABLE','启用物理'),('DISABLE','停用物理'),('TOGGLE','切换参与物理'),('REBUILD','按形状参数重建')]],default='UPDATE')
     scope:EnumProperty(name='范围',items=SCOPES,default='SELECTED')
@@ -642,14 +794,14 @@ class PPF_OT_BoneEditorAction(bpy.types.Operator):
     def execute(self,context):
         try:
             if self.action in {'UPDATE','REBUILD'}:
-                return bpy.ops.ppf.bone_proxy_update(scope=self.scope,rebuild=self.action=='REBUILD')
-            if self.action=='DELETE':return bpy.ops.ppf.bone_proxy_delete(scope=self.scope)
+                return bpy.ops.s1_ppf.bone_proxy_update(scope=self.scope,rebuild=self.action=='REBUILD')
+            if self.action=='DELETE':return bpy.ops.s1_ppf.bone_proxy_delete(scope=self.scope)
             enabled=self.action=='ENABLE'
             if self.action=='TOGGLE':
                 from .bone_proxy import selected_bones
                 _arm,bones=selected_bones(context,scope=self.scope)
-                enabled=not all(b.ppf_bone_physics.enabled for b in bones if b.ppf_bone_physics.proxy)
-            return bpy.ops.ppf.bone_participation(scope=self.scope,enabled=enabled)
+                enabled=not all(b.s1_bone_physics.enabled for b in bones if b.s1_bone_physics.proxy)
+            return bpy.ops.s1_ppf.bone_participation(scope=self.scope,enabled=enabled)
         except (RuntimeError,ValueError) as exc:self.report({'ERROR'},iface_(str(exc)));return {'CANCELLED'}
 
 
@@ -674,21 +826,30 @@ def _retire_forced_mesh():
 
 
 class PPF_OT_BoneProxyEditor(bpy.types.Operator):
-    bl_idname='ppf.bone_proxy_editor';bl_label='进入代理编辑';bl_options={'REGISTER'}
+    bl_idname='s1_ppf.bone_proxy_editor';bl_label='进入代理编辑';bl_options={'REGISTER'}
     bl_description='代理编辑：T循环胶囊/球/盒（源齐全时含自定义）；C添加、S缩放、E网格、X删除、P参与骨骼物理、Esc退出。变换时数字输入保留'
+    entry_mode:EnumProperty(name='进入方式',items=[('POSE','姿态模式','在姿态模式中进入或切换到代理编辑'),('EDIT','编辑模式','在编辑模式中进入或切换到代理编辑'),('EXIT','退出代理编辑','退出代理编辑模式')],default='POSE')
     @classmethod
     def poll(cls,context):return context.area is not None and context.area.type=='VIEW_3D' and context.object is not None and context.object.type=='ARMATURE' and context.mode in {'OBJECT','POSE','EDIT_ARMATURE'}
     def invoke(self,context,event):
         global _editor
         if _editor is not None:
-            if not close_editor(_editor):
-                self.report({'ERROR'},iface_(pending_mesh_message(_editor)));return {'CANCELLED'}
+            if self.entry_mode=='EXIT':
+                if not close_editor(_editor):
+                    self.report({'ERROR'},iface_(pending_mesh_message(_editor)));return {'CANCELLED'}
+                return {'FINISHED'}
+            try:
+                _switch_editor_mode(context,self.entry_mode)
+            except (ValueError,RuntimeError) as exc:
+                self.report({'ERROR'},iface_(str(exc)));return {'CANCELLED'}
             return {'FINISHED'}
+        if self.entry_mode=='EXIT':return {'CANCELLED'}
         before=None
         try:
-            before=_prepare_editor_pose(context)
+            before,actual_mode=_prepare_editor_entry(context,self.entry_mode)
+            self._entry_mode=actual_mode
             self._stop=False;self._header_dirty=True;self._arm=context.object;self._area=context.area;self._scene=context.scene;self._window=context.window
-            display=context.scene.ppf_bone_display
+            display=context.scene.s1_bone_display
             self._display_before={'enabled':display.enabled,'proxy_enabled':display.proxy_enabled,'edges':display.edges}
             # Enabling the master must not reveal a spring layer that was
             # previously hidden by that master switch.
@@ -700,7 +861,7 @@ class PPF_OT_BoneProxyEditor(bpy.types.Operator):
             if not display.faces and not display.edges:display.edges=True
             _editor=self
             context.window_manager.modal_handler_add(self)
-            _restore_editor_header()
+            _restore_editor_header(force=True)
             if not bpy.app.timers.is_registered(_refresh_editor_header):
                 bpy.app.timers.register(_refresh_editor_header,first_interval=.2)
         except (ValueError,RuntimeError) as exc:
@@ -717,41 +878,47 @@ class PPF_OT_BoneProxyEditor(bpy.types.Operator):
         if transform_owns_input(context):
             self._header_dirty=True
             return {'PASS_THROUGH'}
-        pending=pending_mesh_proxy(self)
-        if pending is not None and context.object!=pending:return {'PASS_THROUGH'}
-        if event.type=='ESC' and event.value=='PRESS' and _scaler is None:
-            if (context.mode=='EDIT_MESH' or pending is not None) and context.object and context.object.get('ppf_bone_proxy_owned'):
-                try:result=bpy.ops.ppf.bone_proxy_return()
-                except RuntimeError:return {'RUNNING_MODAL'}
-                if result!={'FINISHED'}:return {'RUNNING_MODAL'}
-            return {'FINISHED'} if close_editor(self) else {'RUNNING_MODAL'}
-        if context.mode=='EDIT_MESH' or pending is not None:
+        pending_proxies=pending_mesh_proxies(self)
+        if pending_proxies and context.object is not None and context.object not in pending_proxies:
+            return {'PASS_THROUGH'}
+        if context.mode=='EDIT_MESH' or pending_proxies:
             self._header_dirty=True
-            if event.value=='PRESS' and event.type in {'TAB','E'} and not(event.ctrl or event.alt or event.shift):
-                try:bpy.ops.ppf.bone_proxy_return()
+            if _scaler is not None:return {'PASS_THROUGH'}
+            if (event.value=='PRESS' and event.type in {'ESC','TAB'}
+                    and not(event.ctrl or event.alt or event.shift or getattr(event,'oskey',False))):
+                # Leave only the mesh-edit level and restore the proxy editor
+                # mode (POSE/EDIT_ARMATURE).  Never close the outer editor here.
+                try:bpy.ops.s1_ppf.bone_proxy_return()
                 except RuntimeError:pass
                 return {'RUNNING_MODAL'}
+            # E belongs to Blender's native extrude (and every other mesh key).
             return {'PASS_THROUGH'}
         if _scaler is not None:return {'PASS_THROUGH'}
-        if context.object!=self._arm or context.mode!='POSE':
+        if context.object!=self._arm or context.mode not in {'POSE','EDIT_ARMATURE'}:
             return {'FINISHED'} if close_editor(self) else {'PASS_THROUGH'}
+        if event.type=='ESC' and event.value=='PRESS' and _scaler is None:
+            return {'FINISHED'} if close_editor(self) else {'RUNNING_MODAL'}
+        if event.value=='PRESS' and event.type in {'G','R'} and context.mode=='EDIT_ARMATURE':
+            # Editing an existing proxy must never move or rotate armature bones.
+            self._header_dirty=True
+            return {'RUNNING_MODAL'}
         if event.value=='PRESS' and event.type in {'G','R'}:self._header_dirty=True
         if event.value=='PRESS' and not(event.ctrl or event.alt or event.shift or getattr(event,'oskey',False)):
             try:
                 shape=shape_hotkey(context,event)
                 if shape is not None:
-                    bpy.ops.ppf.bone_proxy_generate('EXEC_DEFAULT',shape=shape,scope=editor_scope(context),copy_settings=False)
+                    bpy.ops.s1_ppf.bone_proxy_generate('EXEC_DEFAULT',shape=shape,scope=editor_scope(context),copy_settings=False)
                     return {'RUNNING_MODAL'}
-                if event.type=='C':bpy.ops.ppf.bone_editor_action('INVOKE_DEFAULT',action='UPDATE',scope=editor_scope(context));return {'RUNNING_MODAL'}
-                if event.type in {'X','DEL'}:bpy.ops.ppf.bone_editor_action('INVOKE_DEFAULT',action='DELETE',scope=editor_scope(context));return {'RUNNING_MODAL'}
-                if event.type=='P':bpy.ops.ppf.bone_editor_action('INVOKE_DEFAULT',action='TOGGLE',scope=editor_scope(context));return {'RUNNING_MODAL'}
+                if event.type=='C':bpy.ops.s1_ppf.bone_editor_action('INVOKE_DEFAULT',action='UPDATE',scope=editor_scope(context));return {'RUNNING_MODAL'}
+                if event.type in {'X','DEL'}:bpy.ops.s1_ppf.bone_editor_action('INVOKE_DEFAULT',action='DELETE',scope=editor_scope(context));return {'RUNNING_MODAL'}
+                if event.type=='P':bpy.ops.s1_ppf.bone_editor_action('INVOKE_DEFAULT',action='TOGGLE',scope=editor_scope(context));return {'RUNNING_MODAL'}
                 if event.type=='S':
                     region=next(r for r in context.area.regions if r.type=='WINDOW')
-                    with context.temp_override(region=region):bpy.ops.ppf.bone_proxy_scale('INVOKE_DEFAULT')
+                    with context.temp_override(region=region):bpy.ops.s1_ppf.bone_proxy_scale('INVOKE_DEFAULT')
                     return {'RUNNING_MODAL'}
                 if event.type=='E':
                     self._header_dirty=True
-                    bpy.ops.ppf.bone_proxy_select();return {'RUNNING_MODAL'}
+                    bpy.ops.s1_ppf.bone_proxy_select();return {'RUNNING_MODAL'}
             except (RuntimeError,ValueError) as exc:self.report({'ERROR'},iface_(str(exc)));return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
     def cancel(self,context):
@@ -777,7 +944,7 @@ class PPF_OT_BoneProxyEditor(bpy.types.Operator):
             self._stop=True
             if owns_editor:
                 try:
-                    for key,value in self._display_before.items():setattr(self._scene.ppf_bone_display,key,value)
+                    _restore_display_if_changed(getattr(self._scene,'s1_bone_display',None),self._display_before)
                 except (ReferenceError,RuntimeError,AttributeError):pass
                 try:self._area.header_text_set(None);self._area.tag_redraw()
                 except (ReferenceError,RuntimeError,AttributeError):pass
@@ -788,8 +955,7 @@ class PPF_OT_BoneProxyEditor(bpy.types.Operator):
         return None
 
 classes=(PPF_OT_BoneProxyScale,PPF_OT_BoneProxyGenerate,PPF_OT_BoneEditorAction,PPF_OT_BoneProxyEditor)
-@bpy.app.handlers.persistent
-def cancel_editor(*_args):
+def _cancel_editor_boundary(restore_display):
     global _editor,_scaler
     from ..core.bone_geometry_edit import release_all
     # Load/Undo/Redo and unregister are cancellation boundaries. In particular,
@@ -801,26 +967,44 @@ def cancel_editor(*_args):
     if _editor is not None:
         # Return only the mesh opened by this rig's editor. Never hide a user mesh.
         try:
-            if bpy.context.mode=='EDIT_MESH' and bpy.context.object and any(b.ppf_bone_physics.proxy==bpy.context.object for b in _editor._arm.data.bones):bpy.ops.ppf.bone_proxy_return()
+            if bpy.context.mode=='EDIT_MESH' and bpy.context.object and any(b.s1_bone_physics.proxy==bpy.context.object for b in _editor._arm.data.bones):bpy.ops.s1_ppf.bone_proxy_return()
         except (ReferenceError,RuntimeError):pass
-        close_editor(_editor)
+        close_editor(_editor,restore_display=restore_display)
+
+@bpy.app.handlers.persistent
+def cancel_editor(*_args):
+    # Load boundary: restore display flags immediately.
+    _cancel_editor_boundary(True)
+
+@bpy.app.handlers.persistent
+def cancel_editor_for_undo(*_args):
+    # Undo/Redo boundary: do not rewrite s1_bone_display RNA inside undo_pre
+    # (that fires _update_display and forces a second full cache invalidation).
+    _cancel_editor_boundary(False)
 
 def register():
     from ..core import bone_geometry_edit,bone_selection_parameters
     bone_geometry_edit.register()
     bone_selection_parameters.register()
     for cls in classes:_ppf_i18n.register_class(cls)
-    bpy.types.WindowManager.ppf_bone_editor_scope=EnumProperty(name='操作范围',items=SCOPES,default='SELECTED')
-    bpy.types.WindowManager.ppf_bone_editor_category=EnumProperty(name='批量内容',items=CATEGORIES,default='PARAMETERS')
-    for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre):
-        if cancel_editor not in handlers:handlers.append(cancel_editor)
+    bpy.types.WindowManager.s1_bone_editor_scope=EnumProperty(name='操作范围',items=SCOPES,default='SELECTED')
+    bpy.types.WindowManager.s1_bone_editor_category=EnumProperty(name='批量内容',items=CATEGORIES,default='PARAMETERS')
+    for handlers,fn in (( (bpy.app.handlers.load_pre,),cancel_editor),
+                        ((bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre),cancel_editor_for_undo)):
+        for h in handlers:
+            if fn not in h:h.append(fn)
 def unregister():
     cancel_editor()
     for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre):
-        if cancel_editor in handlers:handlers.remove(cancel_editor)
-    del bpy.types.WindowManager.ppf_bone_editor_scope
-    del bpy.types.WindowManager.ppf_bone_editor_category
-    for cls in reversed(classes):bpy.utils.unregister_class(cls)
+        for fn in (cancel_editor,cancel_editor_for_undo):
+            if fn in handlers:handlers.remove(fn)
+    del bpy.types.WindowManager.s1_bone_editor_scope
+    del bpy.types.WindowManager.s1_bone_editor_category
+    for cls in reversed(classes):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
     from ..core import bone_geometry_edit,bone_selection_parameters
     bone_selection_parameters.unregister()
     bone_geometry_edit.unregister()

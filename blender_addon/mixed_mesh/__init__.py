@@ -1,4 +1,5 @@
 import bpy
+from ..i18n import ensure_shower1_rna_name as _s1_rna_name
 from pathlib import Path
 import numpy as np
 from .mixed_topology import partition_mixed_regions
@@ -113,7 +114,7 @@ def topology_from_object(obj, cell_file, *, element_params=None):
         raise ValueError("体网格的外表面与 Blender 网格不一致，请核对三角面和 Shell 分区")
     if element_params is not None and mode.integrated():
         from . import slot_data
-        cfg = mode.source_of(obj).ppfmix_settings
+        cfg = mode.source_of(obj).s1mix_settings
         tri_ids = [t.polygon_index for t in mesh.loop_triangles if data is not None and flagged[t.polygon_index]]
         rod_ids = [i for i, value in enumerate(tag.data) if value.value] if tag else []
         if tet_slots is None:
@@ -121,11 +122,11 @@ def topology_from_object(obj, cell_file, *, element_params=None):
         if tet_slots.shape != (len(tets),) or tet_slots.dtype.kind not in "iu":
             raise ValueError("ppf_solid_slot 应为逐四面体整数编号")
         element_params.update(slot_data.native_rows(cfg, mesh, tri_ids, rod_ids, tet_slots[~static],
-                                                  external=cfg.ppfmix_cell_mesher == "EXTERNAL"))
+                                                  external=cfg.s1mix_cell_mesher == "EXTERNAL"))
     return coords,topology,surface_ids,rods,rigid,[(ids, times, targets@w[:3,:3].T+w[:3,3]) for ids,times,targets in drives]
 
 class PPFMIX_OT_export(bpy.types.Operator):
-    bl_idname="ppf_mix.export_native"
+    bl_idname="s1_mix.export_native"
     bl_label="导出混合解算场景"
 
     @classmethod
@@ -140,11 +141,14 @@ class PPFMIX_OT_export(bpy.types.Operator):
         scene=context.scene
         cfg=mode.settings(context)
         try:
-            if not cfg.ppfmix_cells or not cfg.ppfmix_destination:
+            if mode.integrated() and any(s.kind == "SHELL" and s.shell_open_base for s in cfg.material_slots):
+                # The legacy standalone exporter cannot represent the pressure-only sidecar.
+                raise ValueError("Temporary pressure closure requires the normal Transfer and Build path")
+            if not cfg.s1mix_cells or not cfg.s1mix_destination:
                 raise ValueError("请选择体网格文件和导出目录")
-            paths=[Path(bpy.path.abspath(cfg.ppfmix_cells)),Path(__file__).parent/'native_template',Path(bpy.path.abspath(cfg.ppfmix_destination))]
-            if cfg.ppfmix_template:
-                paths[1]=Path(bpy.path.abspath(cfg.ppfmix_template))
+            paths=[Path(bpy.path.abspath(cfg.s1mix_cells)),Path(__file__).parent/'native_template',Path(bpy.path.abspath(cfg.s1mix_destination))]
+            if cfg.s1mix_template:
+                paths[1]=Path(bpy.path.abspath(cfg.s1mix_template))
             element_params = {}
             x,result,surface_ids,rods,rigid,drives=topology_from_object(context.active_object,paths[0],element_params=element_params)
             from .export_payload import apply_scene_timing
@@ -159,7 +163,7 @@ class PPFMIX_OT_export(bpy.types.Operator):
             capture=snapshot(context,context.active_object)
             drives=sample_rigid_drives(result,surface_ids,capture,drives)
             soft_ids=()
-            if cfg.ppfmix_soft_plates:
+            if cfg.s1mix_soft_plates:
                 with np.load(paths[0],allow_pickle=False) as cells:
                     if 'fixed_surface_faces' in cells:
                         soft_ids=np.unique(cells['fixed_surface_faces'])
@@ -175,12 +179,12 @@ class PPFMIX_OT_export(bpy.types.Operator):
             target.parent.mkdir(parents=True,exist_ok=True)
             with tempfile.TemporaryDirectory(dir=target.parent,prefix=".ppfmix-") as stage:
                 paths[2]=Path(stage)/"session"
-                order=export_payload(paths[1],paths[2],result,x,young=cfg.ppfmix_young,driven_pins=drives,
-                                 solid_density=cfg.ppfmix_solid_density if cfg.ppfmix_solid_density>0 else None,
-                                 shell_young=cfg.ppfmix_shell_young,
-                                 shell_density=cfg.ppfmix_shell_density,shell_bend=cfg.ppfmix_shell_bend, soft_ids=soft_ids,
-                                 soft_pull=cfg.ppfmix_plate_stiffness if cfg.ppfmix_soft_plates else 0.0, rod_edges=rods, rigid_faces=rigid, rigid_density=cfg.ppfmix_rigid_density,
-                                 rod_young=cfg.ppfmix_rod_young,rod_density=cfg.ppfmix_rod_density,
+                order=export_payload(paths[1],paths[2],result,x,young=cfg.s1mix_young,driven_pins=drives,
+                                 solid_density=cfg.s1mix_solid_density if cfg.s1mix_solid_density>0 else None,
+                                 shell_young=cfg.s1mix_shell_young,
+                                 shell_density=cfg.s1mix_shell_density,shell_bend=cfg.s1mix_shell_bend, soft_ids=soft_ids,
+                                 soft_pull=cfg.s1mix_plate_stiffness if cfg.s1mix_soft_plates else 0.0, rod_edges=rods, rigid_faces=rigid, rigid_density=cfg.s1mix_rigid_density,
+                                 rod_young=cfg.s1mix_rod_young,rod_density=cfg.s1mix_rod_density,
                                  element_params=element_params)
                 apply_scene_timing(paths[2],fps,frames,scene.gravity if scene.use_gravity else (0,0,0))
                 np.save(paths[2]/'solver_vertex_to_blender.npy',order)
@@ -204,7 +208,7 @@ class PPFMIX_OT_export(bpy.types.Operator):
         return {'FINISHED'}
 
 class PPFMIX_OT_mark_region(bpy.types.Operator):
-    bl_idname="ppf_mix.mark_region"
+    bl_idname="s1_mix.mark_region"
     bl_label="指定混合分区"
     bl_options={'REGISTER','UNDO'}
     mode: bpy.props.EnumProperty(items=[
@@ -235,7 +239,7 @@ class PPFMIX_OT_mark_region(bpy.types.Operator):
         if not selection:
             self.report({'ERROR'},'请选择顶点' if point else '请选择面')
             return {'CANCELLED'}
-        number=abs(mode.settings(ctx).ppfmix_region_a) or 1
+        number=abs(mode.settings(ctx).s1mix_region_a) or 1
         bpy.ops.object.mode_set(mode='OBJECT')
         try:
             if point:
@@ -304,7 +308,7 @@ class PPFMIX_OT_mark_region(bpy.types.Operator):
 
 
 class PPFMIX_OT_mark_element(bpy.types.Operator):
-    bl_idname="ppf_mix.mark_element"
+    bl_idname="s1_mix.mark_element"
     bl_label="标记混合物理单元"
     bl_options={'REGISTER','UNDO'}
     kind: bpy.props.EnumProperty(items=[('ROD','Rod',''),('RIGID','动态刚体','')])
@@ -363,7 +367,7 @@ def _refresh_panels():
 
 
 class PPFMIX_OT_run(bpy.types.Operator):
-    bl_idname="ppf_mix.solve_native"
+    bl_idname="s1_mix.solve_native"
     bl_label="解算已导出的场景"
 
     @classmethod
@@ -371,12 +375,13 @@ class PPFMIX_OT_run(bpy.types.Operator):
         return mode.can_dispatch(context,"run")
 
     def execute(self, context):
+        import os
         import subprocess
         sc=mode.settings(context)
         root=jobs.session(context)
         if not root:
             self.report({'ERROR'},'请先传输分区网格');return {'CANCELLED'}
-        solver=Path(bpy.path.abspath(sc.ppfmix_executable))
+        solver=Path(bpy.path.abspath(sc.s1mix_executable))
         out=root/'output'
         if _session_status.get(root) == 'RUNNING':
             self.report({'ERROR'},"该混合场景已在解算，不会重复启动")
@@ -393,12 +398,16 @@ class PPFMIX_OT_run(bpy.types.Operator):
             jobs.verify(context,root,context.active_object)
             anchored=needs_anchor_solver(root)
             requires_weld=needs_weld_solver(root) or anchored
+            requires_shell_caps=(root/'bin'/'shell_pressure_caps_v1.json').is_file()
             back=None
             detail=''
             fields={}
             for option in ('--probe','--backend'):
-                probe=subprocess.run([str(solver),option],capture_output=True,text=True,
-                                     errors='replace',timeout=15,cwd=solver.parent)
+                probe=subprocess.run(
+                    [str(solver),option],capture_output=True,text=True,
+                    encoding='utf-8',errors='replace',timeout=15,cwd=solver.parent,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                )
                 if option=='--probe':
                     fields=dict(line.split(':',1) for line in probe.stdout.splitlines() if ':' in line)
                     backend=fields.get('backend','').strip().lower()
@@ -408,6 +417,9 @@ class PPFMIX_OT_run(bpy.types.Operator):
                 else:
                     backend=probe.stdout.strip().lower()
                 if not probe.returncode and backend in ('cpu','cuda'):
+                    if requires_shell_caps and (option!='--probe' or fields.get('mixed-shell-pressure-caps','').strip()!='1'):
+                        self.report({'ERROR'}, 'Temporary pressure closure needs a solver advertising mixed-shell-pressure-caps: 1')
+                        return {'CANCELLED'}
                     if anchored and (option!='--probe' or fields.get('mixed-static-anchors','').strip()!='1'):
                         self.report({'ERROR'},"Static 锚点需要配套的 mixed-static-anchors: 1 解算器，已阻止旧版运行")
                         return {'CANCELLED'}
@@ -435,6 +447,12 @@ class PPFMIX_OT_run(bpy.types.Operator):
         self.report({'INFO'},f"混合网格解算中：{back.upper()}")
         _refresh_panels()
         def tick():
+            try:
+                from ..core.capture_origin import is_timeline_batch_active
+                if is_timeline_batch_active():
+                    return .3
+            except Exception:
+                pass
             if job.poll() is None:
                 return .3
             if job.returncode!=0 or not (out/'finished.txt').is_file():
@@ -445,11 +463,14 @@ class PPFMIX_OT_run(bpy.types.Operator):
                 print("PPF 混合网格解算完成，可导入缓存")
             _refresh_panels()
             return None
-        bpy.app.timers.register(tick,first_interval=.3,persistent=True)
+        # Non-persistent one-shot polling while our own subprocess runs; it
+        # returns None when the job finishes, so it never survives as a
+        # resident timer in a saved/reloaded file.
+        bpy.app.timers.register(tick,first_interval=.3)
         return {'FINISHED'}
 
 class PPFMIX_OT_import(bpy.types.Operator):
-    bl_idname="ppf_mix.import_native"
+    bl_idname="s1_mix.import_native"
     bl_label="将已完成的缓存导入形态键"
     bl_options={'REGISTER','UNDO'}
 
@@ -519,8 +540,8 @@ class PPFMIX_PT_panel(bpy.types.Panel):
     bl_space_type='VIEW_3D'
     bl_region_type='UI'
     bl_options={'DEFAULT_CLOSED'}
-    bl_idname='PPF_PT_MixedMesh'
-    bl_category='Physics'
+    bl_idname='S1_PPF_PT_MixedMesh'
+    bl_category='PPFbone Mixed'
 
     @classmethod
     def poll(cls, context):
@@ -536,24 +557,24 @@ class PPFMIX_PT_panel(bpy.types.Panel):
 
 
 def draw_settings(l,context,cfg):
-    for p in ('ppfmix_cells','ppfmix_destination','ppfmix_executable'):
+    for p in ('s1mix_cells','s1mix_destination','s1mix_executable'):
         l.prop(cfg,p)
     for field in ('young','solid_density','shell_young','shell_density','shell_bend'):
-        l.prop(cfg,'ppfmix_'+field)
+        l.prop(cfg,'s1mix_'+field)
     box=l.box()
     box.label(text="从共用接口生成体网格")
-    box.prop(cfg,'ppfmix_cell_mesher')
-    if cfg.ppfmix_cell_mesher=='CONSTRAINED':
-        box.prop(cfg,'ppfmix_gmsh_library')
+    box.prop(cfg,'s1mix_cell_mesher')
+    if cfg.s1mix_cell_mesher=='CONSTRAINED':
+        box.prop(cfg,'s1mix_gmsh_library')
     row=box.row(align=True)
-    row.prop(cfg,'ppfmix_region_a')
-    row.prop(cfg,'ppfmix_region_b')
+    row.prop(cfg,'s1mix_region_a')
+    row.prop(cfg,'s1mix_region_b')
     box.label(text="0 外部，正数 Solid，负数 Static")
-    box.operator('ppf_mix.tag_cells')
-    if cfg.ppfmix_cell_mesher=='EXTERNAL':
+    box.operator('s1_mix.tag_cells')
+    if cfg.s1mix_cell_mesher=='EXTERNAL':
         box.label(text='选中与 .npz 对应的表面副本，取回会加形态键',icon='INFO')
     else:
-        box.operator('ppf_mix.build_cells')
+        box.operator('s1_mix.build_cells')
     small=l.box()
     small.label(text="编辑模式 · 替换所选面的物理类型")
     small.label(text="外表面取 |A|（0 用 1）；共面用上方 A/B")
@@ -562,40 +583,40 @@ def draw_settings(l,context,cfg):
         for k in pair:
             title={'SOLID':'Solid 体','STATIC_VOLUME':'Static 体','SHELL':'Shell 壳',
                    'FIXED_FACE':'Static','RIGID':'PDRD 刚体','CLEAR':'清除面标记'}[k]
-            row.operator('ppf_mix.mark_region',text=title).mode=k
+            row.operator('s1_mix.mark_region',text=title).mode=k
     box=l.box()
     box.label(text="锚点：Static 与刚体共顶点即连接")
     box.label(text="1 点球铰；2 点转轴；3 点不共线随动")
     row=box.row(align=True)
-    row.operator('ppf_mix.mark_region',text='指定 Static 点').mode='STATIC'
-    row.operator('ppf_mix.mark_region',text='移除显式标记').mode='UNSTATIC'
+    row.operator('s1_mix.mark_region',text='指定 Static 点').mode='STATIC'
+    row.operator('s1_mix.mark_region',text='移除显式标记').mode='UNSTATIC'
     box.label(text="PPF Static：锚点；PPF Fixed：独立固定点")
     box.label(text="Rod 共端点接合，不固定杆朝向")
     row=box.row(align=True)
     for enabled in (True,False):
-        op=row.operator('ppf_mix.mark_element',text=('标记 ' if enabled else '取消 ')+'Rod 边')
+        op=row.operator('s1_mix.mark_element',text=('标记 ' if enabled else '取消 ')+'Rod 边')
         op.kind='ROD'
         op.enabled=enabled
-    l.prop(cfg,'ppfmix_rod_young')
-    l.prop(cfg,'ppfmix_rod_density')
-    l.prop(cfg,'ppfmix_rigid_density')
+    l.prop(cfg,'s1mix_rod_young')
+    l.prop(cfg,'s1mix_rod_density')
+    l.prop(cfg,'s1mix_rigid_density')
     anim=l.box()
     anim.label(text="Static 动画（独立 Empty 平移／旋转）")
     anim.label(text="按同名顶点组权重 1，未绑定保持静止")
     for key in ('base','left','right'):
-        anim.prop(cfg,f'ppfmix_drive_{key}')
-    anim.prop(cfg,'ppfmix_soft_plates')
-    if cfg.ppfmix_soft_plates:
-        anim.prop(cfg,'ppfmix_plate_stiffness')
+        anim.prop(cfg,f's1mix_drive_{key}')
+    anim.prop(cfg,'s1mix_soft_plates')
+    if cfg.s1mix_soft_plates:
+        anim.prop(cfg,'s1mix_plate_stiffness')
     if mode.integrated():
         mode.draw_actions(l,context)
         return
-    l.operator('ppf_mix.export_native')
-    session_path=cfg.ppfmix_destination
+    l.operator('s1_mix.export_native')
+    session_path=cfg.s1mix_destination
     status=_session_status.get(Path(bpy.path.abspath(session_path))) if session_path else None
     solve=l.row()
     solve.enabled=status!='RUNNING'
-    solve.operator('ppf_mix.solve_native')
+    solve.operator('s1_mix.solve_native')
     if status=='RUNNING':
         l.label(text='正在解算，请稍候…',icon='TIME')
     elif status=='COMPLETE':
@@ -604,7 +625,7 @@ def draw_settings(l,context,cfg):
         l.label(text='解算未完成，请查看 solve.log',icon='ERROR')
     readback=l.row()
     readback.enabled=status!='RUNNING'
-    readback.operator('ppf_mix.import_native')
+    readback.operator('s1_mix.import_native')
 
 classes=[PPFMIX_OT_export,PPFMIX_OT_mark_region,PPFMIX_OT_mark_element,PPFMIX_OT_run,PPFMIX_OT_import,*AUTHORING_CLASSES,PPFMIX_PT_panel]
 
@@ -620,45 +641,45 @@ class PPFMIX_PG_Settings(bpy.types.PropertyGroup):
 def _shell_positive(owner, context):
     # Permit old positive values below today's soft UI minimum to survive
     # unchanged. A newly entered 0 is NOT a reference to another material.
-    if owner.ppfmix_shell_young <= 0:
-        owner.ppfmix_shell_young = .01
+    if owner.s1mix_shell_young <= 0:
+        owner.s1mix_shell_young = .01
 
 
 def register(standalone=False,integrated=False):
     global _standalone
-    if hasattr(bpy.types.Scene,"ppfmix_cells") or mode.integrated():
+    if hasattr(bpy.types.Scene,"s1mix_cells") or mode.integrated():
         raise RuntimeError("已有混合网格模块启用，请先停用旧模块，避免重复注册")
     _standalone=bool(standalone)
     fields={}
-    fields["ppfmix_young"]=bpy.props.FloatProperty(name='Solid Young 模量 (Pa)',default=3200,min=1)
+    fields["s1mix_young"]=bpy.props.FloatProperty(name='Solid Young 模量 (Pa)',default=3200,min=1)
     for key,label,default,help_text in [
         ('solid_density','Solid 密度 (kg/m³)',0,'0 使用原生场景模板密度'),
         ('shell_density','Shell 面密度 (kg/m²)',1.0,'每平方米质量'),
         ('shell_bend','Shell 弯曲系数',.05,'薄壳弯曲系数')]:
-        fields['ppfmix_'+key]=bpy.props.FloatProperty(name=label,description=help_text,default=default,min=0 if key!='shell_density' else .000001)
-    fields["ppfmix_shell_young"] = bpy.props.FloatProperty(
+        fields['s1mix_'+key]=bpy.props.FloatProperty(name=label,description=help_text,default=default,min=0 if key!='shell_density' else .000001)
+    fields["s1mix_shell_young"] = bpy.props.FloatProperty(
         name="Shell Young 模量 (Pa/ρ)", description="独立的壳面刚度；默认按密度归一化，使用 Pa 时按本槽密度换算",
         default=1000., min=0, soft_min=.01, soft_max=1.e7, precision=2, update=_shell_positive)
-    fields["ppfmix_cell_mesher"]=bpy.props.EnumProperty(name='体网格方法',items=[
+    fields["s1mix_cell_mesher"]=bpy.props.EnumProperty(name='体网格方法',items=[
         ('CONVEX','凸区','自带，无需依赖'),
         ('CONSTRAINED','凹区（Gmsh）','需 Gmsh 动态库；保留原表面三角形和接缝'),
         ('EXTERNAL','已有体网格（NPZ）','使用已有四面体和表面映射；请选无形态键的对应表面副本')],default='CONVEX')
-    fields["ppfmix_gmsh_library"]=bpy.props.StringProperty(name='Gmsh 动态库（可选）',subtype='FILE_PATH')
+    fields["s1mix_gmsh_library"]=bpy.props.StringProperty(name='Gmsh 动态库（可选）',subtype='FILE_PATH')
     for k,label in [('a','区域 A'),('b','区域 B')]:
-        fields[f'ppfmix_region_{k}']=bpy.props.IntProperty(name=label,default=1 if k=='a' else 0,min=-32767,max=32767)
+        fields[f's1mix_region_{k}']=bpy.props.IntProperty(name=label,default=1 if k=='a' else 0,min=-32767,max=32767)
     for k,label in [('base','PPF Drive Base'),('left','PPF Drive Left'),('right','PPF Drive Right')]:
-        fields[f'ppfmix_drive_{k}']=bpy.props.PointerProperty(name=label,type=bpy.types.Object)
-    fields["ppfmix_rod_young"]=bpy.props.FloatProperty(name='Rod Young 模量 (Pa)',description='0 沿用模板',default=0,min=0)
-    fields["ppfmix_rod_density"]=bpy.props.FloatProperty(name='Rod 线密度 (kg/m)',description='0 沿用模板',default=0,min=0)
-    fields["ppfmix_rigid_density"]=bpy.props.FloatProperty(name='动态刚体密度 (kg/m³)',default=500,min=.000001)
-    fields["ppfmix_soft_plates"]=bpy.props.BoolProperty(name='Static 软约束',default=False)
-    fields["ppfmix_plate_stiffness"]=bpy.props.FloatProperty(name='软约束刚度',default=100.0,min=.000001)
+        fields[f's1mix_drive_{k}']=bpy.props.PointerProperty(name=label,type=bpy.types.Object)
+    fields["s1mix_rod_young"]=bpy.props.FloatProperty(name='Rod Young 模量 (Pa)',description='0 沿用模板',default=0,min=0)
+    fields["s1mix_rod_density"]=bpy.props.FloatProperty(name='Rod 线密度 (kg/m)',description='0 沿用模板',default=0,min=0)
+    fields["s1mix_rigid_density"]=bpy.props.FloatProperty(name='动态刚体密度 (kg/m³)',default=500,min=.000001)
+    fields["s1mix_soft_plates"]=bpy.props.BoolProperty(name='Static 软约束',default=False)
+    fields["s1mix_plate_stiffness"]=bpy.props.FloatProperty(name='软约束刚度',default=100.0,min=.000001)
     for k,title,typ in [
-            ('ppfmix_cells','体网格文件（.npz）','FILE_PATH'),
-            ('ppfmix_template','原生模板','DIR_PATH'),
-            ('ppfmix_destination','解算目录（新）','DIR_PATH'),
-            ('ppfmix_executable','原生解算器（锚点请用配套 CPU）','FILE_PATH')]:
-        fields[k]=bpy.props.StringProperty(name=title,subtype=typ,default=DEFAULT_MIXED_EXECUTABLE if k=='ppfmix_executable' else '')
+            ('s1mix_cells','体网格文件（.npz）','FILE_PATH'),
+            ('s1mix_template','原生模板','DIR_PATH'),
+            ('s1mix_destination','解算目录（新）','DIR_PATH'),
+            ('s1mix_executable','原生解算器（锚点请用配套 CPU）','FILE_PATH')]:
+        fields[k]=bpy.props.StringProperty(name=title,subtype=typ,default=DEFAULT_MIXED_EXECUTABLE if k=='s1mix_executable' else '')
     if integrated:
         # Match the existing receiver's effective material values. Legacy 0
         # stored in a .blend meant inherit, not a physically zero material.
@@ -670,9 +691,9 @@ def register(standalone=False,integrated=False):
             )
 
         for key, label, default, description in (
-            ("ppfmix_solid_density", "Solid 密度 (kg/m³)", 500., "每立方米质量"),
-            ("ppfmix_rod_young", "Rod 刚度", 10000., "默认按密度归一化；勾选 Pa 时按本槽密度换算"),
-            ("ppfmix_rod_density", "Rod 线密度 (kg/m)", 100., "每米质量"),
+            ("s1mix_solid_density", "Solid 密度 (kg/m³)", 500., "每立方米质量"),
+            ("s1mix_rod_young", "Rod 刚度", 10000., "默认按密度归一化；勾选 Pa 时按本槽密度换算"),
+            ("s1mix_rod_density", "Rod 线密度 (kg/m)", 100., "每米质量"),
         ):
             fields[key] = effective_material_field(key, label, default, description)
 
@@ -680,16 +701,16 @@ def register(standalone=False,integrated=False):
         from . import slot_material
         from . import slot_weights
         for cl in slot_weights.CLASSES:
-            bpy.utils.register_class(cl)
+            (_s1_rna_name(cl), bpy.utils.register_class(cl))
             _registered.append(cl)
         typ = slot_data.PPFMIX_PG_Material
         typ.__annotations__["material_maps"] = bpy.props.CollectionProperty(type=slot_weights.PPFMIX_PG_Weight)
         typ.__annotations__.update(slot_material.fields())
         for role in slot_data.IDS:
             for param in slot_data.PARAMETERS[role]:
-                key = "ppfmix_" + param
+                key = "s1mix_" + param
                 typ.__annotations__[key] = fields[key]
-        bpy.utils.register_class(typ)
+        (_s1_rna_name(typ), bpy.utils.register_class(typ))
         _registered.append(typ)
         fields["material_slots"] = bpy.props.CollectionProperty(type=typ)
         fields["shell_young_version"] = bpy.props.IntProperty(default=0, options={"HIDDEN"})
@@ -697,20 +718,20 @@ def register(standalone=False,integrated=False):
         fields["next_material_uid"] = bpy.props.IntProperty(default=1, min=1, options={"HIDDEN"})
         fields.update(region_overlay.legend_fields())
         PPFMIX_PG_Settings.__annotations__=fields
-        bpy.utils.register_class(PPFMIX_PG_Settings)
+        (_s1_rna_name(PPFMIX_PG_Settings), bpy.utils.register_class(PPFMIX_PG_Settings))
         _registered.append(PPFMIX_PG_Settings)
-        bpy.types.Object.ppfmix_settings=bpy.props.PointerProperty(type=PPFMIX_PG_Settings)
+        bpy.types.Object.s1mix_settings=bpy.props.PointerProperty(type=PPFMIX_PG_Settings)
         # A disabled, empty UIList needs an RNA owner even when no mesh is
         # active. Never borrow material data from a different object/group.
-        bpy.types.WindowManager.ppfmix_empty_settings = bpy.props.PointerProperty(
+        bpy.types.WindowManager.s1mix_empty_settings = bpy.props.PointerProperty(
             type=PPFMIX_PG_Settings, options={"HIDDEN", "SKIP_SAVE"})
-        bpy.types.Object.ppfmix_source=bpy.props.PointerProperty(type=bpy.types.Object,options={'HIDDEN'})
-        bpy.types.Object.ppfmix_session=bpy.props.StringProperty(name="本次缓存",subtype='DIR_PATH',options={'HIDDEN'})
-        bpy.types.Object.ppfmix_job_id=bpy.props.StringProperty(options={'HIDDEN'})
-        bpy.utils.register_class(workflow_ui.PPFMIX_OT_edit_partition)
+        bpy.types.Object.s1mix_source=bpy.props.PointerProperty(type=bpy.types.Object,options={'HIDDEN'})
+        bpy.types.Object.s1mix_session=bpy.props.StringProperty(name="本次缓存",subtype='DIR_PATH',options={'HIDDEN'})
+        bpy.types.Object.s1mix_job_id=bpy.props.StringProperty(options={'HIDDEN'})
+        (_s1_rna_name(workflow_ui.PPFMIX_OT_edit_partition), bpy.utils.register_class(workflow_ui.PPFMIX_OT_edit_partition))
         _registered.append(workflow_ui.PPFMIX_OT_edit_partition)
         for cl in material_slots.CLASSES:
-            bpy.utils.register_class(cl)
+            (_s1_rna_name(cl), bpy.utils.register_class(cl))
             _registered.append(cl)
         if slot_data.load_materials not in bpy.app.handlers.load_post:
             bpy.app.handlers.load_post.append(slot_data.load_materials)
@@ -721,17 +742,17 @@ def register(standalone=False,integrated=False):
         if not bpy.app.timers.is_registered(slot_data.migrate_shell_files):
             bpy.app.timers.register(slot_data.migrate_shell_files, first_interval=0.)
         region_overlay.register()
-        bpy.utils.register_class(mode.PPFMIX_OT_legacy)
+        (_s1_rna_name(mode.PPFMIX_OT_legacy), bpy.utils.register_class(mode.PPFMIX_OT_legacy))
         _registered.append(mode.PPFMIX_OT_legacy)
     else:
-        PPFMIX_PT_panel.bl_category="PPF Mixed"
+        PPFMIX_PT_panel.bl_category="PPFbone Mixed"
         for k,prop in fields.items():
             setattr(bpy.types.Scene,k,prop)
             _scene_fields.append(k)
     for cl in classes:
         if integrated and cl is PPFMIX_PT_panel:
             continue
-        bpy.utils.register_class(cl)
+        (_s1_rna_name(cl), bpy.utils.register_class(cl))
         _registered.append(cl)
 
 
@@ -745,10 +766,10 @@ def unregister():
             bpy.app.handlers.blend_import_post.remove(slot_data.migrate_shell_files)
         if bpy.app.timers.is_registered(slot_data.migrate_shell_files):
             bpy.app.timers.unregister(slot_data.migrate_shell_files)
-        if hasattr(bpy.types.WindowManager, "ppfmix_empty_settings"):
-            del bpy.types.WindowManager.ppfmix_empty_settings
+        if hasattr(bpy.types.WindowManager, "s1mix_empty_settings"):
+            del bpy.types.WindowManager.s1mix_empty_settings
         region_overlay.unregister()
-        for key in ('ppfmix_settings','ppfmix_source','ppfmix_session','ppfmix_job_id'):
+        for key in ('s1mix_settings','s1mix_source','s1mix_session','s1mix_job_id'):
             if hasattr(bpy.types.Object,key):
                 delattr(bpy.types.Object,key)
     for key in _scene_fields:
@@ -757,5 +778,8 @@ def unregister():
     _scene_fields.clear()
     for cl in reversed(_registered):
         if cl.is_registered:
-            bpy.utils.unregister_class(cl)
+            try:
+                bpy.utils.unregister_class(cl)
+            except RuntimeError:
+                pass
     _registered.clear()

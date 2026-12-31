@@ -31,9 +31,11 @@ def _invalidate(_scene, graph):
 
 
 def _callback_token():
-    return tuple(tuple(getattr(bpy.app.handlers, n)) for n in
-                 ('frame_change_pre', 'frame_change_post',
-                  'depsgraph_update_pre', 'depsgraph_update_post'))
+    # The stage's own temporary invalidation callback disappears on close.
+    # Its presence must not invalidate the motion published by that stage.
+    return tuple(tuple(fn for fn in getattr(bpy.app.handlers, n) if fn is not _invalidate)
+                 for n in ('frame_change_pre', 'frame_change_post',
+                           'depsgraph_update_pre', 'depsgraph_update_post'))
 
 
 def _check_scene(context):
@@ -103,6 +105,7 @@ class SlicedBoneStage:
         self.count = int(self.state.frame_count)
         self.next = 0
         self.seeded = None
+        self.rest_cache = {}
         self.plan = self.proof = self.document = None
         self.prepared = self.closed = self.invalid = self.internal = self.used = False
         bpy.app.handlers.depsgraph_update_post.append(_invalidate)
@@ -110,11 +113,15 @@ class SlicedBoneStage:
         self.callbacks = _callback_token()
 
     @contextmanager
-    def _evaluation(self):
+    def _evaluation(self, context):
+        from .sampling_scope import sampling_fast_scope
+        from . import captured_bone_motion
         self.internal = True
         try:
-            with suspend_playback():
-                yield
+            with suspend_playback(), captured_bone_motion.evaluating(captured_bone_motion._captured):
+                with sampling_fast_scope(context, isolate_display=True):
+                    yield
+                context.view_layer.update()
         finally:
             self.internal = False
 
@@ -133,46 +140,81 @@ class SlicedBoneStage:
         if (resolve_start_frame(self.state),resolve_solver_fps(self.state),int(self.state.frame_count)) != (self.start,self.fps,self.count):
             raise ValueError('Sliced Transfer cancelled because timing changed')
 
-    def tick(self, context, *, budget_ms=25):
+    def tick(self, context, *, budget_ms=110):
         self._guard(context)
         # No mutable transfer or Blender playback context crosses this boundary.
         deadline = time.perf_counter()+budget_ms/1000
         if not self.prepared:
-            with self._evaluation():
+            with self._evaluation(context):
                 self.scene.frame_set(self.start)
                 self.plan = bones.prepare_transport_bones(context,self.state,self.fps,self.start)
                 self.prepared = True
                 self.seeded = (self.start,0.)
                 if self.plan is not None:
-                    self.proof = _signature(self.plan,self.state)
+                    self.proof = _signature(self.plan,self.state, include_scale_sources=False)
                     if any(row[4] == 'OBJECT' for row in self.plan[4]):
                         raise BoneSamplingRequiresLegacy('Sliced Transfer does not support proxy-driven bone roots')
             if self.plan is not None and bones.has_sampled_bone_motion(self.plan[3], self.plan[4]):
                 return True  # allow redraw after preparation as well
-        with self._evaluation():
+        with self._evaluation(context):
             if self.plan is not None and bones.has_sampled_bone_motion(self.plan[3], self.plan[4]):
                 _,_,scales,anchors,roots = self.plan
-                while self.next < self.count:
-                    frame = self.start+self.next
-                    self.scene.frame_set(frame)
-                    context.view_layer.update()
-                    if (self.scene.frame_current,self.scene.frame_subframe) != (frame,0.):
-                        raise ValueError('A callback moved the timeline during Sliced Transfer')
-                    bones.sample_transport_bone_frame(scales, anchors.values(), roots,
-                                                      self.next,self.fps,frame)
-                    self.next += 1
-                    self.seeded = (frame,0.)
-                    if time.perf_counter() >= deadline:
-                        break
-                if self.next < self.count:
-                    return True
-                # Finish exactly where the original sampler finishes: solver start.
-                self.scene.frame_set(self.start)
-                context.view_layer.update()
+                anchor_list = tuple(anchors.values())
+                static_roots, static_anchors = bones._plan_sampling_static_sets(self.plan)
+                all_root_ids = {id(root) for _arm, _bone, _row, root, _mode in roots}
+                all_anchor_ids = {id(request) for request in anchors.values()}
+                scale_static = bones._scale_sources_scale_static_proof(scales)
+                sample_scales = () if scale_static else scales
+                all_static = (all_root_ids <= static_roots
+                              and all_anchor_ids <= static_anchors
+                              and (scale_static
+                                   or bones._scale_sources_worlds_static_proof(scales)))
+                fast_fk = (self.next == 0 and not all_static
+                           and bones.try_sample_fast_fk(context, self.plan, self.start, self.count, self.fps))
+                if fast_fk:
+                    self.next = self.count
+                    self.seeded = (self.start, 0.)
+                elif all_static:
+                    if self.next == 0:
+                        with capture_origin.timeline_batch():
+                            # prepare() already evaluated self.start; no frame walk.
+                            bones.sample_transport_bone_frame(
+                                sample_scales, anchor_list, roots, 0, self.fps, self.start, rest_cache=self.rest_cache)
+                            bones._fill_constant_keys(self.plan, self.count, self.fps)
+                            self.next = self.count
+                            self.seeded = (self.start, 0.)
+                else:
+                    dynamic_anchors = tuple(a for a in anchors.values()
+                                            if id(a) not in static_anchors)
+                    dynamic_roots = tuple(r for r in roots if id(r[3]) not in static_roots)
+                    with capture_origin.timeline_batch():
+                        while self.next < self.count:
+                            frame = self.start+self.next
+                            self.scene.frame_set(frame)
+                            if (self.scene.frame_current,self.scene.frame_subframe) != (frame,0.):
+                                raise ValueError('A callback moved the timeline during Sliced Transfer')
+                            if self.next == 0:
+                                bones.sample_transport_bone_frame(
+                                    sample_scales, anchor_list, roots, 0, self.fps, frame, rest_cache=self.rest_cache)
+                            else:
+                                bones.sample_transport_bone_frame(
+                                    sample_scales, dynamic_anchors, dynamic_roots,
+                                    self.next, self.fps, frame, rest_cache=self.rest_cache)
+                            self.next += 1
+                            self.seeded = (frame,0.)
+                            if time.perf_counter() >= deadline:
+                                break
+                    if self.next < self.count:
+                        return True
+                    # Finish exactly where the original sampler finishes: solver start.
+                    self.scene.frame_set(self.start)
+                    bones._fill_constant_keys(
+                        self.plan, self.count, self.fps,
+                        only_roots=static_roots, only_anchors=static_anchors)
             if self.plan is not None:
                 _, _, scales, anchors, roots = self.plan
                 if roots and not bones.has_sampled_bone_motion(anchors, roots):
-                    bones.sample_transport_bone_frame(scales, anchors.values(), roots, 0, self.fps, self.start)
+                    bones.sample_transport_bone_frame(scales, tuple(anchors.values()), roots, 0, self.fps, self.start, rest_cache=self.rest_cache)
                 self.document = bones.finish_transport_bones(self.plan)
             self.plan = None
             self._restore()
@@ -201,11 +243,16 @@ class SlicedBoneStage:
         from ..bone_author_follow import transfer_author_geometry_changed
         if transfer_author_geometry_changed():
             raise BoneSamplingRequiresLegacy('Sliced Transfer needs stable author proxies. Use Transfer to synchronize them.')
-        if ((plan is not None and _signature(plan,state) != self.proof)
+        if ((plan is not None and _signature(plan,state, include_scale_sources=False) != self.proof)
             or (plan is None and self.proof is not None)):
             raise ValueError('Bone inputs changed during Transfer; restart Transfer')
         self.used = True
         return self.document
+
+    def publish_if_complete(self, context):
+        if self.used and self.proof is not None and self.document is not None:
+            from . import captured_bone_motion
+            captured_bone_motion.publish(context, self.proof, self.document)
 
     def require_upload_ready(self, context):
         self._guard(context)
@@ -230,3 +277,5 @@ class SlicedBoneStage:
             pass  # Source scene already removed.
         finally:
             self.document = self.plan = self.proof = None
+            from ..utils import redraw_all_windows
+            redraw_all_windows('VIEW_3D')

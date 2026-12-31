@@ -121,9 +121,9 @@ def _clear_anchor_optins():
         if not armature.is_editable:
             continue
         for bone in armature.bones:
-            if not bone.is_property_set('ppf_bone_restoring_controls'):
+            if not bone.is_property_set('s1_bone_restoring_controls'):
                 continue
-            owner = bone.ppf_bone_restoring_controls
+            owner = bone.s1_bone_restoring_controls
             if owner.apply_anchor:
                 owner.apply_anchor = False
     return None
@@ -135,14 +135,14 @@ def _cancel_anchor_startup():
 
 
 @persistent
-def _clear_anchor_optins_on_load(_unused):
+def _clear_anchor_optins_on_load(*_args):
     _cancel_anchor_startup()
     _clear_anchor_optins()
 
 
 def register():
     _ppf_i18n.register_class(PPF_PG_BoneRestoringControls)
-    bpy.types.Bone.ppf_bone_restoring_controls = _ppf_props.PointerProperty(
+    bpy.types.Bone.s1_bone_restoring_controls = _ppf_props.PointerProperty(
         type=PPF_PG_BoneRestoringControls)
     handlers = bpy.app.handlers.load_post
     for handler in list(handlers):
@@ -153,19 +153,23 @@ def register():
     # Registration may run with RestrictBlend. Defer data access once only.
     _cancel_anchor_startup()
     bpy.app.timers.register(_clear_anchor_optins, first_interval=.1)
-    from ..ops.bone_physical_controls import refresh_active
-    if not bpy.app.timers.is_registered(refresh_active):
-        bpy.app.timers.register(refresh_active,first_interval=.3,persistent=True)
+    # No persistent refresh timer: depsgraph edits and panel-redraw selection
+    # changes arm a one-shot refresh (ops.bone_physical_controls.wake_refresh).
+    from ..ops import bone_physical_controls
+    bone_physical_controls.register()
 
 
 def unregister():
-    from ..ops.bone_physical_controls import refresh_active
-    if bpy.app.timers.is_registered(refresh_active):bpy.app.timers.unregister(refresh_active)
+    from ..ops import bone_physical_controls
+    bone_physical_controls.unregister()
     _cancel_anchor_startup()
     handlers = bpy.app.handlers.load_post
     for handler in list(handlers):
         if (getattr(handler, '__name__', '') == '_clear_anchor_optins_on_load'
                 and getattr(handler, '__module__', '') == __name__):
             handlers.remove(handler)
-    del bpy.types.Bone.ppf_bone_restoring_controls
-    bpy.utils.unregister_class(PPF_PG_BoneRestoringControls)
+    del bpy.types.Bone.s1_bone_restoring_controls
+    try:
+        bpy.utils.unregister_class(PPF_PG_BoneRestoringControls)
+    except RuntimeError:
+        pass

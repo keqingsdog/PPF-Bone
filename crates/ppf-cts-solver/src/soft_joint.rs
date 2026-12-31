@@ -41,6 +41,10 @@ pub struct OwnedSoftScene {
     pub bodies:Vec<BodyWire>, pub wires:Vec<JointRow>, pub records:Vec<FemJointGpu>,
     pub extensions:Option<crate::joint_angular_extension_gpu::PackedAngularExtensionV1>,
     pub connected_collision:Option<crate::connected_collision_native::Prepared>,
+    /// Runtime body indices that the root-motion schedule holds as anchors
+    /// (Static/Kinematic). Host-only receipt classification; the kernel RIGID
+    /// rows keep the exact POD layout below untouched.
+    pub root_body_indices:Vec<u32>,
 }
 pub(crate) fn bad(field:&str, detail:&str)->JointError {
     joint::err("fem", "FEM_JOINT_INVALID", field,None,None,detail)
@@ -48,6 +52,36 @@ pub(crate) fn bad(field:&str, detail:&str)->JointError {
 pub(crate) fn float(x:f64)->Result<f32,JointError> {
     let y=x as f32;
     if !x.is_finite() || !y.is_finite() || (x!=0. && y==0.) {return Err(bad("float","outside finite representable f32 domain"));} Ok(y)
+}
+/// Runtime body indices the root-motion schedule holds fixed (Static/Kinematic).
+/// A Dynamic root is simulated like an ordinary mobile body and is not an anchor.
+pub(crate) fn anchor_root_indices(input:&ValidatedJointInput)->Vec<u32> {
+    use crate::joint_root_motion_wire::RootMotionMode;
+    let mut indices:Vec<u32>=input.records().roots.iter()
+        .filter(|r|matches!(r.mode,RootMotionMode::Static|RootMotionMode::Kinematic))
+        .map(|r|r.runtime_body_index).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+/// Per-pair anchor classification for enabled PMX rows.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnchorCounts {
+    pub anchored: usize,
+    pub free_free: usize,
+    pub root_root: usize,
+}
+fn classify_pmx_anchors(pmx:&[&FemJointGpu], anchor:&HashSet<u32>)->AnchorCounts {
+    let anchored_endpoint=|e:&FemEndpointGpu| e.kind==FEM_PDRD && anchor.contains(&e.id);
+    let mut counts=AnchorCounts::default();
+    for r in pmx {
+        match (anchored_endpoint(&r.a), anchored_endpoint(&r.b)) {
+            (true,true)=>counts.root_root+=1,
+            (true,false)|(false,true)=>counts.anchored+=1,
+            (false,false)=>counts.free_free+=1,
+        }
+    }
+    counts
 }
 pub(crate) fn floats<const N:usize>(x:&[f64;N])->Result<[f32;N],JointError> {
     let mut r=[0.;N]; for i in 0..N {r[i]=float(x[i])?;} Ok(r)
@@ -158,7 +192,8 @@ pub fn prepare(input:&ValidatedJointInput)->Result<Option<OwnedSoftScene>,JointE
         return Ok(Some(OwnedSoftScene {pmx_limit_policy:None,scene_uuid:input.records().scene_uuid.clone(),
             scene_inputs_sha256:input.records().scene_inputs_sha256.clone(),payload_sha256:String::new(),
             controlled_vertices:Vec::new(),control_receipt:serde_json::Value::Null,control_events:None,
-            bodies:Vec::new(),wires:Vec::new(),records:Vec::new(),extensions:None,connected_collision:Some(connected)}));
+            bodies:Vec::new(),wires:Vec::new(),records:Vec::new(),extensions:None,connected_collision:Some(connected),
+            root_body_indices:anchor_root_indices(input)}));
     }
     let bytes=input.bytes(FILE)?;
     if bytes.len()>16*1024*1024 {return Err(bad("payload","16 MiB budget exceeded"));}
@@ -226,11 +261,19 @@ pub fn prepare(input:&ValidatedJointInput)->Result<Option<OwnedSoftScene>,JointE
     let extensions=ext::validate_v4_and_pack(&refs,&features).map_err(|e|bad("extensions",&e.to_string()))?;
     let connected_collision=if connected_feature || cross_feature {Some(crate::connected_collision_native::prepare(input,&p.bodies,&p.joints)
         .map_err(|detail|joint::err("collision","BONE_CONNECTED_OWNERSHIP","retained_owner_partition",None,None,&detail))?)} else {None};
-    Ok(Some(OwnedSoftScene {pmx_limit_policy:None,controlled_vertices,control_receipt,control_events,connected_collision,scene_uuid:base.scene_uuid.clone(),scene_inputs_sha256:base.scene_inputs_sha256.clone(),payload_sha256:joint::sha256(bytes),bodies:p.bodies,wires:p.joints,records,extensions}))
+    Ok(Some(OwnedSoftScene {pmx_limit_policy:None,controlled_vertices,control_receipt,control_events,connected_collision,scene_uuid:base.scene_uuid.clone(),scene_inputs_sha256:base.scene_inputs_sha256.clone(),payload_sha256:joint::sha256(bytes),bodies:p.bodies,wires:p.joints,records,extensions,root_body_indices:anchor_root_indices(input)}))
 }
 
 pub fn write_receipt(output:&std::path::Path, scene:&OwnedSoftScene, accepted_steps:u64,time:f64,state:&str)->Result<(),String> {
     let pmx = scene.records.iter().filter(|r| r.pmx.enabled != 0).collect::<Vec<_>>();
+    // Anchor classification is derived from the actual root-motion schedule, not
+    // assumed: a RIGID endpoint is an anchor only when its runtime body index is
+    // a Static/Kinematic root. Dynamic roots and FEM_TET endpoints stay mobile.
+    let anchor:std::collections::HashSet<u32>=scene.root_body_indices.iter().copied().collect();
+    let counts=classify_pmx_anchors(&pmx,&anchor);
+    let anchored_joints=counts.anchored; let free_free_joints=counts.free_free; let root_root_joints=counts.root_root;
+    let anchor_coupling=if anchored_joints+root_root_joints>0 {"included"} else {"not_included"};
+    let roots_desc=if anchor.is_empty() {"all_endpoints_mobile"} else {"kinematic_root_anchors"};
     if !pmx.is_empty() {
         let count = |mode| pmx.iter().flat_map(|r| r.pmx.modes).filter(|&m| m == mode).count();
         let mut value = serde_json::json!({
@@ -241,14 +284,37 @@ pub fn write_receipt(output:&std::path::Path, scene:&OwnedSoftScene, accepted_st
             "linear_limit_weight_N_per_m": crate::pmx_joints::LINEAR_LIMIT_WEIGHT,
             "angular_limit_weight_Nm_per_rad": crate::pmx_joints::ANGULAR_LIMIT_WEIGHT,
         });
+        value["roots"]=roots_desc.into();
+        value["anchor_coupling"]=anchor_coupling.into();
+        value["anchor_root_body_count"]=anchor.len().into();
+        value["anchored_joint_count"]=anchored_joints.into();
+        value["root_root_joint_count"]=root_root_joints.into();
+        value["free_free_joint_count"]=free_free_joints.into();
         if let Some(policy) = &scene.pmx_limit_policy {
             let range = |index| pmx.iter().map(|r| f64::from(r.pmx.limit_weight[index])).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo,hi),x| (lo.min(x),hi.max(x)));
             let (lmin,lmax)=range(0); let (amin,amax)=range(1);
             let capped=pmx.iter().filter(|r| f64::from(r.pmx.limit_weight[0]) < crate::pmx_joints::LINEAR_LIMIT_WEIGHT || f64::from(r.pmx.limit_weight[1]) < crate::pmx_joints::ANGULAR_LIMIT_WEIGHT).count();
             value["linear_limit_weight_N_per_m"]=serde_json::Value::Null;
             value["angular_limit_weight_Nm_per_rad"]=serde_json::Value::Null;
-            value["limit_penalty_policy_v1"]=serde_json::json!({"policy":policy,"validated_joint_count":pmx.len(),"reduced_joint_count":capped,"fallback_joint_count":0,"linear_weight_range_N_per_m":[lmin,lmax],"angular_weight_range_Nm_per_rad":[amin,amax],"angular_model":"shared_max_principal_inertia","roots":"all_endpoints_mobile","anchor_coupling":"not_included"});
+            value["limit_penalty_policy_v1"]=serde_json::json!({"policy":policy,"validated_joint_count":pmx.len(),"reduced_joint_count":capped,"fallback_joint_count":0,"linear_weight_range_N_per_m":[lmin,lmax],"angular_weight_range_Nm_per_rad":[amin,amax],"angular_model":"shared_max_principal_inertia","roots":roots_desc,"anchor_coupling":anchor_coupling,"anchor_root_body_count":anchor.len(),"anchored_joint_count":anchored_joints,"root_root_joint_count":root_root_joints,"free_free_joint_count":free_free_joints});
         }
+        let locked_rows: Vec<_> = pmx.iter().filter(|r| r.pmx.modes.contains(&2)).collect();
+        let soft_range = |index: usize| -> serde_json::Value {
+            if locked_rows.is_empty() { return serde_json::Value::Null; }
+            let (lo, hi) = locked_rows.iter().map(|r| f64::from(r.pmx.soft_lock_weight[index]))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+            serde_json::json!([lo, hi])
+        };
+        value["soft_lock_policy_v1"] = serde_json::json!({
+            "mechanism": "finite_stiffness_damped_penalty",
+            "linear_omega_rad_per_s": crate::pmx_joints::SOFT_LOCK_LINEAR_OMEGA_RAD_PER_S,
+            "angular_omega_rad_per_s": crate::pmx_joints::SOFT_LOCK_ANGULAR_OMEGA_RAD_PER_S,
+            "damping_ratio": crate::pmx_joints::SOFT_LOCK_DAMPING_RATIO,
+            "soft_locked_joint_count": locked_rows.len(),
+            "soft_locked_axis_count": locked_rows.iter().map(|r| r.pmx.modes.iter().filter(|&&m| m == 2).count()).sum::<usize>(),
+            "linear_weight_range_N_per_m": soft_range(0),
+            "angular_weight_range_Nm_per_rad": soft_range(1),
+        });
         let temporary = output.join("pmx_joint_native_receipt.json.tmp");
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
@@ -260,6 +326,49 @@ pub fn write_receipt(output:&std::path::Path, scene:&OwnedSoftScene, accepted_st
     let temporary=output.join("fem_joint_native_receipt.json.tmp");
     std::fs::write(&temporary,bytes).map_err(|e|e.to_string())?;
     std::fs::rename(temporary,output.join("fem_joint_native_receipt.json")).map_err(|e|e.to_string())
+}
+
+#[cfg(test)]
+mod anchor_classification_tests {
+    use super::*;
+    use crate::soft_joint_gpu::{FemEndpointGpu, FemJointGpu, PmxJointGpu, FEM_PDRD};
+
+    fn endpoint(id: u32) -> FemEndpointGpu {
+        FemEndpointGpu {
+            kind: FEM_PDRD, id, vertices: [0; 4], dm_inv: [0.; 9],
+            anchor_bary: [0.; 4], center_bary: [0.; 4],
+            rest_rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.], local_anchor: [0.; 3],
+        }
+    }
+    fn pmx_record(a: u32, b: u32) -> FemJointGpu {
+        let mut record: FemJointGpu = unsafe { std::mem::zeroed() };
+        record.a = endpoint(a);
+        record.b = endpoint(b);
+        record.pmx = PmxJointGpu { enabled: 1, ..Default::default() };
+        record
+    }
+
+    #[test]
+    fn classifies_root_free_root_root_and_free_free_pairs() {
+        let anchor: HashSet<u32> = [293u32, 7u32].into_iter().collect();
+        let rows = [pmx_record(293, 300), pmx_record(293, 7), pmx_record(1, 2)];
+        let refs: Vec<&FemJointGpu> = rows.iter().collect();
+        let counts = classify_pmx_anchors(&refs, &anchor);
+        assert_eq!(counts.anchored, 1, "one root-free PMX joint");
+        assert_eq!(counts.root_root, 1, "one root-root PMX joint");
+        assert_eq!(counts.free_free, 1, "one free-free PMX joint");
+    }
+
+    #[test]
+    fn empty_anchor_set_marks_everything_mobile() {
+        let anchor: HashSet<u32> = HashSet::new();
+        let rows = [pmx_record(293, 300), pmx_record(1, 2)];
+        let refs: Vec<&FemJointGpu> = rows.iter().collect();
+        let counts = classify_pmx_anchors(&refs, &anchor);
+        assert_eq!(counts.anchored, 0);
+        assert_eq!(counts.root_root, 0);
+        assert_eq!(counts.free_free, 2);
+    }
 }
 
 #[cfg(test)]

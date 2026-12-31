@@ -374,7 +374,7 @@ def _draw_native_status(layout, server_type, path) -> None:
     resolved = resolve_root(path)
     if resolved is None:
         exe = "ppf-cts-server.exe" if backend_type == "win_native" else "ppf-cts-server"
-        layout.label(text=f"{exe} not found", icon="ERROR")
+        layout.label(text=iface_("{exe} not found").format(exe=exe), icon="ERROR")
         return
     layout.label(text="Solver path valid", icon="CHECKMARK")
     if os.path.normpath(resolved) != os.path.normpath(path):
@@ -757,7 +757,7 @@ def _draw_install_prompt(layout, *, operator_idname, module_label) -> None:
 class MAIN_OT_ProjectNameFromFile(bpy.types.Operator):
     """Copy the .blend filename into the Project Name field"""
 
-    bl_idname = "main.project_name_from_file"
+    bl_idname = "s1_main.project_name_from_file"
     bl_label = "Use Filename"
 
     def execute(self, context):
@@ -776,7 +776,7 @@ class MAIN_PT_RemotePanel(Panel):
     """Backend Communicator panel: connection settings, server status, transfer, and statistics."""
 
     bl_label = "Backend Communicator"
-    bl_idname = "MAIN_PT_RemotePanel"
+    bl_idname = "S1_MAIN_PT_RemotePanel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = get_category_name()
@@ -826,20 +826,20 @@ class MAIN_PT_RemotePanel(Panel):
                 REMOTE_OT_OpenProfile.bl_idname, text="", icon="FILEBROWSER"
             )
             profile_row.operator(
-                "ssh.clear_profile", text="", icon="X"
+                "s1_ssh.clear_profile", text="", icon="X"
             )
             profile_row.operator(
-                "ssh.reload_profile", text="", icon="FILE_REFRESH"
+                "s1_ssh.reload_profile", text="", icon="FILE_REFRESH"
             )
             profile_row.operator(
-                "ssh.save_profile", text="", icon="FILE_TICK"
+                "s1_ssh.save_profile", text="", icon="FILE_TICK"
             )
         else:
             profile_row.operator(
                 REMOTE_OT_OpenProfile.bl_idname, text="Open Profile", icon="FILEBROWSER"
             )
             profile_row.operator(
-                "ssh.save_profile", text="", icon="FILE_TICK"
+                "s1_ssh.save_profile", text="", icon="FILE_TICK"
             )
 
         # Connection section (expandable)
@@ -918,7 +918,7 @@ class MAIN_PT_RemotePanel(Panel):
             row.enabled = not com.is_server_running() and not com.is_server_launching()
             row.prop(state, "project_name", text="Project Name")
             if bpy.data.filepath and state.project_name.strip() in ("", "unnamed"):
-                row.operator("main.project_name_from_file", text="", icon="COPYDOWN")
+                row.operator("s1_main.project_name_from_file", text="", icon="COPYDOWN")
             _draw_name_warning(box, state.project_name)
             if "DOCKER" in props.server_type:
                 box.prop(props, "docker_port")
@@ -1104,12 +1104,7 @@ class MAIN_PT_RemotePanel(Panel):
         # labeled bar from the moment of the click that flows straight into the
         # server's build/sim bar below.
         from ..core import encode_progress
-        if encode_progress.is_active():
-            done, total, label = encode_progress.snapshot()
-            factor = min(1.0, done / total) if total else 0.0
-            layout.progress(
-                factor=factor, type="BAR", text=label or "Preparing scene data...",
-            )
+        encode_progress.draw_progress_bar(layout, scope="transfer")
 
         response = com.response
         if com.info.status.in_progress() or is_running(response):
@@ -1150,7 +1145,7 @@ class MAIN_PT_RemotePanel(Panel):
                     # Remap remote frame index to Blender frame (0-based → 1-based)
                     if key == "frame":
                         value = remote_frame_to_blender(value)
-                    add_statistic_row(col, key, value)
+                    add_statistic_row(col, iface_(str(key)), value)
 
         scene_info = com.response.get("scene_info", {})
         if scene_info:
@@ -1177,7 +1172,7 @@ class MAIN_PT_RemotePanel(Panel):
                 col = info_box.column(align=True)
                 for key, value in scene_info.items():
                     row = col.row(align=True)
-                    row.label(text=key)
+                    row.label(text=iface_(str(key)))
                     row.label(text=str(value))
 
         if state.debug_mode:
@@ -1237,7 +1232,7 @@ class MAIN_PT_RemotePanel(Panel):
 
             col = box.column()
             col.label(text="UUID Migration", icon="FILE_REFRESH")
-            col.operator("debug.run_uuid_migration", icon="FILE_REFRESH")
+            col.operator("s1_debug.run_uuid_migration", icon="FILE_REFRESH")
             if state.uuid_migration_result:
                 col.label(text=state.uuid_migration_result, icon="INFO")
 
@@ -1268,18 +1263,18 @@ class MAIN_PT_RemotePanel(Panel):
             row = col.row(align=True)
             debug_running = get_reload_server_status()
             if debug_running:
-                row.operator("addon.stop_reload_server", text="Stop", icon="PAUSE")
+                row.operator("s1_addon.stop_reload_server", text="Stop", icon="PAUSE")
             else:
-                row.operator("addon.start_reload_server", text="Start", icon="PLAY")
+                row.operator("s1_addon.start_reload_server", text="Start", icon="PLAY")
             sub = row.row()
             sub.enabled = not debug_running
             sub.prop(state, "reload_port", text="Port")
             reload_row = col.row(align=True)
             reload_row.operator(
-                "addon.trigger_reload", text="Reload Add-on Now", icon="FILE_REFRESH"
+                "s1_addon.trigger_reload", text="Reload Add-on Now", icon="FILE_REFRESH"
             )
             reload_row.operator(
-                "addon.trigger_full_reload", text="Full Reload", icon="FILE_REFRESH"
+                "s1_addon.trigger_full_reload", text="Full Reload", icon="FILE_REFRESH"
             )
 
 
@@ -1358,4 +1353,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

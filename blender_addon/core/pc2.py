@@ -12,6 +12,7 @@ import stat
 import json
 import struct
 import tempfile
+import threading
 
 import numpy
 
@@ -29,9 +30,9 @@ FRAME_VERTEX_SIZE = 12  # 3 * sizeof(float32)
 # version(i) + n_verts(i) + start(f) + sampling(f) + n_frames(i).
 PC2_NVERTS_OFFSET = 16
 PC2_FRAMECOUNT_OFFSET = 28
-MODIFIER_NAME = "ContactSolverCache"
+MODIFIER_NAME = "SHOWER1ContactSolverCache"
 # The geometry-nodes modifier Convert To Particle Mesh gives a SAND body.
-PARTICLE_MESH_MODIFIER_NAME = "Particle Mesh"
+PARTICLE_MESH_MODIFIER_NAME = "SHOWER1 Particle Mesh"
 
 
 def display_only_modifier_names(obj, object_type) -> set:
@@ -104,14 +105,18 @@ def create_pc2_file(filepath, n_verts, start=0.0, sampling=1.0):
         f.write(struct.pack("<i", 0))
 
 
-def append_pc2_frame(filepath, positions, n_verts):
+def append_pc2_frame(filepath, positions, n_verts, *, sync: bool = True):
     """Append a single frame to an existing PC2 file and update the header.
 
-    Ordering is important: we write the frame data at EOF and fsync
-    before bumping the header's frame count.  If MESH_CACHE or another
-    reader observes the file mid-write, it sees either the old count
-    with the old data (stale but consistent) or the new count with the
-    new data on disk — never "new count, data missing".
+    Ordering is important: we write the frame data at EOF and (when *sync* is
+    True) fsync before bumping the header's frame count.  If MESH_CACHE or
+    another reader observes the file mid-write, it sees either the old count
+    with the old data (stale but consistent) or the new count with the new
+    data on disk — never "new count, data missing".
+
+    Batch callers may pass ``sync=False`` to skip per-frame ``os.fsync``
+    (``FlushFileBuffers`` on Windows) and flush once via
+    :func:`fsync_pc2_paths` when the batch finishes.
     """
     with open(filepath, "r+b") as f:
         f.seek(PC2_FRAMECOUNT_OFFSET)
@@ -120,18 +125,215 @@ def append_pc2_frame(filepath, positions, n_verts):
         f.seek(0, 2)
         f.write(numpy.asarray(positions, dtype="<f").tobytes())
         f.flush()
-        try:
-            os.fsync(f.fileno())
-        except (OSError, AttributeError):
-            pass
+        if sync:
+            try:
+                os.fsync(f.fileno())
+            except (OSError, AttributeError):
+                pass
         # Header update publishes the new frame to readers.
         f.seek(PC2_FRAMECOUNT_OFFSET)
         f.write(struct.pack("<i", frame_tot + 1))
         f.flush()
+        if sync:
+            try:
+                os.fsync(f.fileno())
+            except (OSError, AttributeError):
+                pass
+
+
+class _LivePC2Writer:
+    """One open, unbuffered append handle for live frame streaming.
+
+    ``frame_count`` and ``n_verts`` mirror the on-disk header so the hot path
+    does not re-open/re-read each PC2 header for every object every frame.
+    """
+    __slots__ = ("f", "n_verts", "frame_count", "path")
+
+    def __init__(self, f, n_verts, frame_count, path):
+        self.f = f
+        self.n_verts = int(n_verts)
+        self.frame_count = int(frame_count)
+        self.path = path
+
+
+_LIVE_PC2_WRITERS: dict = {}
+_LIVE_PC2_LOCK = threading.RLock()
+
+
+def close_live_pc2_writer(filepath) -> None:
+    # Join submitted background flushes before releasing a Windows handle.
+    from .client import wait_for_pc2_fsync
+    wait_for_pc2_fsync()
+    with _LIVE_PC2_LOCK:
+        w = _LIVE_PC2_WRITERS.pop(filepath, None)
+        if w is not None:
+            try:
+                if not w.f.closed:
+                    w.f.close()
+            except OSError:
+                pass
+
+
+def close_live_pc2_writers() -> None:
+    """Close every cached live PC2 handle (clear/save/unload boundaries)."""
+    for path in list(_LIVE_PC2_WRITERS):
+        close_live_pc2_writer(path)
+
+
+def _parse_pc2_header_unbuffered(f):
+    size = os.fstat(f.fileno()).st_size
+    f.seek(0)
+    header = f.read(PC2_HEADER_SIZE)
+    if len(header) != PC2_HEADER_SIZE:
+        return None
+    magic, version, n_verts, start, sampling, frames = struct.unpack("<12siiffi", header)
+    if (magic != PC2_HEADER or version != PC2_VERSION or n_verts < 1
+            or frames < 1 or not math.isfinite(start) or not math.isfinite(sampling)
+            or sampling <= 0):
+        return None
+    if size != PC2_HEADER_SIZE + frames * n_verts * FRAME_VERTEX_SIZE:
+        return None
+    return n_verts, frames
+
+
+def live_pc2_writer(filepath, n_verts):
+    """Return the cached live writer if valid for ``n_verts``, else ``None``.
+
+    Validation happens only when a handle is first opened.  Deleting/clearing
+    paths close the writer first, and Windows keeps the file undeletable while
+    the handle is open, so the cached header state cannot drift silently.
+    """
+    w = _LIVE_PC2_WRITERS.get(filepath)
+    if w is not None:
+        if not w.f.closed and w.n_verts == int(n_verts):
+            return w
+        close_live_pc2_writer(filepath)
+    try:
+        f = open(filepath, "r+b", buffering=0)
+    except OSError:
+        return None
+    try:
+        parsed = _parse_pc2_header_unbuffered(f)
+    except (OSError, struct.error):
+        parsed = None
+    if parsed is None or parsed[0] != int(n_verts):
+        try:
+            f.close()
+        except OSError:
+            pass
+        return None
+    w = _LivePC2Writer(f, parsed[0], parsed[1], filepath)
+    _LIVE_PC2_WRITERS[filepath] = w
+    return w
+
+
+def create_live_pc2_first_frame(filepath, positions, n_verts):
+    """Create and publish frame zero with one unbuffered writer handle.
+
+    A reader sees count 0 until the entire frame exists. On failure the
+    handle is closed and no live writer is registered.
+    """
+    count = int(n_verts)
+    data = numpy.asarray(positions, dtype="<f")
+    if data.shape != (count, 3):
+        raise ValueError("create_live_pc2_first_frame: position shape mismatch")
+    header = PC2_HEADER + struct.pack("<iiffi", PC2_VERSION, count, 0.0, 1.0, 0)
+    if len(header) != PC2_HEADER_SIZE:
+        raise RuntimeError("invalid PC2 header layout")
+    f = open(filepath, "w+b", buffering=0)
+    try:
+        def write_all(data):
+            remaining = memoryview(data).cast("B")
+            while remaining:
+                amount = f.write(remaining)
+                if not amount:
+                    raise OSError("PC2 write failed")
+                remaining = remaining[amount:]
+        write_all(header)
+        write_all(numpy.ascontiguousarray(data).tobytes())
+        f.seek(PC2_FRAMECOUNT_OFFSET)
+        write_all(struct.pack("<i", 1))
+        w = _LivePC2Writer(f, count, 1, filepath)
+        with _LIVE_PC2_LOCK:
+            if filepath in _LIVE_PC2_WRITERS:
+                raise RuntimeError("PC2 writer already exists")
+            _LIVE_PC2_WRITERS[filepath] = w
+        return w
+    except Exception:
+        f.close()
+        raise
+
+
+def register_live_pc2_writer(filepath, n_verts):
+    """(Re)open a live writer after create/gap-fill/other structural writes."""
+    close_live_pc2_writer(filepath)
+    return live_pc2_writer(filepath, n_verts)
+
+
+def live_append_pc2_frame(writer, positions, n_verts, *, sync: bool = False):
+    """Append one frame through an already-open writer (no open/flush churn)."""
+    if writer is None or writer.n_verts != int(n_verts):
+        raise ValueError("live_append_pc2_frame: writer/vertex count mismatch")
+    data = numpy.asarray(positions, dtype="<f")
+    if data.shape != (writer.n_verts, 3):
+        raise ValueError(
+            f"live_append_pc2_frame: positions shape {data.shape} != "
+            f"({writer.n_verts}, 3)"
+        )
+    payload = data.tobytes()
+    f = writer.f
+    offset = PC2_HEADER_SIZE + writer.frame_count * writer.n_verts * FRAME_VERTEX_SIZE
+    f.seek(offset)
+    f.write(payload)
+    # Publish the new count only after the complete payload is written.
+    f.seek(PC2_FRAMECOUNT_OFFSET)
+    f.write(struct.pack("<i", writer.frame_count + 1))
+    writer.frame_count += 1
+    if sync:
         try:
             os.fsync(f.fileno())
         except (OSError, AttributeError):
             pass
+    return writer.frame_count - 1
+
+
+def live_overwrite_pc2_frame(writer, frame_idx, positions, n_verts):
+    if writer is None or writer.n_verts != int(n_verts):
+        raise ValueError("live_overwrite_pc2_frame: writer/vertex count mismatch")
+    if frame_idx < 0 or frame_idx >= writer.frame_count:
+        raise ValueError("live_overwrite_pc2_frame: frame index out of range")
+    data = numpy.asarray(positions, dtype="<f")
+    if data.shape != (writer.n_verts, 3):
+        raise ValueError(
+            f"live_overwrite_pc2_frame: positions shape {data.shape} != "
+            f"({writer.n_verts}, 3)"
+        )
+    offset = PC2_HEADER_SIZE + frame_idx * writer.n_verts * FRAME_VERTEX_SIZE
+    writer.f.seek(offset)
+    writer.f.write(data.tobytes())
+    return frame_idx
+
+
+def fsync_pc2_paths(paths) -> None:
+    """Best-effort ``os.fsync`` once for each unique existing PC2 path."""
+    with _LIVE_PC2_LOCK:
+        seen = set()
+        for path in paths:
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            w = _LIVE_PC2_WRITERS.get(path)
+            if w is not None and not w.f.closed:
+                try:
+                    os.fsync(w.f.fileno())
+                except (OSError, AttributeError):
+                    pass
+                continue
+            try:
+                with open(path, "r+b") as f:
+                    os.fsync(f.fileno())
+            except (OSError, AttributeError):
+                pass
 
 
 def read_pc2_frame_count(filepath):
@@ -296,8 +498,8 @@ def get_pc2_dir():
     blend_path = bpy.data.filepath if bpy else ""
     if blend_path:
         basename = os.path.splitext(os.path.basename(blend_path))[0]
-        return os.path.join(os.path.dirname(blend_path), "data", basename)
-    return os.path.join(tempfile.gettempdir(), "data")
+        return os.path.join(os.path.dirname(blend_path), "shower1_data", basename)
+    return os.path.join(tempfile.gettempdir(), "shower1_data", f"pid_{os.getpid()}")
 
 
 def get_pc2_path(key):
@@ -308,7 +510,7 @@ def get_pc2_path(key):
     same sanitisation still produces the old filename so
     ``object_pc2_key`` can detect and migrate it.
     """
-    safe = key.replace(" ", "_").replace("/", "_")
+    safe = "".join("_" if c in ' \\/:*?"<>|' or ord(c) < 32 else c for c in key)
     return os.path.join(get_pc2_dir(), f"{safe}.pc2")
 
 
@@ -416,6 +618,11 @@ def _cache_insertion_index(obj) -> int:
     :func:`cache_placement_is_stale` calls this on every frame-pump tick,
     and a stack carrying no Geometry Nodes has no use for the answer.
     """
+    if obj.type == "CURVES":
+        # Every modifier on a Hair Curves object is a Geometry Nodes group,
+        # so the boundary is measured per modifier instead of read off types.
+        from .hair_curves import cache_insertion_index
+        return cache_insertion_index(obj)
     nodes_are_deformers = None
     pos = 0
     for m in obj.modifiers:
@@ -423,6 +630,9 @@ def _cache_insertion_index(obj) -> int:
             continue
         is_boundary = m.type in _GENERATIVE_MODIFIER_TYPES
         if is_boundary and m.type == "NODES":
+            from .vertex_order import _has_sort
+            if _has_sort(m):
+                return pos
             if nodes_are_deformers is None:
                 nodes_are_deformers = _stack_preserves_vertex_count(obj)
             is_boundary = not nodes_are_deformers
@@ -550,15 +760,31 @@ def remove_cache_visibility_keys(obj) -> int:
     return removed
 
 
-def needs_cache_visibility_keys(obj, frame_start) -> bool:
+def _timeline_frame_start(scene=None) -> int:
+    """Return ``scene.frame_start`` (defaulting to 1 if unavailable)."""
+    if scene is None and bpy is not None:
+        try:
+            scene = getattr(bpy.context, "scene", None)
+        except Exception:
+            scene = None
+    if scene is None:
+        return 1
+    try:
+        return int(scene.frame_start)
+    except (AttributeError, TypeError, ValueError):
+        return 1
+
+
+def needs_cache_visibility_keys(obj, frame_start, scene=None) -> bool:
     """True when *obj* is missing the visibility keys its Starting Frame needs.
 
     Lets the heal pass adopt a cache that was bound before this keying existed,
-    without waiting for a re-fetch. Callers must gate on ``frame_start > 1``:
-    at frame 1 there are no keys to look for, and this walks fcurves, which the
-    heal timer cannot afford to do per object per tick on a large scene.
+    without waiting for a re-fetch. Callers gate on ``frame_start`` exceeding
+    ``scene.frame_start``: when there is no lead-in there are no keys to look
+    for, and this walks fcurves, which the heal timer cannot afford to do per
+    object per tick on a large scene.
     """
-    if frame_start <= 1:
+    if frame_start <= _timeline_frame_start(scene):
         return False
     ad = getattr(obj, "animation_data", None)
     action = getattr(ad, "action", None) if ad else None
@@ -569,7 +795,7 @@ def needs_cache_visibility_keys(obj, frame_start) -> bool:
     return found != paths
 
 
-def sync_cache_visibility_keys(obj, frame_start) -> None:
+def sync_cache_visibility_keys(obj, frame_start, scene=None) -> None:
     """Keep the cache modifier switched off until the solve's first frame.
 
     MESH_CACHE clamps a cache index below zero to row 0 and its OVERWRITE
@@ -583,15 +809,15 @@ def sync_cache_visibility_keys(obj, frame_start) -> None:
     the solve onward. CONSTANT because this is a switch, not a blend: a default
     BEZIER handle would put fractional visibility on the frames in between.
 
-    A solve that starts at frame 1 has no lead-in to protect, so the keys are
-    removed and the modifier goes back to plain always-on. That also restores a
-    scene whose Starting Frame was moved back to 1.
+    A solve starting at or before ``scene.frame_start`` has no lead-in to
+    protect, so the keys are removed and the modifier goes back to plain
+    always-on.
     """
     removed = remove_cache_visibility_keys(obj)
     mod = obj.modifiers.get(MODIFIER_NAME)
     if mod is None:
         return
-    if frame_start <= 1:
+    if frame_start <= _timeline_frame_start(scene):
         # No lead-in. Leave the modifier visible; the removal above already
         # cleared any keys a higher Starting Frame had written.
         if removed:
@@ -672,7 +898,7 @@ def setup_mesh_cache_modifier(obj, pc2_path, frame_start=0.0,
         from .facade import communicator as _com
         sid = _com.session_id or ""
         if sid:
-            obj["_solver_session"] = sid
+            obj["_s1_solver_session"] = sid
     except Exception:
         pass
     return mod
@@ -778,7 +1004,7 @@ def has_mesh_cache(obj):
     key = object_pc2_key_readonly(obj)
     if not key:
         return False
-    if obj.type == "CURVE":
+    if obj.type in ("CURVE", "CURVES"):
         from .curve_output import PROPERTY, detached
         try:
             if detached(obj):
@@ -885,6 +1111,11 @@ def remove_orphan_solver_cache(obj) -> bool:
     if obj is None or obj.modifiers.get(MODIFIER_NAME) is None:
         return False
     remove_cache_visibility_keys(obj)
+    if obj.type == "CURVES":
+        # The copy inherited the playback attribute along with the modifier.
+        from .hair_curves import clear_playback
+        clear_playback(obj)
+        return True
     remove_mesh_cache_modifier(obj)
     return True
 
@@ -910,11 +1141,46 @@ def scene_has_solver_cache(scene=None) -> bool:
     Panel ``poll()`` methods call this on every UI redraw, so the modifier
     scan stays a C-level collection lookup per object and the assigned-UUID
     set is built lazily, only once a candidate modifier is actually found.
-    It recomputes every call, so it never goes stale the way a memoized
-    result can.
+    P5: a short result cache (scene/object-count/overlay-version/curve-cache
+    key, 0.15 s TTL) coalesces the several polls that run inside one panel
+    redraw without risking a stale answer after a solve/capture: every edit
+    path bumps the key or the TTL expires on the next redraw.
     """
     if scene is None:
         scene = bpy.context.scene
+    import time as _time
+    key = _solver_cache_poll_key(scene)
+    now = _time.monotonic()
+    cached = _SOLVER_CACHE_POLL_CACHE
+    if cached["key"] == key and (now - cached["ts"]) < _SOLVER_CACHE_POLL_TTL_S:
+        return cached["value"]
+    value = _scene_has_solver_cache_uncached(scene)
+    cached.update(key=key, ts=now, value=value)
+    return value
+
+
+_SOLVER_CACHE_POLL_CACHE: dict[str, object] = {"key": None, "ts": 0.0, "value": False}
+_SOLVER_CACHE_POLL_TTL_S = 0.15
+
+
+def _solver_cache_poll_key(scene):
+    state = None
+    try:
+        from ..models.groups import get_addon_data, has_addon_data
+        if has_addon_data(scene):
+            state = get_addon_data(scene).state
+    except Exception:
+        state = None
+    return (
+        scene.as_pointer(),
+        len(bpy.data.objects),
+        len(scene.objects),
+        int(getattr(state, "overlay_version", 0)) if state is not None else 0,
+        len(_curve_cache),
+    )
+
+
+def _scene_has_solver_cache_uncached(scene) -> bool:
     from .rigid_pose import has_bone_pose_cache
     if has_bone_pose_cache(scene):
         return True
@@ -961,6 +1227,7 @@ def scene_has_static_deform_cache(scene=None) -> bool:
 def remove_pc2_file(key):
     """Delete the PC2 file for the given UUID key if it exists."""
     path = get_pc2_path(key)
+    close_live_pc2_writer(path)
     if os.path.exists(path):
         os.remove(path)
     clear_gap_tracking(key)
@@ -973,6 +1240,18 @@ def _owned_mesh_output_path(obj, key, mod):
     if mod is not None and (mod.type != "MESH_CACHE" or mod.cache_format != "PC2"):
         return None
     reference = getattr(mod, "filepath", "") if mod is not None else ""
+    if mod is None:
+        # Default cache path is constructed from our own root; canonicalizing
+        # twice per proxy via slow Windows realpath made a Clear over 571
+        # proxies spend ~1 s on junction lookups alone.
+        path = os.path.normcase(os.path.abspath(get_pc2_path(key)))
+        root = os.path.normcase(os.path.abspath(get_pc2_dir()))
+        if os.path.basename(path) != os.path.basename(get_pc2_path(key)):
+            return None
+        try:
+            return path if os.path.commonpath((root, path)) == root else None
+        except ValueError:
+            return None
     path = bpy.path.abspath(reference) if reference else get_pc2_path(key)
     path = os.path.normcase(os.path.realpath(path))
     if os.path.basename(path) != os.path.basename(get_pc2_path(key)):
@@ -987,8 +1266,17 @@ def _owned_mesh_output_path(obj, key, mod):
     return None
 
 
-def _mesh_output_path_shared(path, owner, owned_modifier):
-    """Keep files referenced by any other mesh-cache modifier, even user ones."""
+def _mesh_output_path_shared(path, owner, owned_modifier, _index=None):
+    """Keep files referenced by any other mesh-cache modifier, even user ones.
+
+    When a reusable per-pass ownership ``_index`` is supplied, the shared
+    check answers against that O(1) mapping instead of rescanning every
+    Object/modifier. A ``None`` index keeps the legacy full scan for
+    callers that never built one.
+    """
+    if _index is not None:
+        from .cache_ownership_index import is_shared
+        return is_shared(_index, path, owner, owned_modifier)
     for other in bpy.data.objects:
         for mod in other.modifiers:
             if other == owner and mod == owned_modifier:
@@ -1029,15 +1317,15 @@ def mesh_output_matches_session(scene, obj, session_id, *, key=None, mod=None):
             or os.path.basename(bpy.path.abspath(reference)) != key + ".pc2"
             or key not in assigned_uuids_in_active_groups(scene)):
         return False
-    if not session_id or obj.get("_solver_session") != session_id:
+    if not session_id or obj.get("_s1_solver_session") != session_id:
         return False
     # Bone proxies additionally retain their exact author-side pointer/UUID proof.
-    if obj.get("ppf_bone_proxy_owned") or obj.get("ppf_bone_uuid"):
+    if obj.get("s1_bone_proxy_owned") or obj.get("s1_bone_uuid"):
         from ..models.bone_bindings import validate_proxy_owner
         bindings = [(arm, bone) for arm in scene.objects if arm.type == "ARMATURE"
                     for bone in arm.data.bones
-                    if bone.ppf_bone_physics.proxy == obj
-                    and bone.ppf_bone_physics.body_uuid == key]
+                    if bone.s1_bone_physics.proxy == obj
+                    and bone.s1_bone_physics.body_uuid == key]
         if len(bindings) != 1:
             return False
         try:
@@ -1059,7 +1347,7 @@ def _can_detach_external_mesh_output(obj, key, mod):
     )
 
 
-def _cache_cleanup_plan(obj, *, allow_unproven_mesh=False, _receipt=None):
+def _cache_cleanup_plan(obj, *, allow_unproven_mesh=False, _receipt=None, _index=None):
     """Read-only ownership plan; shared or proven external files are retained."""
     key = object_pc2_key_readonly(obj)
     if obj.type == 'MESH':
@@ -1072,8 +1360,8 @@ def _cache_cleanup_plan(obj, *, allow_unproven_mesh=False, _receipt=None):
                 # Default Clear leaves this unproven modifier and file intact.
                 return {'delete_path': None}
             raise ValueError(f"Mesh '{obj.name}' cache ownership cannot be proven; cleanup refused")
-        return {'delete_path': None if _mesh_output_path_shared(path, obj, modifier) else path}
-    if obj.type == 'CURVE':
+        return {'delete_path': None if _mesh_output_path_shared(path, obj, modifier, _index) else path}
+    if obj.type in ('CURVE', 'CURVES'):
         if not key or obj.library is not None:
             raise ValueError(f"Curve '{obj.name}' cache ownership cannot be proven; cleanup refused")
         from .curve_output import cleanup_path
@@ -1081,13 +1369,16 @@ def _cache_cleanup_plan(obj, *, allow_unproven_mesh=False, _receipt=None):
     return {'delete_path': None}
 
 
-def preflight_cache_cleanup(obj, *, allow_unproven_mesh=False):
+def preflight_cache_cleanup(obj, *, allow_unproven_mesh=False, _index=None):
     """Check known unlink refusals without changing files or Blender data.
 
     This is admission, not a guarantee against later filesystem races. Actual
     unlink still runs and propagates its real error during cleanup.
+
+    ``_index`` is the reusable per-pass ownership index; ``None`` keeps the
+    legacy full-scan behaviour for standalone callers.
     """
-    plan = _cache_cleanup_plan(obj, allow_unproven_mesh=allow_unproven_mesh)
+    plan = _cache_cleanup_plan(obj, allow_unproven_mesh=allow_unproven_mesh, _index=_index)
     path = plan['delete_path']
     if path is None:
         return plan
@@ -1107,6 +1398,7 @@ def preflight_cache_cleanup(obj, *, allow_unproven_mesh=False):
 
 def _unlink_cache_path(path, receipt=None):
     """Unlink first; report the exact irreversible boundary to a Bake caller."""
+    close_live_pc2_writer(path)
     try:
         before = os.stat(path)
     except FileNotFoundError:
@@ -1134,7 +1426,7 @@ def _unlink_cache_path(path, receipt=None):
     return True
 
 
-def cleanup_mesh_cache(obj, *, keep_baked_pose: bool = False, strict=False, _receipt=None):
+def cleanup_mesh_cache(obj, *, keep_baked_pose: bool = False, strict=False, _receipt=None, _index=None):
     """Remove modifier/cache and delete PC2 file for *obj*.
 
     For curves, restores rest-pose CVs (frame 0 from PC2) before deleting,
@@ -1143,13 +1435,16 @@ def cleanup_mesh_cache(obj, *, keep_baked_pose: bool = False, strict=False, _rec
     fcurves/positions and wants neither the rest-pose restore nor the
     bezier handle_type restore (AUTO handles would silently overwrite
     the baked handle positions).
+
+    ``_index`` is the reusable per-pass ownership index; ``None`` keeps the
+    legacy full-scan shared-reference check for standalone callers.
     """
     if _receipt is not None:
         _receipt.update(phase='preflight', disk_removed=False, input_preserved=True)
     if obj.type == "CURVE" and not keep_baked_pose:
         preflight_curve_handle_restore(obj)
     if strict:
-        _cache_cleanup_plan(obj, _receipt=_receipt)  # Ownership only; do not hide a late unlink error.
+        _cache_cleanup_plan(obj, _receipt=_receipt, _index=_index)  # Ownership only; do not hide a late unlink error.
     if obj.type == "MESH":
         # Capture the real modifier target before removing it. Save As may keep
         # a valid reference in the previous basename's data folder.
@@ -1166,11 +1461,12 @@ def cleanup_mesh_cache(obj, *, keep_baked_pose: bool = False, strict=False, _rec
                 remove_mesh_cache_modifier(obj)
                 clear_gap_tracking(key)
             return  # Unproven/user modifiers and external files stay intact.
-        shared = _mesh_output_path_shared(path, obj, mod)
-        if not shared:
-            # Preserve the reference on PermissionError so a later Clear can retry;
-            # let the existing operator error path report it, never fake success.
-            _unlink_cache_path(path, _receipt)
+        if os.path.exists(path):
+            shared = _mesh_output_path_shared(path, obj, mod, _index)
+            if not shared:
+                # Preserve the reference on PermissionError so a later Clear can retry;
+                # let the existing operator error path report it, never fake success.
+                _unlink_cache_path(path, _receipt)
         if _receipt is not None:
             _receipt['phase'] = 'detach'
         remove_cache_visibility_keys(obj)
@@ -1178,7 +1474,7 @@ def cleanup_mesh_cache(obj, *, keep_baked_pose: bool = False, strict=False, _rec
         clear_gap_tracking(key)
         return
     key = object_pc2_key_readonly(obj) if strict else object_pc2_key(obj)
-    if obj.type == "CURVE":
+    if obj.type in ("CURVE", "CURVES"):
         from .curve_output import cleanup_path
         path = cleanup_path(obj, _receipt)
         if path is not None:
@@ -1187,6 +1483,14 @@ def cleanup_mesh_cache(obj, *, keep_baked_pose: bool = False, strict=False, _rec
         _unlink_cache_path(get_pc2_path(key), _receipt)
     if _receipt is not None:
         _receipt['phase'] = 'detach'
+    if obj.type == "CURVES":
+        from .hair_curves import clear_playback
+        from .curve_output import mark_detached
+        clear_playback(obj)
+        unload_curve_cache(key)
+        mark_detached(obj)
+        clear_gap_tracking(key)
+        return
     # Before the modifier goes: these keys name it by data path, so they would
     # otherwise linger as broken channels on the object.
     remove_cache_visibility_keys(obj)
@@ -1252,6 +1556,67 @@ def load_curve_cache(key, *, filepath=None):
         _curve_last_frame = -1
 
 
+class _Pc2Frames:
+    """A PC2 file read one frame at a time, indexed like the array
+    :func:`_load_pc2_array` returns.
+
+    A Hair Curves solve is held this way. A groom of many strands times the
+    frames of a shot is larger than is reasonable to keep in memory, and
+    playback only ever needs the frame the timeline is on. The file is opened
+    for each read and closed again, so nothing holds it while a fetch appends
+    to it or a clear deletes it.
+    """
+
+    def __init__(self, filepath, n_frames, n_verts):
+        self._filepath = filepath
+        self.shape = (n_frames, n_verts, 3)
+        st = os.stat(filepath)
+        self._signature = (st.st_size, st.st_mtime_ns)
+
+    def identity(self):
+        # Full identity only on explicit save/cleanup. Do not re-read the
+        # growing animation for every fetched frame.
+        import hashlib
+        st = os.stat(self._filepath)
+        if self._signature != (st.st_size, st.st_mtime_ns):
+            raise ValueError("Hair output changed outside its loaded generation")
+        sha = hashlib.sha256()
+        for i in range(self.shape[0]):
+            arr = numpy.ascontiguousarray(self[i], dtype='<f')
+            if arr.shape != self.shape[1:] or not numpy.isfinite(arr).all():
+                raise ValueError("Invalid hair cache frame")
+            sha.update(memoryview(arr).cast('B'))
+        return {'shape': list(self.shape), 'payload': sha.hexdigest()}
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, frame_idx):
+        return read_pc2_frame(self._filepath, int(frame_idx), self.shape[1])
+
+
+def load_hair_cache(key, *, filepath=None):
+    """Register a Hair Curves object's PC2 file for playback (keyed by UUID).
+
+    Only the header is read; see :class:`_Pc2Frames`. Called again after
+    every appended frame so the frame count stays current.
+    """
+    global _curve_last_frame
+    path = filepath or get_pc2_path(key)
+    if not os.path.exists(path):
+        return
+    n_frames = read_pc2_frame_count(path)
+    n_verts = read_pc2_n_verts(path)
+    if n_frames < 1 or n_verts < 1:
+        return
+    _curve_cache[key] = _Pc2Frames(path, n_frames, n_verts)
+    from .curve_output import note_loaded
+    note_loaded(key, path)
+    # Same reason as in load_curve_cache: a frame applied earlier this tick
+    # against the shorter file must not suppress the corrected re-apply.
+    _curve_last_frame = -1
+
+
 def unload_curve_cache(key=None):
     """Remove one or all curves from the in-memory cache."""
     global _curve_last_frame
@@ -1286,7 +1651,7 @@ class CurveCacheValidationError(ValueError):
     """Malformed frame rejected before any curve/handle changes."""
 
 
-_CURVE_HANDLE_TYPES = "_ppf_curve_handle_types_v1"
+_CURVE_HANDLE_TYPES = "_s1_curve_handle_types_v1"
 _HANDLE_TYPES = {"FREE", "VECTOR", "ALIGNED", "AUTO", "AUTO_CLAMPED"}
 _curve_pending_author_types = {}
 
@@ -1452,7 +1817,7 @@ def _scene_curve_objects(scene):
     """Playback writes datablocks: refuse objects/data shared outside this owner."""
     from .utils import find_linked_duplicate_siblings
     for obj in scene.objects:
-        if obj.type != "CURVE":
+        if obj.type not in ("CURVE", "CURVES"):
             continue
         if len(obj.users_scene) > 1 or find_linked_duplicate_siblings(obj):
             _log_curve_handler_error(f"Curve '{obj.name}' playback refused: shared Scene or curve data")
@@ -1476,7 +1841,12 @@ def _ensure_curve_caches(scene=None):
             from .curve_output import resolve_read_path
             path = resolve_read_path(obj)
             if path and os.path.exists(path):
-                load_curve_cache(key, filepath=path)
+                if obj.type == "CURVES":
+                    from .hair_curves import setup_cache_modifier
+                    load_hair_cache(key, filepath=path)
+                    setup_cache_modifier(obj)
+                else:
+                    load_curve_cache(key, filepath=path)
         except (OSError, ValueError, struct.error) as exc:
             _log_curve_handler_error(f"Curve '{obj.name}' cache could not be loaded: {exc}")
             continue
@@ -1515,7 +1885,15 @@ def _apply_curves_at_current_frame(scene=None):
                     origin = curve_start_frame(obj, legacy_origin)
                     if origin is None:
                         legacy_origin = origin = legacy_curve_start_frame(scene)
-                    _apply_curve_cvs(obj, current - origin, key=key)
+                    if obj.type == "CURVES":
+                        from .hair_curves import apply_frame, point_count
+                        cache = _curve_cache[key]
+                        if cache.shape[1] != point_count(obj):
+                            raise CurveCacheValidationError(f"Hair '{obj.name}' point count changed")
+                        idx = min(max(current - origin, 0), len(cache)-1)
+                        apply_frame(obj, cache[idx])
+                    else:
+                        _apply_curve_cvs(obj, current - origin, key=key)
                 except CurveCacheValidationError as exc:
                     _log_curve_handler_error(str(exc))
                     continue  # One bad curve must not freeze valid siblings.
@@ -1559,6 +1937,9 @@ def refresh_curves_at_current_frame(scene=None):
 @bpy.app.handlers.persistent
 def curve_frame_change_handler(scene=None, *_args):
     """``frame_change_post`` handler for the Scene Blender actually evaluated."""
+    from .capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
+        return
     _apply_curves_at_current_frame(scene)
 
 
@@ -1600,49 +1981,37 @@ def _migrate_curve_caches_after_register():
 
 
 def ensure_curve_handler():
-    """Register frame_change_post handler for curve CV playback.
-
-    Detects stale handlers by __name__ (not identity) so a reloaded
-    module generation isn't double-added next to the old function
-    object from the previous generation.
-    """
+    """Register frame_change_post handler for curve CV playback with strict ownership isolation."""
     from .curve_output import prepare_curve_outputs_before_save
-    if not any(getattr(h, "__name__", "") == "prepare_curve_outputs_before_save"
-               for h in bpy.app.handlers.save_pre):
-        bpy.app.handlers.save_pre.append(prepare_curve_outputs_before_save)
+    from .handler_utils import is_own_handler, register_handler
+    register_handler(bpy.app.handlers.save_pre, prepare_curve_outputs_before_save)
     fc = bpy.app.handlers.frame_change_post
-    if not any(
-        getattr(h, "__name__", "") == "curve_frame_change_handler"
+    was_present = any(
+        is_own_handler(h) and getattr(h, "__name__", "") in ("curve_frame_change_handler", "_s1_curve_frame_change_handler")
         for h in fc
-    ):
-        fc.append(curve_frame_change_handler)
+    )
+    register_handler(fc, curve_frame_change_handler)
+    if not was_present:
         clear_pc2_caches_before_load()
         if not bpy.app.timers.is_registered(_migrate_curve_caches_after_register):
             bpy.app.timers.register(_migrate_curve_caches_after_register, first_interval=0.0)
-    pre = bpy.app.handlers.load_pre
-    if not any(getattr(h, "__name__", "") == "clear_pc2_caches_before_load" for h in pre):
-        pre.append(clear_pc2_caches_before_load)
-    lp = bpy.app.handlers.load_post
-    if not any(getattr(h, "__name__", "") == "migrate_curve_caches_on_load" for h in lp):
-        lp.append(migrate_curve_caches_on_load)
+    register_handler(bpy.app.handlers.load_pre, clear_pc2_caches_before_load)
+    from .client import clear_animation_caches
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        register_handler(handlers, clear_animation_caches)
+    register_handler(bpy.app.handlers.load_post, migrate_curve_caches_on_load)
 
 
 def remove_curve_handler():
-    """Unregister every handler named ``curve_frame_change_handler``
-    from ``frame_change_post``, regardless of module generation."""
-    fc = bpy.app.handlers.frame_change_post
-    for h in list(fc):
-        if getattr(h, "__name__", "") == "curve_frame_change_handler":
-            fc.remove(h)
-    for h in list(bpy.app.handlers.load_pre):
-        if getattr(h, "__name__", "") == "clear_pc2_caches_before_load":
-            bpy.app.handlers.load_pre.remove(h)
-    for h in list(bpy.app.handlers.load_post):
-        if getattr(h, "__name__", "") == "migrate_curve_caches_on_load":
-            bpy.app.handlers.load_post.remove(h)
-    for h in list(bpy.app.handlers.save_pre):
-        if getattr(h, "__name__", "") == "prepare_curve_outputs_before_save":
-            bpy.app.handlers.save_pre.remove(h)
+    """Unregister only this add-on's curve handlers without touching foreign add-ons."""
+    from .handler_utils import unregister_handler
+    unregister_handler(bpy.app.handlers.frame_change_post, curve_frame_change_handler)
+    unregister_handler(bpy.app.handlers.load_pre, clear_pc2_caches_before_load)
+    from .client import clear_animation_caches
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        unregister_handler(handlers, clear_animation_caches)
+    unregister_handler(bpy.app.handlers.load_post, migrate_curve_caches_on_load)
+    unregister_handler(bpy.app.handlers.save_pre, "prepare_curve_outputs_before_save")
     if bpy.app.timers.is_registered(_migrate_curve_caches_after_register):
         bpy.app.timers.unregister(_migrate_curve_caches_after_register)
     # Runs on addon reload (see __init__.py), giving a clean per-reload
@@ -1762,7 +2131,7 @@ def get_static_deform_cache(obj):
     return _static_deform_cache.get(key)
 
 
-_CAPTURE_OWNERS = 'ppf_deform_capture_owners_v1'
+_CAPTURE_OWNERS = 's1_deform_capture_owners_v1'
 _CAPTURE_SUFFIXES = (STATIC_DEFORM_SUFFIX, PIN_DEFORM_SUFFIX, PIN_DEFORM_V2_SUFFIX)
 
 
@@ -1919,6 +2288,7 @@ def _clear_capture_keys(keys, scene=None, *, include_missing=False):
         path = get_pc2_path(key)
         existed = (os.path.exists(path) or key in _static_deform_cache or key in _pin_anim_cache
                    or key in bound or key in records or os.path.exists(path + provenance.PROOF_SUFFIX))
+        close_live_pc2_writer(path)
         try:
             if os.path.exists(path):
                 os.remove(path)
@@ -2026,7 +2396,7 @@ def _safe_vg_for_key(vg_name: str) -> str:
     return 'vg2-' + vg_name.encode('utf-8').hex()
 
 
-_PIN_LEGACY_SUPPRESS = 'ppf_legacy_pin_suppress_v1'
+_PIN_LEGACY_SUPPRESS = 's1_legacy_pin_suppress_v1'
 
 
 def _legacy_pin_suppressed(scene):
@@ -2201,10 +2571,10 @@ def prepare_mesh_cache_save(filepath, *_args):
     first_save = not previous
     previous_dir = os.path.dirname(previous)
     next_dir = os.path.dirname(filepath)
-    target = os.path.join(next_dir, "data", os.path.splitext(os.path.basename(filepath))[0])
+    target = os.path.join(next_dir, "shower1_data", os.path.splitext(os.path.basename(filepath))[0])
     same_directory = os.path.normcase(previous_dir) == os.path.normcase(next_dir)
-    source_data = os.path.normcase(os.path.realpath(os.path.join(
-        tempfile.gettempdir() if first_save else previous_dir, "data")))
+    source_data = os.path.normcase(os.path.realpath(
+        get_pc2_dir() if first_save else os.path.join(previous_dir, "shower1_data")))
     recovery_objects = {
         row["obj"].as_pointer()
         for scene in bpy.data.scenes

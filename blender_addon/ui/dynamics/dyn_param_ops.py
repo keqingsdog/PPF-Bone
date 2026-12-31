@@ -28,7 +28,7 @@ DYN_PARAM_ITEMS = [
 class SCENE_OT_AddDynParam(Operator):
     """Add a dynamic scene parameter"""
 
-    bl_idname = "scene.add_dyn_param"
+    bl_idname = "s1_scene.add_dyn_param"
     bl_label = "Add Dynamic Parameter"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -55,7 +55,7 @@ class SCENE_OT_AddDynParam(Operator):
 class SCENE_OT_RemoveDynParam(Operator):
     """Remove the selected dynamic scene parameter"""
 
-    bl_idname = "scene.remove_dyn_param"
+    bl_idname = "s1_scene.remove_dyn_param"
     bl_label = "Remove Dynamic Parameter"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -74,7 +74,7 @@ class SCENE_OT_RemoveDynParam(Operator):
 class SCENE_OT_AddDynParamKeyframe(Operator):
     """Add a keyframe to the selected dynamic parameter at the current frame"""
 
-    bl_idname = "scene.add_dyn_param_keyframe"
+    bl_idname = "s1_scene.add_dyn_param_keyframe"
     bl_label = "Add Keyframe"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -115,7 +115,7 @@ class SCENE_OT_AddDynParamKeyframe(Operator):
 class SCENE_OT_RemoveDynParamKeyframe(Operator):
     """Remove the selected keyframe (cannot remove the initial keyframe)"""
 
-    bl_idname = "scene.remove_dyn_param_keyframe"
+    bl_idname = "s1_scene.remove_dyn_param_keyframe"
     bl_label = "Remove Keyframe"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -153,4 +153,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -43,42 +43,86 @@ ISECT_HD inline T dot3(SM_THREAD const T *a, SM_THREAD const T *b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-// True if `p` lies inside the triangle `(0, d1, d2)`. 2x2 Gram (Cramer)
-// solve; degenerate (zero-area) triangles return false.
+// True if `p` lies inside the triangle `(0, d1, d2)`.  The test is the three
+// oriented edge-area signs in the coordinate plane most square-on to the
+// triangle.  Unlike a 2x2 Gram normal-equation solve, this never forms
+// `|d1|^2 |d2|^2 - (d1.d2)^2`: for a needle-thin triangle that determinant is
+// O(sin(theta)^2) from O(1) terms, which loses a factor of sin(theta) twice.
+// Projecting onto the dominant normal axis and testing each edge directly
+// keeps the conditioning linear and treats the three cyclic vertex orders
+// symmetrically.  Degenerate (zero-area) triangles return false.
 template <class T>
 ISECT_HD inline bool
 point_triangle_inside(SM_THREAD const T *p, SM_THREAD const T *d1,
                       SM_THREAD const T *d2) {
-    T a00 = dot3(d1, d1);
-    T a01 = dot3(d1, d2);
-    T a11 = dot3(d2, d2);
-    T b0 = dot3(d1, p);
-    T b1 = dot3(d2, p);
-    T det = a00 * a11 - a01 * a01;
-    if (det == T(0)) {
+    const T n0 = d1[1] * d2[2] - d1[2] * d2[1];
+    const T n1 = d1[2] * d2[0] - d1[0] * d2[2];
+    const T n2 = d1[0] * d2[1] - d1[1] * d2[0];
+    const T a0 = n0 < T(0) ? -n0 : n0;
+    const T a1 = n1 < T(0) ? -n1 : n1;
+    const T a2 = n2 < T(0) ? -n2 : n2;
+    if (!(a0 >= T(0)) || !(a1 >= T(0)) || !(a2 >= T(0))) {
         return false;
     }
-    T w0 = SM_DIV(a11 * b0 - a01 * b1, det);
-    T w1 = SM_DIV(a00 * b1 - a01 * b0, det);
-    T w2 = T(1) - w0 - w1;
-    T wmin = w0 < w1 ? w0 : w1;
-    wmin = wmin < w2 ? wmin : w2;
-    T wmax = w0 > w1 ? w0 : w1;
-    wmax = wmax > w2 ? wmax : w2;
-    return wmin >= T(0) && wmax <= T(1);
+    T nk;
+    T pi, pj;
+    T d1i, d1j;
+    T d2i, d2j;
+    if (a0 >= a1 && a0 >= a2) {
+        nk = n0;
+        pi = p[1];  pj = p[2];
+        d1i = d1[1]; d1j = d1[2];
+        d2i = d2[1]; d2j = d2[2];
+    } else if (a1 >= a2) {
+        nk = n1;
+        pi = p[2];  pj = p[0];
+        d1i = d1[2]; d1j = d1[0];
+        d2i = d2[2]; d2j = d2[0];
+    } else {
+        nk = n2;
+        pi = p[0];  pj = p[1];
+        d1i = d1[0]; d1j = d1[1];
+        d2i = d2[0]; d2j = d2[1];
+    }
+    // Zero-area and NaN normals are not a usable triangle.
+    if (!(nk > T(0)) && !(nk < T(0))) {
+        return false;
+    }
+    // Edge v0->v1, tested at p.
+    const T c0 = d1i * pj - d1j * pi;
+    // Edge v1->v2, tested at p - v1.
+    const T c1 = (d2i - d1i) * (pj - d1j) - (d2j - d1j) * (pi - d1i);
+    // Edge v2->v0, tested at p - v2.
+    const T c2 = d2j * (pi - d2i) - d2i * (pj - d2j);
+    if (nk > T(0)) {
+        return c0 >= T(0) && c1 >= T(0) && c2 >= T(0);
+    }
+    return c0 <= T(0) && c1 <= T(0) && c2 <= T(0);
 }
 
-// True iff segment `(e0, e1)` strictly crosses triangle `(v0, v1, v2)`.
-// Coplanar / touching cases return false; those are handled by the
-// coplanar-overlap fallback in the host build-check.
+// Core predicate without the float-only confirmation step.  Kept separate so
+// the double confirmation can call it without recursing back into the wrapper.
 template <class T>
-ISECT_HD inline bool edge_triangle_intersect(
+ISECT_HD inline bool edge_triangle_intersect_impl(
     SM_THREAD const T *e0, SM_THREAD const T *e1, SM_THREAD const T *v0,
     SM_THREAD const T *v1, SM_THREAD const T *v2) {
     T d1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
     T d2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
     T a0[3] = {e0[0] - v0[0], e0[1] - v0[1], e0[2] - v0[2]};
     T a1[3] = {e1[0] - v0[0], e1[1] - v0[1], e1[2] - v0[2]};
+    // Strict 3-axis AABB separation.  No tolerance: `<` / `>` only, so an
+    // interval that merely touches continues into the exact predicate below.
+    for (int k = 0; k < 3; ++k) {
+        T tri_lo = d1[k] < d2[k] ? d1[k] : d2[k];
+        tri_lo = tri_lo < T(0) ? tri_lo : T(0);
+        T tri_hi = d1[k] > d2[k] ? d1[k] : d2[k];
+        tri_hi = tri_hi > T(0) ? tri_hi : T(0);
+        const T edge_lo = a0[k] < a1[k] ? a0[k] : a1[k];
+        const T edge_hi = a0[k] > a1[k] ? a0[k] : a1[k];
+        if (edge_hi < tri_lo || edge_lo > tri_hi) {
+            return false;
+        }
+    }
     T n[3] = {d1[1] * d2[2] - d1[2] * d2[1], d1[2] * d2[0] - d1[0] * d2[2],
               d1[0] * d2[1] - d1[1] * d2[0]};
     T s1 = dot3(a0, n);
@@ -120,6 +164,53 @@ ISECT_HD inline bool edge_triangle_intersect(
         return point_triangle_inside(r, d1, d2);
     }
     return false;
+}
+
+// Float-only final confirmation.  The hot path calls this ONLY after the float
+// predicate has already returned true, so an intersection-free frame pays
+// nothing.  Metal has no double type and keeps the float verdict.  The CUDA
+// device pass is also float-only: build.rs's device FP64 guard rejects any
+// double instruction in the GPU image, and the projected test above already
+// removes the squared-conditioning misreport in float.  The CPU host build
+// keeps the double transcription as a final cross-check.
+template <class T>
+ISECT_HD inline bool edge_triangle_intersect_confirm(
+    SM_THREAD const T *, SM_THREAD const T *, SM_THREAD const T *,
+    SM_THREAD const T *, SM_THREAD const T *) {
+    return true;
+}
+
+#if !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
+template <>
+ISECT_HD inline bool edge_triangle_intersect_confirm<float>(
+    SM_THREAD const float *e0, SM_THREAD const float *e1,
+    SM_THREAD const float *v0, SM_THREAD const float *v1,
+    SM_THREAD const float *v2) {
+    double E0[3] = {static_cast<double>(e0[0]), static_cast<double>(e0[1]),
+                    static_cast<double>(e0[2])};
+    double E1[3] = {static_cast<double>(e1[0]), static_cast<double>(e1[1]),
+                    static_cast<double>(e1[2])};
+    double V0[3] = {static_cast<double>(v0[0]), static_cast<double>(v0[1]),
+                    static_cast<double>(v0[2])};
+    double V1[3] = {static_cast<double>(v1[0]), static_cast<double>(v1[1]),
+                    static_cast<double>(v1[2])};
+    double V2[3] = {static_cast<double>(v2[0]), static_cast<double>(v2[1]),
+                    static_cast<double>(v2[2])};
+    return edge_triangle_intersect_impl<double>(E0, E1, V0, V1, V2);
+}
+#endif
+
+// True iff segment `(e0, e1)` strictly crosses triangle `(v0, v1, v2)`.
+// Coplanar / touching cases return false; those are handled by the
+// coplanar-overlap fallback in the host build-check.
+template <class T>
+ISECT_HD inline bool edge_triangle_intersect(
+    SM_THREAD const T *e0, SM_THREAD const T *e1, SM_THREAD const T *v0,
+    SM_THREAD const T *v1, SM_THREAD const T *v2) {
+    if (!edge_triangle_intersect_impl<T>(e0, e1, v0, v1, v2)) {
+        return false;
+    }
+    return edge_triangle_intersect_confirm<T>(e0, e1, v0, v1, v2);
 }
 
 } // namespace isect

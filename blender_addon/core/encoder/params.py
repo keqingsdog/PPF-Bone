@@ -40,7 +40,12 @@ from .dyn import _encode_dyn_params, _encode_invisible_colliders
 from .scene_anim import encode_scene_param_anim
 from .param_anim import encode_param_anim
 from .material_maps import encode_material_maps
-from .mesh import compute_group_bounding_box_diagonal, evaluate_at_start_frame
+from .mesh import (
+    compute_group_bounding_box_diagonal, compute_object_bounding_box_diagonal,
+    evaluate_at_start_frame, use_object_contact_lengths,
+)
+
+_OBJECT_CONTACT_FIELD = "contact-lengths-by-object-v1"
 from .pin import _encode_pin_config
 
 
@@ -433,8 +438,8 @@ def _encode_intersection_allowance(group, spec, object_uuids):
     }
 
 
-def group_contact_lengths(group, scale: float = 1.0, *, projected_proxy=None) -> tuple[float, float]:
-    """``(contact gap, contact offset)`` of ``group``, times ``scale``.
+def group_contact_lengths(group, scale: float = 1.0, *, projected_proxy=None, obj=None) -> tuple[float, float]:
+    """Resolve contact gap and offset for the group or supplied member, times scale.
 
     The one resolver for these two lengths: the encoder asks with the world
     scaling (the solver shrinks the mesh by it on ingest, so every branch here
@@ -451,7 +456,13 @@ def group_contact_lengths(group, scale: float = 1.0, *, projected_proxy=None) ->
 
         return group.contact_gap * scale, sand_seeded_radius(group) * scale
     if group.use_group_bounding_box_diagonal:
-        bbox_diagonal = compute_group_bounding_box_diagonal(group, projected_proxy=projected_proxy) * scale
+        if use_object_contact_lengths(group):
+            if obj is None:
+                raise ValueError(f"Group '{group.name}' requires an object to resolve contact lengths")
+            diagonal = compute_object_bounding_box_diagonal(obj, projected_proxy=projected_proxy)
+        else:
+            diagonal = compute_group_bounding_box_diagonal(group, projected_proxy=projected_proxy)
+        bbox_diagonal = diagonal * scale
         return (bbox_diagonal * group.contact_gap_rat,
                 bbox_diagonal * group.contact_offset_rat)
     return group.contact_gap * scale, group.contact_offset * scale
@@ -464,8 +475,12 @@ def _encode_group_params(context, groups, state, fps, start_frame):
     projected_proxy = projection_lookup(context.scene)
     group_params = []
     for group in groups:
+        per_object_contact = use_object_contact_lengths(group)
+        contact_objects = {}
         for assigned in group.assigned_objects:
-            resolve_assigned(assigned)
+            obj = resolve_assigned(assigned)
+            if per_object_contact and assigned.included:
+                contact_objects[assigned.uuid] = obj
         for assigned in group.assigned_objects:
             if assigned.included and not assigned.uuid:
                 raise RuntimeError(
@@ -731,9 +746,23 @@ def _encode_group_params(context, groups, state, fps, start_frame):
 
         # World-space lengths, scaled like the geometry: the solver shrinks
         # the mesh by world_scaling on ingest (and collider thickness with it).
-        contact_gap_value, contact_offset_value = group_contact_lengths(
-            group, state.world_scaling, projected_proxy=projected_proxy,
-        )
+        if per_object_contact:
+            diagonal_by_uuid = {}
+            for uid, name in zip(object_uuids, objects):
+                obj = contact_objects[uid]
+                if obj is None:
+                    raise ValueError(f"Group '{group.name}' cannot resolve its contact object '{name}'")
+                diagonal_by_uuid[uid] = (
+                    compute_object_bounding_box_diagonal(obj, projected_proxy=projected_proxy)
+                    * state.world_scaling
+                )
+            contact_values = {_OBJECT_CONTACT_FIELD: {
+                "version": 1, "diagonal_by_uuid": diagonal_by_uuid,
+                "gap_ratio": float(group.contact_gap_rat), "offset_ratio": float(group.contact_offset_rat),
+            }}
+        else:
+            gap, offset = group_contact_lengths(group, state.world_scaling, projected_proxy=projected_proxy)
+            contact_values = {"contact-gap": np.float32(gap), "contact-offset": np.float32(offset)}
 
         # A tracked captured deformation streams the rest shape every frame and
         # plasticity creeps it every step, so a group cannot carry both:
@@ -762,8 +791,7 @@ def _encode_group_params(context, groups, state, fps, start_frame):
             "stitch-stiffness": np.float32(group.stitch_stiffness),
             "deformation-damping": np.float32(group.deformation_damping),
             "bending-damping": np.float32(group.bending_damping),
-            "contact-gap": np.float32(contact_gap_value),
-            "contact-offset": np.float32(contact_offset_value),
+            **contact_values,
             "bend": np.float32(group.bend),
             # Directional bending stiffnesses added on top of `bend`. Both
             # default to 0.0, which adds nothing, so a group that leaves them
@@ -993,7 +1021,7 @@ def _encode_group_params(context, groups, state, fps, start_frame):
         obj_type = group.object_type
         del_keys = []
         for key in params:
-            if key not in active_entries.get(obj_type, []):
+            if key != _OBJECT_CONTACT_FIELD and key not in active_entries.get(obj_type, []):
                 del_keys.append(key)
         for key in del_keys:
             del params[key]
@@ -1102,7 +1130,7 @@ def sand_scene_radius_conflict(scene, groups=None):
     return rows if len({float(np.float32(radius)) for _name, radius in rows}) > 1 else None
 
 
-def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
+def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None, chunked=False):
     """Assemble the parameter dict that ``encode_param`` serializes.
 
     Factored out so ``compute_param_hash`` and ``encode_param_with_hash``
@@ -1113,11 +1141,21 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
     """
     from ..pin_reference import validate_export_pin_references
     validate_export_pin_references(context)
+    if chunked:
+        yield ("Checking parameter references...", 0, 1)
     scene = context.scene
     state = get_addon_data(scene).state
     groups = list(iter_export_groups(scene))
-    from ..capture_provenance import validate_static_param_inputs
-    validate_static_param_inputs(scene, groups)
+    if chunked:
+        yield ("Checking parameter groups...", 0, 1)
+    if chunked:
+        from ..capture_provenance import validate_static_param_inputs_steps
+        yield from validate_static_param_inputs_steps(scene, groups, chunked=True)
+    else:
+        from ..capture_provenance import validate_static_param_inputs
+        validate_static_param_inputs(scene, groups)
+    if chunked:
+        yield ("Checking static parameter inputs...", 0, 1)
     sand_conflict = sand_scene_radius_conflict(scene, groups)
     if sand_conflict is not None:
         listed = ", ".join(f"'{name}'={radius:g} m" for name, radius in sand_conflict)
@@ -1132,6 +1170,8 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
     # before anything is read. That is also what makes every setting below a
     # value that cannot move with the playhead unless it is sampled.
     refuse_unsampled_curves(scene)
+    if chunked:
+        yield ("Reading scene parameters...", 0, 1)
 
     # Evaluate the whole param tree at the starting frame, matching the data
     # encoder (_build_obj_data). EVERYTHING the payload reads belongs inside
@@ -1160,8 +1200,14 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
             f"the param encode is evaluating frame {scene.frame_current}, "
             f"but the starting frame resolves to {start_frame}"
         )
+        if chunked:
+            yield ("Collecting scene parameters...", 0, 1)
         scene_params = _encode_scene_params(context, state, fps)
+        if chunked:
+            yield ("Collecting group parameters...", 0, 1)
         group_params = _encode_group_params(context, groups, state, fps, start_frame)
+        if chunked:
+            yield ("Group parameters collected", 1, 1)
         mixed = {}
         if any(group.object_type == "MIXED" for group in groups):
             from ...mixed_mesh.scene_transport import encode_materials
@@ -1170,20 +1216,33 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
 
         from . import captured_pdrd_motion, pdrd_animation, pdrd_reference
         from .bones import (finish_transport_bones, has_sampled_bone_motion, prepare_transport_bones,
+                            prepare_transport_bones_steps,
                             sample_prepared_bones_steps, sample_transport_bone_frame)
         cone_restoring_joint_ids = set()
         mmd_automatic_channels = []
         options = dict(cone_restoring_joint_ids=cone_restoring_joint_ids,
                        mmd_automatic_channels=mmd_automatic_channels)
         shared_reference_frames = pdrd_reference.has_reference_inputs(groups)
-        bone_plan = prepare_transport_bones(context, state, fps, start_frame, **options) if shared_reference_frames else None
+        if shared_reference_frames:
+            if chunked:
+                bone_plan = yield from prepare_transport_bones_steps(
+                    context, state, fps, start_frame, chunked=True, **options)
+            else:
+                from ...models.bone_bindings import bone_frame_cache
+                with bone_frame_cache():
+                    bone_plan = yield from prepare_transport_bones_steps(
+                        context, state, fps, start_frame, chunked=False, **options)
+        else:
+            bone_plan = None
         bone_data = bone_motion.consume(context, state, bone_plan) if shared_reference_frames and bone_motion else None
         sample_bone_frame = None
         if shared_reference_frames and bone_data is None and bone_plan is not None:
             _, _, scales, anchors, roots = bone_plan
             if has_sampled_bone_motion(anchors, roots):
                 def sample_bone_frame(frame):
-                    context.view_layer.update()
+                    from .sampling_scope import needs_view_layer_update
+                    if needs_view_layer_update():
+                        context.view_layer.update()
                     sample_transport_bone_frame(scales, anchors.values(), roots, frame - start_frame, fps, frame)
         cached_drives = captured_pdrd_motion.materialize(context, groups)
         if cached_drives is not None:
@@ -1205,23 +1264,35 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         ordered_pair_ids = []
         cross_stitch = _encode_cross_stitch(context, groups, ordered_pair_ids)
         if not shared_reference_frames:
-            bone_plan = prepare_transport_bones(context, state, fps, start_frame, **options)
+            if chunked:
+                bone_plan = yield from prepare_transport_bones_steps(
+                    context, state, fps, start_frame, chunked=True, **options)
+            else:
+                from ...models.bone_bindings import bone_frame_cache
+                with bone_frame_cache():
+                    bone_plan = yield from prepare_transport_bones_steps(
+                        context, state, fps, start_frame, chunked=False, **options)
             if bone_motion is not None:
                 bone_data = bone_motion.consume(context, state, bone_plan)
+            if chunked:
+                yield ("Bone plan prepared", 1, 1)
         if bone_data is None and bone_plan is not None:
             if sample_bone_frame is not None:
                 bone_data = finish_transport_bones(bone_plan)
             else:
-                bone_data = yield from sample_prepared_bones_steps(context, state, fps, start_frame, bone_plan)
+                bone_data = yield from sample_prepared_bones_steps(
+                    context, state, fps, start_frame, bone_plan, chunked=chunked)
+            if chunked:
+                yield ("Bone motion sampled", 1, 1)
             record = getattr(bone_motion, "record", None)
             if record is not None:
                 record(bone_data)
         joint_curve_owners = _active_restoring_joint_owners(bone_data)
-        multipliers = {bone.ppf_bone_physics.joint_uuid: float(bone.ppf_bone_physics.angular_restoring_multiplier)
+        multipliers = {bone.s1_bone_physics.joint_uuid: float(bone.s1_bone_physics.angular_restoring_multiplier)
                        for arm in scene.objects if arm.type == 'ARMATURE'
                        for bone in arm.data.bones
-                       if bone.ppf_bone_physics.enabled and bone.ppf_bone_physics.joint_control_mode == 'NATIVE'
-                       and bone.ppf_bone_physics.joint_uuid in joint_curve_owners}
+                       if bone.s1_bone_physics.enabled and bone.s1_bone_physics.joint_control_mode == 'NATIVE'
+                       and bone.s1_bone_physics.joint_uuid in joint_curve_owners}
         from ...models.restoring_curves import export_scene
         backup_count = len(pre_mmd_default) if pre_mmd_default is not None else 0
         restoring_curves = export_scene(
@@ -1229,10 +1300,10 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
             active_joint_ids=joint_curve_owners,
             cone_restoring_joint_ids=cone_restoring_joint_ids,
             mmd_automatic_channels=mmd_automatic_channels,
-            mmd_v2_joints={bone.ppf_bone_physics.joint_uuid
+            mmd_v2_joints={bone.s1_bone_physics.joint_uuid
                            for arm in scene.objects if arm.type == 'ARMATURE'
                            for bone in arm.data.bones
-                           if bone.ppf_bone_physics.mmd_auto_epoch == 'MMD_AUTO_V2'},
+                           if bone.s1_bone_physics.mmd_auto_epoch == 'MMD_AUTO_V2'},
             pre_mmd_default=pre_mmd_default,
         )
         from ...models.restoring_curves import scale_angular_export
@@ -1257,14 +1328,24 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         spatial, map_schedules = encode_material_maps(
             context, groups, fps, start_frame
         )
+        contact_scale_witnesses = {
+            group.uuid: max(settings[_OBJECT_CONTACT_FIELD]["diagonal_by_uuid"].values(), default=1.0)
+            for group, (settings, _, _) in zip(groups, group_params)
+            if _OBJECT_CONTACT_FIELD in settings
+        }
         anim_times, anim_by_group = encode_param_anim(
-            state, groups, fps, start_frame, int(state.frame_count), map_schedules
+            state, groups, fps, start_frame, int(state.frame_count), map_schedules,
+            contact_scale_witnesses=contact_scale_witnesses,
         )
         if mixed:
             from ...mixed_mesh.slot_weights import merge_times
             anim_times, anim_by_group = merge_times(mixed, anim_times, anim_by_group)
         ic = _encode_invisible_colliders(state, fps, start_frame)
         force_field = _encode_force_field(
+            context, groups, state, start_frame, int(state.frame_count), fps
+        )
+        from .fluid_sim import encode_fluid_sim
+        fluid_sim_data = encode_fluid_sim(
             context, groups, state, start_frame, int(state.frame_count), fps
         )
         from ...models.bone_collision import collect_collision_filters
@@ -1300,6 +1381,8 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         result["dyn_param"] = dyn_param
     if force_field is not None:
         result["force_field"] = force_field
+    if fluid_sim_data is not None:
+        result["fluid_sim"] = fluid_sim_data
 
     if anim_times:
         result["param_anim_times"] = anim_times
@@ -1313,6 +1396,13 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         )
         for group, (params_dict, _objects, _uuids) in zip(groups, group_params):
             series = anim_by_group.get(group.uuid)
+            if series and _OBJECT_CONTACT_FIELD in params_dict:
+                series = dict(series)
+                contact_ratio_series = {
+                    key: series.pop(key) for key in ("contact-gap", "contact-offset") if key in series
+                }
+                if contact_ratio_series:
+                    params_dict[_OBJECT_CONTACT_FIELD]["ratio_schedules"] = contact_ratio_series
             if series:
                 params_dict["param-anim"] = series
     # Spatial material maps, attached to their group the same way the animated
@@ -1334,6 +1424,9 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         result["blender_bones_v1"] = bone_data
     if restoring_curves is not None:
         result["restoring_curves_v1"] = restoring_curves
+    if getattr(state, "allow_local_penetration", False):
+        from ..escape_capability import author_options
+        result["ppf_escape_v1"] = author_options(state, bone_data, groups)
     return result
 
 
@@ -1342,13 +1435,180 @@ def _build_param_dict(context, **options):
     return finish_encode_steps(_build_param_dict_steps(context, **options))
 
 
+_UPLOADED_PARAM_SECTIONS = []
+_UPLOADED_PARAM_SECTION_LIMIT = 4
+_PARAM_SECTION_LABELS = {
+    "scene": "场景参数",
+    "source_playback_origin": "起始播放帧",
+    "time_scale": "时间缩放",
+    "group": "物体组/材质密度",
+    "pin_config": "固定配置",
+    "collision_filter_v1": "碰撞组",
+    "invisible_colliders": "隐藏碰撞体",
+    "mixed_mesh_v1": "混合网格",
+    "blender_bones_v1": "骨骼运动/绑定",
+    "restoring_curves_v1": "恢复曲线",
+    "ppf_escape_v1": "允许局部穿透（脱困）",
+    "fluid_sim": "流体模拟器",
+}
+
+
+def _param_section_label(key):
+    if key in _PARAM_SECTION_LABELS:
+        return _PARAM_SECTION_LABELS[key]
+    base = str(key)
+    if "force" in base:
+        return "物体外力"
+    if "animation" in base or "channel" in base:
+        return "动画通道"
+    if "spring" in base:
+        return "弹簧"
+    if "reference" in base:
+        return "参考帧"
+    if "scaling" in base:
+        return "世界缩放"
+    return base
+
+
+def _param_section_digest(value):
+    from .cbor_encode import dumps_envelope
+    return hashlib.sha256(dumps_envelope("ParamSection", {"value": value})).hexdigest()
+
+
+def _param_section_snapshot(tree):
+    """Hash each top-level section; keep finer bone detail for drift logs."""
+    sections = {}
+    bones = {}
+    if isinstance(tree, dict):
+        for key, value in tree.items():
+            sections[str(key)] = _param_section_digest(value)
+        bone_value = tree.get("blender_bones_v1")
+        if isinstance(bone_value, dict):
+            for key in ("schema", "coordinate_space", "scene_unit_scale_m",
+                        "frame_start", "armatures"):
+                if key in bone_value:
+                    bones[key] = _param_section_digest(bone_value.get(key))
+            rows = bone_value.get("bindings")
+            bones["bindings"] = _param_section_digest(rows)
+            if isinstance(rows, list):
+                bones["roots"] = _param_section_digest([
+                    row.get("root_motion") if isinstance(row, dict) else None
+                    for row in rows
+                ])
+                bones["anchors"] = _param_section_digest([
+                    row.get("automatic_parent_anchor_v1") if isinstance(row, dict) else None
+                    for row in rows
+                ])
+            else:
+                bones["roots"] = _param_section_digest(bone_value.get("root_motion"))
+                bones["anchors"] = _param_section_digest(bone_value.get("anchors"))
+        # Other top-level pdrd sections can vary by build; hash the known bone
+        # child keys only when present.
+    return sections, bones
+
+
+def record_uploaded_param_sections(param_hash, tree):
+    """Remember the last 4 upload section fingerprints for drift diagnosis."""
+    if not param_hash or not isinstance(tree, dict):
+        return
+    try:
+        sections, bones = _param_section_snapshot(tree)
+    except Exception:
+        return
+    entry = {"hash": str(param_hash), "sections": sections, "bones": bones}
+    _UPLOADED_PARAM_SECTIONS.append(entry)
+    if len(_UPLOADED_PARAM_SECTIONS) > _UPLOADED_PARAM_SECTION_LIMIT:
+        del _UPLOADED_PARAM_SECTIONS[:-_UPLOADED_PARAM_SECTION_LIMIT]
+
+
+def record_uploaded_param_sections_steps(param_hash, tree):
+    """Preserve the existing diagnostics while yielding on large plain data."""
+    if not param_hash or not isinstance(tree, dict):
+        return
+    from .cbor_encode import dumps_envelope_steps
+
+    def digest(value):
+        encoded = yield from dumps_envelope_steps("ParamSection", {"value": value})
+        return hashlib.sha256(encoded).hexdigest()
+
+    try:
+        sections = {}
+        bones = {}
+        for key, value in tree.items():
+            sections[str(key)] = yield from digest(value)
+        bone_value = tree.get("blender_bones_v1")
+        if isinstance(bone_value, dict):
+            for key in ("schema", "coordinate_space", "scene_unit_scale_m", "frame_start", "armatures"):
+                if key in bone_value:
+                    bones[key] = yield from digest(bone_value.get(key))
+            rows = bone_value.get("bindings")
+            bones["bindings"] = yield from digest(rows)
+            if isinstance(rows, list):
+                roots = [row.get("root_motion") if isinstance(row, dict) else None for row in rows]
+                anchors = [row.get("automatic_parent_anchor_v1") if isinstance(row, dict) else None for row in rows]
+                bones["roots"] = yield from digest(roots)
+                bones["anchors"] = yield from digest(anchors)
+            else:
+                bones["roots"] = yield from digest(bone_value.get("root_motion"))
+                bones["anchors"] = yield from digest(bone_value.get("anchors"))
+    except Exception:
+        return
+    _UPLOADED_PARAM_SECTIONS.append({"hash": str(param_hash), "sections": sections, "bones": bones})
+    if len(_UPLOADED_PARAM_SECTIONS) > _UPLOADED_PARAM_SECTION_LIMIT:
+        del _UPLOADED_PARAM_SECTIONS[:-_UPLOADED_PARAM_SECTION_LIMIT]
+
+
+def escape_section_unchanged(previous_hash, current_hash):
+    """Use the existing encoder snapshots to gate parameter-only rebuilds."""
+    snapshots = {entry["hash"]: entry["sections"] for entry in _UPLOADED_PARAM_SECTIONS}
+    previous = snapshots.get(str(previous_hash))
+    current = snapshots.get(str(current_hash))
+    return (previous is not None and current is not None
+            and previous.get("ppf_escape_v1") == current.get("ppf_escape_v1"))
+
+
+def describe_param_drift(expected_param_hash, current_tree):
+    """Return ``['key -> Chinese label [detail]', ...]`` for changed sections."""
+    if not expected_param_hash or not isinstance(current_tree, dict):
+        return []
+    recorded = None
+    for entry in reversed(_UPLOADED_PARAM_SECTIONS):
+        if entry.get("hash") == str(expected_param_hash):
+            recorded = entry
+            break
+    if recorded is None:
+        return []
+    try:
+        current_sections, current_bones = _param_section_snapshot(current_tree)
+    except Exception:
+        return []
+    expected_sections = recorded.get("sections") or {}
+    changed = []
+    for key, digest in current_sections.items():
+        if expected_sections.get(key) != digest:
+            label = _param_section_label(key)
+            if key == "blender_bones_v1":
+                expected_bones = recorded.get("bones") or {}
+                details = [name for name, value in current_bones.items()
+                           if expected_bones.get(name) != value]
+                if details:
+                    label = label + " [" + ", ".join(details) + "]"
+            changed.append(key + " -> " + label)
+    for key in expected_sections:
+        if key not in current_sections:
+            changed.append(key + " -> " + _param_section_label(key))
+    return changed
+
+
 def encode_param_with_hash_steps(context, *, bone_motion=None):
     from ..bone_mass import producer_mass_transaction
     with producer_mass_transaction(context):
-        from .cbor_encode import dumps_envelope
+        from .cbor_encode import dumps_envelope_steps
         tree = yield from _build_param_dict_steps(context, bone_motion=bone_motion)
-        encoded = dumps_envelope("Param", tree)
-        return encoded, hashlib.sha256(encoded).hexdigest()
+        encoded = yield from dumps_envelope_steps("Param", tree)
+        param_hash = hashlib.sha256(encoded).hexdigest()
+        yield from record_uploaded_param_sections_steps(param_hash, tree)
+        return encoded, param_hash
 
 
 def encode_param(context) -> bytes:
@@ -1372,7 +1632,34 @@ def encode_param_with_hash(context, *, bone_motion=None) -> tuple[bytes, str]:
         from .cbor_encode import dumps_envelope
         tree = _build_param_dict(context, bone_motion=bone_motion)
         encoded = dumps_envelope("Param", tree)
-        return encoded, hashlib.sha256(encoded).hexdigest()
+        param_hash = hashlib.sha256(encoded).hexdigest()
+        record_uploaded_param_sections(param_hash, tree)
+        return encoded, param_hash
+
+
+def compute_param_hash_steps(context, *, chunked=True, bone_motion=None, tree_out=None):
+    """Chunked parameter fingerprint used by the staged Run click check.
+
+    ``bone_motion`` is the Transfer-published :class:`CapturedBoneMotion`; the
+    encoder reuses its sampled bone document when the signature still matches
+    (consumed through ``consume``), instead of resampling the rig frame by
+    frame. A mismatched or missing capture falls back to a fresh encode, so a
+    changed bone input still yields a drifted hash.
+
+    ``tree_out`` optionally receives a reference to the built tree so a
+    mismatch can be diagnosed without hashing anything on the success path.
+    """
+    from ..bone_mass import producer_preflight
+    producer_preflight(context, commit=True)
+    if chunked:
+        yield ("Preparing parameter check...", 0, 1)
+    from .cbor_encode import dumps_envelope
+    tree = yield from _build_param_dict_steps(context, chunked=chunked, bone_motion=bone_motion)
+    if isinstance(tree_out, dict):
+        tree_out["tree"] = tree
+    if chunked:
+        yield ("Hashing parameter payload...", 0, 1)
+    return hashlib.sha256(dumps_envelope("Param", tree)).hexdigest()
 
 
 def compute_param_hash(context) -> str:
@@ -1381,9 +1668,5 @@ def compute_param_hash(context) -> str:
     Hashes the same CBOR bytes that ``encode_param`` produces, so the
     upload-time hash and the click-time drift hash always agree.
     """
-    from ..bone_mass import producer_preflight
-    producer_preflight(context, commit=False)
-    from .cbor_encode import dumps_envelope
-    return hashlib.sha256(
-        dumps_envelope("Param", _build_param_dict(context))
-    ).hexdigest()
+    from ..utils import finish_encode_steps
+    return finish_encode_steps(compute_param_hash_steps(context, chunked=False))

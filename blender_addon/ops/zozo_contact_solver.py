@@ -1,8 +1,8 @@
 # Fork modification: changed from the upstream baseline.
-"""Auto-generated bpy.ops.zozo_contact_solver.* operators from MCP handler registry.
+"""Auto-generated bpy.ops.shower1_contact_solver.* operators from MCP handler registry.
 
 This module dynamically creates Blender operator classes for every registered
-MCP handler, making them callable as bpy.ops.zozo_contact_solver.<handler_name>().
+MCP handler, making them callable as bpy.ops.shower1_contact_solver.<handler_name>().
 """
 
 from .. import i18n as _ppf_i18n
@@ -99,7 +99,7 @@ def _build_operator_class(name: str, handler_info: dict[str, Any]) -> type:
     # Build class attributes
     annotations = {}
     class_attrs = {
-        "bl_idname": f"zozo_contact_solver.{name}",
+        "bl_idname": f"shower1_contact_solver.{name}",
         "bl_label": name.replace("_", " ").title(),
         "bl_description": schema.get("description", ""),
         "bl_options": {"REGISTER"},
@@ -158,7 +158,7 @@ def _build_operator_class(name: str, handler_info: dict[str, Any]) -> type:
     class_attrs["__annotations__"] = annotations
 
     # Create the class
-    cls = type(f"ZOZO_CTS_OT_{name}", (bpy.types.Operator,), class_attrs)
+    cls = type(f"SHOWER1_CTS_OT_{name}", (bpy.types.Operator,), class_attrs)
     return cls
 
 
@@ -168,7 +168,7 @@ def register():
 
     # Import handlers to ensure they're registered
     from ..mcp import blender_handlers  # noqa: F401
-    from ..mcp.handlers import connection, console, debug, group, remote, scene, simulation  # noqa: F401
+    from ..mcp.handlers import connection, console, debug, fluid_sim, group, remote, scene, simulation  # noqa: F401
     from ..mcp.decorators import get_handler_registry
 
     registry = get_handler_registry()
@@ -179,7 +179,7 @@ def register():
             _ppf_i18n.register_class(cls)
             _generated_classes.append(cls)
         except Exception as e:
-            print(f"Failed to register zozo_contact_solver.{name}: {e}")
+            print(f"Failed to register shower1_contact_solver.{name}: {e}")
 
     # Register state_ops operators
     from . import state_ops
@@ -190,11 +190,11 @@ def register():
     # not register a Python module outside its own extension id, since two
     # extensions would then collide on one global name, and the extension
     # validator reports such a registration as a policy violation. So
-    # ``sys.modules["zozo_contact_solver"] = api`` does not belong in this
+    # ``sys.modules["shower1_contact_solver"] = api`` does not belong in this
     # function, and a script reaches the API by the extension's package path:
-    # ``from bl_ext.user_default.ppf_contact_solver.ops.api import solver``.
+    # ``from bl_ext.user_default.shower1_contact_solver.ops.api import solver``.
 
-    print(f"Registered {len(_generated_classes)} zozo_contact_solver.* operators")
+    print(f"Registered {len(_generated_classes)} shower1_contact_solver.* operators")
 
 
 def unregister():

@@ -30,7 +30,7 @@ from . import frame_to_time, solver_gravity, solver_wind
 from .param_anim import _drop_collinear, _sample_curve_or_static
 
 
-_STATE_PATH = "zozo_contact_solver.state."
+_STATE_PATH = "shower1_contact_solver.state."
 
 # solver key -> the state properties it reads, and how they combine.
 #

@@ -197,6 +197,11 @@ def _unit_quaternion(value, field, fail, body_uuid=None):
     norm = float(np.linalg.norm(quat))
     if not math.isfinite(norm) or norm <= 0.0 or abs(norm - 1.0) > QUAT_NORM_TOL:
         fail(CODE_INVALID_KEYS, field, body_uuid=body_uuid)
+    # Avoid IEEE-754 binary64 1-ULP 2-cycle oscillation on already-normalized
+    # unit quaternions so repeated validate_native_payload_v3 / encode_sidecar_v3
+    # calls are strictly idempotent for _body_control_receipt_.py exact equality.
+    if abs(norm - 1.0) <= 1.0e-15:
+        return quat
     return quat / norm
 
 

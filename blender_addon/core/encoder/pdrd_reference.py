@@ -50,7 +50,7 @@ class DriveReference:
 
 
 def _memberships(groups, obj):
-    uid = obj.get("_solver_uuid")
+    uid = obj.get("_s1_solver_uuid")
     if not uid:
         return []
     return [(group, item) for group in groups for item in group.assigned_objects
@@ -148,8 +148,8 @@ def _check_authored_dependencies(groups, driven, reference):
         bone = obj.data.bones.get(name) if obj.type == "ARMATURE" and name else None
         if (obj == driven or any(item.included and group.object_type != "STATIC"
                                  for group, item in _memberships(groups, obj))
-                or (bone and bone.ppf_bone_physics.enabled
-                    and bone.ppf_bone_physics.physical_model in {"RIGID", "SOFT"})):
+                or (bone and bone.s1_bone_physics.enabled
+                    and bone.s1_bone_physics.physical_model in {"RIGID", "SOFT"})):
             raise ValueError(
                 f"PDRD drive on '{driven.name}': authored reference '{reference.label}' "
                 f"depends on simulated '{obj.name}{'/' + name if name else ''}'"
@@ -184,7 +184,7 @@ def resolve_reference(groups, assigned, driven, *, required=False):
         bone = obj.data.bones.get(bone_name)
         if bone is None:
             raise ValueError(f"PDRD drive on '{driven.name}': reference bone '{bone_name}' is missing")
-        settings = bone.ppf_bone_physics
+        settings = bone.s1_bone_physics
         if settings.enabled and settings.physical_model in {"RIGID", "SOFT"}:
             from ...models.bone_bindings import validate_proxy_owner
             validate_proxy_owner(obj, bone)

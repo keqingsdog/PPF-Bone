@@ -8,8 +8,17 @@
 #define DISTANCE_HPP
 
 #ifndef SM_MSL_CONCAT
+#include <cstring>
 #include "../common.hpp"
 #include "../data.hpp"
+#endif
+
+#if defined(__CUDA_ARCH__)
+#define DISTANCE_VF_COLD __device__ __noinline__
+#define DISTANCE_VF_FORCE __device__ __forceinline__
+#else
+#define DISTANCE_VF_COLD __device__ inline
+#define DISTANCE_VF_FORCE __device__ inline
 #endif
 
 #ifndef SM_THREAD
@@ -201,7 +210,7 @@ __device__ inline bool vf_grow(float value, SM_THREAD float *e,
 // six determinant terms, two-limb differences, exact three-factor products.
 // An unsupported range is reported false to the existing invalid-distance gate.
 template <bool CudaSweep = false>
-__device__ inline bool vf_signed_height_scaled(
+DISTANCE_VF_COLD bool vf_signed_height_scaled(
     SM_THREAD const Vec3f &p, SM_THREAD const Vec3f &a,
     SM_THREAD const Vec3f &b, SM_THREAD const Vec3f &c,
     float extra_scale, SM_THREAD float &height) {
@@ -329,7 +338,7 @@ __device__ inline bool vf_signed_height_scaled(
 }
 
 template <bool CudaSweep = false>
-__device__ inline bool vf_signed_height(
+DISTANCE_VF_COLD bool vf_old_public(
     SM_THREAD const Vec3f &p, SM_THREAD const Vec3f &a,
     SM_THREAD const Vec3f &b, SM_THREAD const Vec3f &c,
     SM_THREAD float &height) {
@@ -394,6 +403,227 @@ __device__ inline bool vf_signed_height(
     if (transformed_height == 0.0f) { return height == 0.0f; }
     return SM_ABS(height) >= min_normal && SM_ABS(height) <= SM_NUMERIC_MAX(float) &&
            ((height > 0.0f) == (transformed_height > 0.0f));
+}
+
+DISTANCE_VF_FORCE unsigned vf_float_to_bits(float x) {
+#if defined(__CUDA_ARCH__)
+    return __float_as_uint(x);
+#elif defined(__METAL_VERSION__)
+    return as_type<uint>(x);
+#else
+    unsigned bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+#endif
+}
+
+DISTANCE_VF_FORCE float vf_bits_to_float(unsigned bits) {
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#elif defined(__METAL_VERSION__)
+    return as_type<float>(bits);
+#else
+    float x = 0.0f;
+    std::memcpy(&x, &bits, sizeof(x));
+    return x;
+#endif
+}
+
+struct vf_limb_pair {
+    float h;
+    float l;
+};
+
+DISTANCE_VF_FORCE vf_limb_pair vf_df(float x, float y) {
+    vf_limb_pair r;
+    vf_two_diff(x, y, r.h, r.l);
+    return r;
+}
+
+DISTANCE_VF_FORCE vf_limb_pair vf_mw(vf_limb_pair a, vf_limb_pair b,
+                                     vf_limb_pair c, vf_limb_pair d,
+                                     vf_limb_pair w) {
+    float p, pl, q, ql, m, e;
+    vf_two_product(a.h, b.h, p, pl);
+    vf_two_product(c.h, d.h, q, ql);
+    vf_two_diff(p, q, m, e);
+    float l = SM_FMA(1.0f, e, pl);
+    l = SM_FMA(-1.0f, ql, l);
+    l = SM_FMA(a.h, b.l, l);
+    l = SM_FMA(a.l, b.h, l);
+    l = SM_FMA(-c.h, d.l, l);
+    l = SM_FMA(-c.l, d.h, l);
+    vf_limb_pair r;
+    vf_two_product(m, w.h, r.h, r.l);
+    r.l = SM_FMA(l, w.h, r.l);
+    r.l = SM_FMA(m, w.l, r.l);
+    return r;
+}
+
+DISTANCE_VF_FORCE void vf_base_term(float x, float y, float z, float sign,
+                                    SM_THREAD float &s, SM_THREAD float &P,
+                                    SM_THREAD bool &pos, SM_THREAD bool &neg) {
+    const float t = SM_FMA(SM_FMA(x, y, 0.0f), z, 0.0f);
+    const float q = sign * t;
+    pos = pos || (q > 0.0f);
+    neg = neg || (q < 0.0f);
+    s = SM_FMA(1.0f, q, s);
+    P = SM_FMA(1.0f, SM_ABS(t), P);
+}
+
+DISTANCE_VF_FORCE bool vf_good_coord(float x) {
+    const unsigned m = vf_float_to_bits(x) & 0x7fffffffu;
+    return m == 0u || (m >= 0x00800000u && m < 0x7f800000u);
+}
+
+DISTANCE_VF_FORCE bool vf_okscaled(float x, float y, float scale) {
+    // 1.9721522630525295e-31f == 2^-102
+    return vf_good_coord(x) &&
+           (x == 0.0f ||
+            (SM_ABS(y) >= 1.9721522630525295e-31f && y / scale == x));
+}
+
+DISTANCE_VF_FORCE int vf_q(float x) {
+    int low = 0;
+    return vf_normal_low_bit(vf_float_to_bits(x), low) ? low : 0;
+}
+
+// Return codes:
+//   1: certified by original cheap non-cancelling branch
+//   2: certified by axis-wise lattice + 82-op MW 2-limb filter
+//  -1: rejected at domain / scale / coordinate check
+//  -2: rejected at per-axis least-bit sum q_x + q_y + q_z < -126
+//  -3: rejected at normal divisor check
+//  -4: rejected at |h| range [2^-100, 64]
+//  -5: rejected at midpoint / half-ULP gap certification
+//  -6: rejected at mapped trial height range / sign check
+DISTANCE_VF_FORCE int vf_try_private(
+    SM_THREAD const Vec3f &p, SM_THREAD const Vec3f &a,
+    SM_THREAD const Vec3f &b, SM_THREAD const Vec3f &c,
+    SM_THREAD float &height) {
+    const float fmin0 = 1.1754943508222875e-38f; // 2^-126
+    const float f2m100 = 7.888609052210118e-31f; // 2^-100
+    const float f2m80 = 8.271806125530277e-25f;  // 2^-80
+    const float f2m41 = 4.547473508864641e-13f;  // 2^-41
+
+    float largest = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float vp = SM_ABS(p[j]);
+        const float va = SM_ABS(a[j]);
+        const float vb = SM_ABS(b[j]);
+        const float vc = SM_ABS(c[j]);
+        if (!(vp <= SM_NUMERIC_MAX(float) && va <= SM_NUMERIC_MAX(float) &&
+              vb <= SM_NUMERIC_MAX(float) && vc <= SM_NUMERIC_MAX(float))) {
+            return -1;
+        }
+        largest = SM_MAX(largest, SM_MAX(SM_MAX(vp, va), SM_MAX(vb, vc)));
+    }
+    if (!(largest >= fmin0 && largest <= SM_NUMERIC_MAX(float))) {
+        return -1;
+    }
+    float scale = 1.0f;
+    while (largest > 1.0f) { largest *= 0.5f; scale *= 0.5f; }
+    while (largest < 0.5f) { largest *= 2.0f; scale *= 2.0f; }
+    if (!(scale >= fmin0 && scale <= SM_NUMERIC_MAX(float))) {
+        return -1;
+    }
+    Vec3f x = p * scale, o = a * scale, y = b * scale, z = c * scale;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        if (!(vf_okscaled(p[j], x[j], scale) &&
+              vf_okscaled(a[j], o[j], scale) &&
+              vf_okscaled(b[j], y[j], scale) &&
+              vf_okscaled(c[j], z[j], scale))) {
+            return -1;
+        }
+    }
+    int total = 0;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        int q = vf_q(x[j]);
+        int r = vf_q(o[j]);
+        if (r < q) q = r;
+        r = vf_q(y[j]);
+        if (r < q) q = r;
+        r = vf_q(z[j]);
+        if (r < q) q = r;
+        total += (q < 0 ? q : 0);
+    }
+    if (total < -126) {
+        return -2;
+    }
+    const vf_limb_pair ux = vf_df(y[0], o[0]);
+    const vf_limb_pair uy = vf_df(y[1], o[1]);
+    const vf_limb_pair uz = vf_df(y[2], o[2]);
+    const vf_limb_pair vx = vf_df(z[0], o[0]);
+    const vf_limb_pair vy = vf_df(z[1], o[1]);
+    const vf_limb_pair vz = vf_df(z[2], o[2]);
+    const vf_limb_pair wx = vf_df(x[0], o[0]);
+    const vf_limb_pair wy = vf_df(x[1], o[1]);
+    const vf_limb_pair wz = vf_df(x[2], o[2]);
+    const bool tail = ux.l != 0.0f || uy.l != 0.0f || uz.l != 0.0f ||
+                      vx.l != 0.0f || vy.l != 0.0f || vz.l != 0.0f ||
+                      wx.l != 0.0f || wy.l != 0.0f || wz.l != 0.0f;
+    float fast = 0.0f, P = 0.0f;
+    bool pos = false, neg = false;
+    vf_base_term(ux.h, vy.h, wz.h,  1.0f, fast, P, pos, neg);
+    vf_base_term(uy.h, vz.h, wx.h,  1.0f, fast, P, pos, neg);
+    vf_base_term(uz.h, vx.h, wy.h,  1.0f, fast, P, pos, neg);
+    vf_base_term(ux.h, vz.h, wy.h, -1.0f, fast, P, pos, neg);
+    vf_base_term(uy.h, vx.h, wz.h, -1.0f, fast, P, pos, neg);
+    vf_base_term(uz.h, vy.h, wx.h, -1.0f, fast, P, pos, neg);
+    const Vec3f u(ux.h, uy.h, uz.h);
+    const Vec3f v(vx.h, vy.h, vz.h);
+    const float divisor = u.cross(v).norm();
+    if (!(divisor > 0.0f && divisor <= SM_NUMERIC_MAX(float))) {
+        return -3;
+    }
+    const bool cheap = !tail && !(pos && neg) && P >= f2m100;
+    float h = fast;
+    if (!cheap) {
+        const vf_limb_pair t0 = vf_mw(uy, vz, uz, vy, wx);
+        const vf_limb_pair t1 = vf_mw(uz, vx, ux, vz, wy);
+        const vf_limb_pair t2 = vf_mw(ux, vy, uy, vx, wz);
+        float a01, r01, q, rq, l;
+        vf_two_sum(t0.h, t1.h, a01, r01);
+        vf_two_sum(a01, t2.h, q, rq);
+        float s = SM_FMA(1.0f, t0.l, t1.l);
+        s = SM_FMA(1.0f, s, t2.l);
+        s = SM_FMA(1.0f, s, r01);
+        s = SM_FMA(1.0f, s, rq);
+        vf_two_sum(q, s, h, l);
+        if (!(SM_ABS(h) >= f2m100 && SM_ABS(h) <= 64.0f)) {
+            return -4;
+        }
+        const unsigned bits = vf_float_to_bits(h);
+        const unsigned gap_bits =
+            (bits & 0x7f800000u) -
+            ((24u + ((bits & 0x007fffffu) == 0u ? 1u : 0u)) << 23);
+        const float gap = vf_bits_to_float(gap_bits);
+        const float err = SM_MAX(P, f2m80) * f2m41;
+        if (!(SM_FMA(1.0f, SM_ABS(l), err) < gap)) {
+            return -5;
+        }
+    }
+    const float trial = (h / divisor) / scale;
+    if (!(SM_ABS(trial) >= fmin0 && SM_ABS(trial) <= SM_NUMERIC_MAX(float) &&
+          ((trial > 0.0f) == (h > 0.0f)))) {
+        return -6;
+    }
+    height = trial;
+    return cheap ? 1 : 2;
+}
+
+template <bool CudaSweep = false>
+DISTANCE_VF_FORCE bool vf_signed_height(
+    SM_THREAD const Vec3f &p, SM_THREAD const Vec3f &a,
+    SM_THREAD const Vec3f &b, SM_THREAD const Vec3f &c,
+    SM_THREAD float &height) {
+    if (vf_try_private(p, a, b, c, height) > 0) {
+        return true;
+    }
+    return vf_old_public<CudaSweep>(p, a, b, c, height);
 }
 
 // A strict interior VF has a perpendicular separation, never an in-plane
@@ -705,5 +935,7 @@ __device__ Vec2<Y> point_edge_distance_coeff_unclassified(
 #undef SM_THREAD
 #undef DISTANCE_UNDEF_THREAD
 #endif
+#undef DISTANCE_VF_COLD
+#undef DISTANCE_VF_FORCE
 
 #endif

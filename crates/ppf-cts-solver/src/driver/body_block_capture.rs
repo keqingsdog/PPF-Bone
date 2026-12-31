@@ -3,6 +3,12 @@ use super::{operator::Operator,pdrd::Reduction,joints,body_block_projection::{se
 #[path = "compact_joint_export.rs"]
 mod compact_joint_export;
 fn bad(s:&str)->Fault{Fault::Platform{call:"direct body projection",detail:s.into()}}
+fn capture_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("PPF_SPARSE_CAPTURE_BATCH").is_some_and(|v| v == "0")
+    })
+}
 fn try_vec<T>(n: usize) -> Result<Vec<T>, Fault> {
     let mut data = Vec::new();
     data.try_reserve_exact(n).map_err(|_| bad("host scratch allocation"))?;
@@ -220,6 +226,18 @@ impl<T: Copy + Default> SliceView<T> {
                 return Ok(Self { ptr, count: n });
             }
         }
+        // Wave 1 W1-C (AGG-03R): the host backend serves `cpu_host_view`, not
+        // `host_view`, so the old code copied every capture buffer into host
+        // scratch. Reading the arena directly is zero-copy and bit-identical.
+        // Escape hatch: PPF_SPARSE_CAPTURE_BATCH=0 restores the copy path.
+        if capture_batch_enabled() && d.info().backend == "host" {
+            if let Some(raw) = unsafe { d.cpu_host_view(h, 0, bytes)? } {
+                let ptr = raw.cast::<T>();
+                if ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 {
+                    return Ok(Self { ptr, count: n });
+                }
+            }
+        }
         scratch.clear();
         scratch
             .try_reserve(n)
@@ -302,6 +320,35 @@ pub(super) unsafe fn capture_flat_quiet(
     plan: HostSparsePlan,
     scratch: Option<&mut CaptureScratch>,
 ) -> Result<body_block_projection::FlatBodyMatrix, Fault> {
+    capture_flat_quiet_with(d, op, reduction, joints, free, plan, scratch, |stream, bodies, fb| {
+        stream.finish_flat(bodies, fb)
+    })
+}
+
+pub(super) unsafe fn capture_flat_quiet_f64(
+    d: &mut impl Device,
+    op: &Operator,
+    reduction: &mut Reduction<'_>,
+    joints: joints::View,
+    free: &[usize],
+    plan: HostSparsePlan,
+    scratch: Option<&mut CaptureScratch>,
+) -> Result<body_block_projection::FlatBodyMatrixF64, Fault> {
+    capture_flat_quiet_with(d, op, reduction, joints, free, plan, scratch, |stream, bodies, fb| {
+        stream.finish_flat_f64(bodies, fb)
+    })
+}
+
+unsafe fn capture_flat_quiet_with<T>(
+    d: &mut impl Device,
+    op: &Operator,
+    reduction: &mut Reduction<'_>,
+    joints: joints::View,
+    free: &[usize],
+    plan: HostSparsePlan,
+    scratch: Option<&mut CaptureScratch>,
+    finish: impl FnOnce(&body_block_projection::compact::StreamScratch, usize, &[usize]) -> Result<T, &'static str>,
+) -> Result<T, Fault> {
     let map = &*reduction.map;
     let rows = map.nrow;
     if op.rows() as usize != rows || free.len() % 6 != 0 {
@@ -331,7 +378,7 @@ pub(super) unsafe fn capture_flat_quiet(
     let retain = scratch.is_some();
     let mut local_scratch = CaptureScratch::default();
     let scratch = scratch.unwrap_or(&mut local_scratch);
-    let result = (|| -> Result<body_block_projection::FlatBodyMatrix, Fault> {
+    let result = (|| -> Result<T, Fault> {
         let CaptureScratch {
             material,
             legacy,
@@ -419,7 +466,7 @@ pub(super) unsafe fn capture_flat_quiet(
         if let Some(h) = compact_joint_export::read_hessian(d, v.local_hessian, counts_s, compact, retain)? {
             let js = compact_joint_export::views(counts_s, ids_s, &h)?;
             stream.add_joints(&js, map.body_base, pair_limit).map_err(bad)?;
-            return stream.finish_flat(map.n_bodies, &fb).map_err(bad);
+            return finish(stream, map.n_bodies, &fb).map_err(bad);
         }
         let h = compact_joint_export::read_padded(d, v.local_hessian, n)?;
         let mut all_ids = try_vec(n)?;
@@ -441,7 +488,7 @@ pub(super) unsafe fn capture_flat_quiet(
         let mut js = try_vec(n)?;
         js.extend(all_ids.iter().zip(&all_h).map(|(ids, h)| Joint { ids, h }));
         stream.add_joints(&js, map.body_base, pair_limit).map_err(bad)?;
-        stream.finish_flat(map.n_bodies, &fb).map_err(bad)
+        finish(stream, map.n_bodies, &fb).map_err(bad)
     })();
     let cleanup = if retain && result.is_ok() {
         Ok(())
@@ -458,10 +505,26 @@ pub(super) unsafe fn capture_sparse_quiet(d: &mut impl Device, op: &Operator, re
     capture_sparse_inner(d, op, reduction, joints, free, Some(plan), false, scratch)
 }
 
+pub(super) unsafe fn capture_sparse_quiet_f64(d: &mut impl Device, op: &Operator, reduction: &mut Reduction<'_>,
+    joints: joints::View, free: &[usize], plan: HostSparsePlan, scratch: Option<&mut CaptureScratch>,
+) -> Result<body_block_projection::SparseBodyMatrixF64, Fault> {
+    capture_sparse_inner_with(d, op, reduction, joints, free, Some(plan), false, scratch,
+        body_block_projection::assemble_sparse_f64)
+}
+
 unsafe fn capture_sparse_inner(d: &mut impl Device, op: &Operator, reduction: &mut Reduction<'_>,
     joints: joints::View, free: &[usize], plan: Option<HostSparsePlan>, log_sources: bool,
     scratch: Option<&mut CaptureScratch>,
 ) -> Result<body_block_projection::SparseBodyMatrix, Fault> {
+    capture_sparse_inner_with(d, op, reduction, joints, free, plan, log_sources, scratch,
+        body_block_projection::assemble_sparse)
+}
+
+unsafe fn capture_sparse_inner_with<T>(d: &mut impl Device, op: &Operator, reduction: &mut Reduction<'_>,
+    joints: joints::View, free: &[usize], plan: Option<HostSparsePlan>, log_sources: bool,
+    scratch: Option<&mut CaptureScratch>,
+    assemble: fn(&[u32], &[f32], usize, &[usize], &[Block], usize, &[Joint<'_>], Option<usize>) -> Result<T, &'static str>,
+) -> Result<T, Fault> {
  let map=&*reduction.map;let rows=map.nrow;if op.rows() as usize!=rows||free.len()%6!=0{return Err(bad("layout"));}let mut fb=try_vec(free.len()/6)?;for c in free.chunks_exact(6){let b=c[0]/6;if c.iter().enumerate().any(|(i,&x)|x!=6*b+i){return Err(bad("partial root"));}fb.push(b);}
  let prot=read::<f32>(d,reduction.staged.prot.handle(),3*rows)?;
  let val=if let Some(t)=op.tet_factor{let s=t.capture_snapshot();let verts=read::<u32>(d,s.tet,4*s.tets as usize)?;if verts.iter().any(|&v|v as usize>=rows||map.vbody[v as usize]!=u32::MAX){return Err(bad("rigid tet unsupported"));}s.non_tet}else{op.fixed.value};
@@ -472,19 +535,19 @@ unsafe fn capture_sparse_inner(d: &mut impl Device, op: &Operator, reduction: &m
  let mut local_scratch = CaptureScratch::default();
  let scratch = scratch.unwrap_or(&mut local_scratch);
  let CaptureScratch { material, legacy, compact, .. } = &mut *scratch;
- let result=(|| -> Result<body_block_projection::SparseBodyMatrix,Fault> {let v=if let Some(s)=joints.soft{material.refresh(d,s)?}else{material.empty(d)?};let v=legacy.refresh(d,joints,v)?;let n=v.records as usize;
+ let result=(|| -> Result<T,Fault> {let v=if let Some(s)=joints.soft{material.refresh(d,s)?}else{material.empty(d)?};let v=legacy.refresh(d,joints,v)?;let n=v.records as usize;
  let counts = read::<u32>(d, v.scalar_count, n)?;
  let ids = read::<u32>(d, v.scalar_ids, compact_joint_export::WIDTH * n)?;
  if let Some(h) = compact_joint_export::read_hessian(d, v.local_hessian, &counts, compact, retain)? {
      let js = compact_joint_export::views(&counts, &ids, &h)?;
      if log_sources { eprintln!("PPF_TREE_DIRECT_SOURCES rows={} blocks={} joints={} tet_factor={}",rows,blocks.len(),n,op.has_tet_factor()); }
-     return body_block_projection::assemble_sparse(&map.vbody,&prot,map.n_bodies,&fb,&blocks,
+     return assemble(&map.vbody,&prot,map.n_bodies,&fb,&blocks,
          map.body_base,&js,plan.map(|value| value.pairs)).map_err(bad);
  }
  let h=compact_joint_export::read_padded(d,v.local_hessian,n)?;let mut all_ids=try_vec(n)?;let mut all_h=try_vec(n)?;for k in 0..n{let q=counts[k] as usize;if q>24{return Err(bad("joint count"));}let mut record_ids=try_vec(q)?;record_ids.extend_from_slice(&ids[24*k..24*k+q]);all_ids.push(record_ids);let mut a=try_vec(q*q)?;for i in 0..q{a.extend_from_slice(&h[576*k+24*i..576*k+24*i+q]);}all_h.push(a);}
  let mut js=try_vec(n)?;js.extend(all_ids.iter().zip(&all_h).map(|(ids,h)|Joint{ids,h}));
  if log_sources { eprintln!("PPF_TREE_DIRECT_SOURCES rows={} blocks={} joints={} tet_factor={}",rows,blocks.len(),n,op.has_tet_factor()); }
- body_block_projection::assemble_sparse(&map.vbody,&prot,map.n_bodies,&fb,&blocks,map.body_base,&js,plan.map(|value| value.pairs)).map_err(bad)
+ assemble(&map.vbody,&prot,map.n_bodies,&fb,&blocks,map.body_base,&js,plan.map(|value| value.pairs)).map_err(bad)
  })();
  let cleanup = if retain && result.is_ok() { Ok(()) } else { scratch.free(d) };
  if plan.is_some() {

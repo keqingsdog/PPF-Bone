@@ -16,11 +16,11 @@ def _plain(v):
     if isinstance(v,(str,int,float,bool)) or v is None:return v
     return list(v)
 
-def _row(arm,bone):
+def _row(arm,bone,snap=None):
     from ...models.bone_bindings import validate_proxy_owner,effective_preview_color
     from ...models.proxy_generation import effective_proxy_quality,effective_proxy_face_mode
-    s=bone.ppf_bone_physics;error=''
-    try:validate_proxy_owner(arm,bone)
+    s=bone.s1_bone_physics;error=''
+    try:validate_proxy_owner(arm,bone,**(snap or {}))
     except ValueError as exc:error=str(exc)
     return dict(name=bone.name,parent=bone.parent.name if bone.parent else None,enabled=bool(s.enabled),
         proxy=s.proxy.name if s.proxy else None,physical_model=s.physical_model,new_binding_physical_model=s.new_binding_physical_model,
@@ -47,7 +47,9 @@ def get_bone_physics(armature_name:str='',bone_names:list[str]|None=None):
         if bone_names:raise MCPError('bone_names requires armature_name')
         return dict(armatures=[dict(name=o.name,bone_count=len(o.data.edit_bones if o.mode=='EDIT' else o.data.bones)) for o in bpy.context.scene.objects if o.type=='ARMATURE'])
     with bone_context(armature_name,bone_names,'SELECTED' if bone_names else 'ALL',writable=False) as (arm,bones):
-        return dict(armature=arm.name,bones=[_row(arm,b) for b in bones])
+        from ...models.bone_bindings import binding_validation_snapshot
+        snap=binding_validation_snapshot(bpy.context.scene)
+        return dict(armature=arm.name,bones=[_row(arm,b,snap) for b in bones])
 
 @mcp_handler(annotations=WRITE)
 @bone_undo_transaction(may_delete_proxy=True)
@@ -79,7 +81,7 @@ def edit_bone_proxies(armature_name:str,bone_names:list[str]|None=None,scope:str
     if not isinstance(source_object_name,str):raise MCPError('source_object_name must be a string')
     if action=='CUSTOM':
         source=bpy.context.scene.objects.get(source_object_name) if source_object_name else None
-        if source is None or source.type!='MESH' or source.get('ppf_bone_proxy_owned'):
+        if source is None or source.type!='MESH' or source.get('s1_bone_proxy_owned'):
             raise MCPError('CUSTOM requires an explicit current-scene source mesh, not an owned proxy')
     elif source_object_name:raise MCPError('source_object_name is only used for CUSTOM')
     require_idle()
@@ -87,11 +89,11 @@ def edit_bone_proxies(armature_name:str,bone_names:list[str]|None=None,scope:str
         names=[b.name for b in bones]
         if action=='GENERATE':
             arm.data.bones.active=bones[0]
-            finished(bpy.ops.ppf.bone_proxy_generate('EXEC_DEFAULT',True,scope=scope,copy_settings=False,
+            finished(bpy.ops.s1_ppf.bone_proxy_generate('EXEC_DEFAULT',True,scope=scope,copy_settings=False,
                 shape=shape or 'ACTIVE',quality=proxy_quality or 'ACTIVE',face_mode=proxy_face_mode or 'ACTIVE'),'Generate bone proxies')
             mark_bone_undo_commit()
             return dict(armature=arm.name,action=action,scope=scope,bones=[_row(arm,arm.data.bones[n]) for n in names],undoable=True)
-        op={'CREATE_UPDATE':bpy.ops.ppf.bone_proxy_update,'CUSTOM':bpy.ops.ppf.bone_custom_apply,'DELETE':bpy.ops.ppf.bone_proxy_delete}[action]
+        op={'CREATE_UPDATE':bpy.ops.s1_ppf.bone_proxy_update,'CUSTOM':bpy.ops.s1_ppf.bone_custom_apply,'DELETE':bpy.ops.s1_ppf.bone_proxy_delete}[action]
         kw={'scope':scope}
         if action in ('CREATE_UPDATE','CUSTOM'):kw['rebuild']=rebuild
         if action=='CUSTOM':kw['source_name']=source_object_name
@@ -132,7 +134,7 @@ def copy_bone_physics(armature_name:str,source_bone_name:str,bone_names:list[str
     with bone_context(armature_name,names,scope) as (arm,bones):
         arm.data.bones.active=arm.data.bones[source_bone_name]
         target_names=[bone.name for bone in bones if bone.name!=source_bone_name]
-        finished(bpy.ops.ppf.bone_settings_copy('EXEC_DEFAULT',True,scope=scope,category=category),'Batch bone settings')
+        finished(bpy.ops.s1_ppf.bone_settings_copy('EXEC_DEFAULT',True,scope=scope,category=category),'Batch bone settings')
         mark_bone_undo_commit()
         return dict(armature=arm.name,source_bone=source_bone_name,scope=scope,category=category,
                     bones=[_row(arm,arm.data.bones[name]) for name in target_names],
@@ -154,8 +156,8 @@ def set_bone_participation(armature_name:str,enabled:bool,bone_names:list[str]|N
     if type(enabled) is not bool:raise MCPError('enabled must be a JSON boolean')
     require_idle()
     with bone_context(armature_name,bone_names,scope) as (arm,bones):
-        names=[b.name for b in bones];skipped=[b.name for b in bones if b.ppf_bone_physics.proxy is None]
-        finished(bpy.ops.ppf.bone_participation('EXEC_DEFAULT',True,scope=scope,enabled=enabled),'Participation')
+        names=[b.name for b in bones];skipped=[b.name for b in bones if b.s1_bone_physics.proxy is None]
+        finished(bpy.ops.s1_ppf.bone_participation('EXEC_DEFAULT',True,scope=scope,enabled=enabled),'Participation')
         mark_bone_undo_commit()
         return dict(armature=arm.name,bones=[_row(arm,arm.data.bones[n]) for n in names],skipped_without_proxy=skipped,undoable=True)
 
@@ -182,8 +184,8 @@ def set_bone_preview_color(armature_name:str,custom:bool,color:list[float]|None=
         from ...models.bone_bindings import validate_proxy_owner
         for b in bones:validate_proxy_owner(arm,b)
         if not bpy.ops.ed.undo_push.poll():raise MCPError('Undo is unavailable in this context')
-        before=[(b.ppf_bone_physics,bool(b.ppf_bone_physics.preview_color_custom),tuple(b.ppf_bone_physics.preview_color),
-                 b.ppf_bone_physics.is_property_set('preview_color_custom'),b.ppf_bone_physics.is_property_set('preview_color')) for b in bones]
+        before=[(b.s1_bone_physics,bool(b.s1_bone_physics.preview_color_custom),tuple(b.s1_bone_physics.preview_color),
+                 b.s1_bone_physics.is_property_set('preview_color_custom'),b.s1_bone_physics.is_property_set('preview_color')) for b in bones]
         try:
             for s,_custom,_color,_custom_set,_color_set in before:
                 if color is not None:s.preview_color=color
@@ -246,7 +248,7 @@ def apply_bone_user_preset(preset_id:str,armature_name:str,bone_names:list[str]|
     with bone_context(armature_name,bone_names,scope) as (arm,bones):
         names=[b.name for b in bones]
         with preset_operator_state(preset_id,scope,size_mode):
-            finished(bpy.ops.ppf.bone_user_preset_apply('EXEC_DEFAULT',True),'Preset Apply')
+            finished(bpy.ops.s1_ppf.bone_user_preset_apply('EXEC_DEFAULT',True),'Preset Apply')
             mark_bone_undo_commit()
         return dict(armature=arm.name,preset_id=preset_id,scope=scope,size_mode=size_mode,bones=[_row(arm,arm.data.bones[n]) for n in names],undoable=True)
 
@@ -276,10 +278,10 @@ def set_bone_physics(armature_name:str,bone_name:str,changes:dict):
     if unknown:raise MCPError('Unsupported SET fields: '+', '.join(sorted(unknown))+'. Use edit_bone_proxies, participation, preview-color or complete preset tools as appropriate')
     require_idle()
     with bone_context(armature_name,[bone_name]) as (arm,bones):
-        b=bones[0];s=b.ppf_bone_physics
+        b=bones[0];s=b.s1_bone_physics
         if 'physical_model' in changes:
             if len(changes)!=1 or changes['physical_model'] not in ('SOFT','RIGID'):raise MCPError('physical_model must be SOFT or RIGID and is a separate transaction')
-            finished(bpy.ops.ppf.bone_physical_body_change('EXEC_DEFAULT',True,scope='SELECTED',physical_body=changes['physical_model']),'Physical body switch')
+            finished(bpy.ops.s1_ppf.bone_physical_body_change('EXEC_DEFAULT',True,scope='SELECTED',physical_body=changes['physical_model']),'Physical body switch')
             mark_bone_undo_commit()
         elif any(k in changes for k in PHYSICAL_FIELDS):
             if set(changes)-set(PHYSICAL_FIELDS):raise MCPError('Physical restoring K/C and other SET fields require separate transactions')
@@ -287,14 +289,14 @@ def set_bone_physics(armature_name:str,bone_name:str,changes:dict):
                 if not isinstance(v,list) or len(v)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in v):raise MCPError(key+' requires three finite nonnegative physical values')
             from ...ops.restoring_curve_operators import snapshot_rna,restore_rna
             from ...ops.bone_physical_controls import new_draft
-            owner=b.ppf_bone_restoring_controls;old=snapshot_rna(owner)
+            owner=b.s1_bone_restoring_controls;old=snapshot_rna(owner)
             try:
-                finished(bpy.ops.ppf.bone_restoring_controls_load('EXEC_DEFAULT'),'Load physical draft')
+                finished(bpy.ops.s1_ppf.bone_restoring_controls_load('EXEC_DEFAULT'),'Load physical draft')
                 available=tuple(owner.physical_available);previous={k:list(getattr(owner,k)) for k in PHYSICAL_FIELDS}
                 if len(changes)!=2 and not all(available[:3]):raise MCPError('AUTO/custom coefficients are unresolved. Supply both K and C arrays for explicit replacement, or Build/load resolved channels first')
                 for axis in ('twist_x','swing_y','swing_z'):new_draft(bpy.context,b,axis)
                 for key in PHYSICAL_FIELDS:setattr(owner,key,changes.get(key,previous[key]))
-                finished(bpy.ops.ppf.bone_restoring_controls_apply('EXEC_DEFAULT',True),'Apply physical draft')
+                finished(bpy.ops.s1_ppf.bone_restoring_controls_apply('EXEC_DEFAULT',True),'Apply physical draft')
                 mark_bone_undo_commit()
             finally:restore_rna(owner,old)
         else:

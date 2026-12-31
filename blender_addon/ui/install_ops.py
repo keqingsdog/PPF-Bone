@@ -21,7 +21,7 @@ class REMOTE_OT_InstallCbor2(AsyncOperator):
     interpreter into the addons/modules directory, which is on
     ``sys.path``. Pinned to 6.0.1 to match the bundled wheel set."""
 
-    bl_idname = "ssh.install_cbor2"
+    bl_idname = "s1_ssh.install_cbor2"
     bl_label = "Install cbor2 to Add-on Directory"
 
     timeout: float = 120.0
@@ -47,7 +47,7 @@ class REMOTE_OT_InstallCbor2(AsyncOperator):
 class REMOTE_OT_InstallParamiko(AsyncOperator):
     """Install the Paramiko library."""
 
-    bl_idname = "ssh.install_paramiko"
+    bl_idname = "s1_ssh.install_paramiko"
     bl_label = "Install Paramiko to Add-on Directory"
 
     timeout: float = 120.0
@@ -73,7 +73,7 @@ class REMOTE_OT_InstallParamiko(AsyncOperator):
 class REMOTE_OT_InstallDocker(AsyncOperator):
     """Install the Docker library."""
 
-    bl_idname = "ssh.install_docker"
+    bl_idname = "s1_ssh.install_docker"
     bl_label = "Install Docker-Py to Add-on Directory"
 
     timeout: float = 120.0

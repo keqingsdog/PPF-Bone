@@ -131,6 +131,37 @@ def _shipped_local_verts(obj, context, state, group, rest_verts):
     return rest_verts
 
 
+def _encode_static_soft_compliance(group, assigned, obj):
+    name = getattr(assigned, "static_soft_compliance_group", "")
+    loki = getattr(assigned, "static_soft_loki_mode", False)
+    if not group.enable_soft_constraint or not (name or loki):
+        return None
+    if obj.type != "MESH":
+        raise ValueError(f"STATIC '{obj.name}' needs a mesh for vertex compliance.")
+    if not name:
+        weights = np.ones(len(obj.data.vertices), dtype=np.float32)
+    else:
+        vertex_group = obj.vertex_groups.get(name)
+        if vertex_group is None:
+            raise ValueError(f"STATIC '{obj.name}' has no compliance vertex group '{name}'.")
+        weights = np.zeros(len(obj.data.vertices), dtype=np.float32)
+        group_index = vertex_group.index
+        for vertex in obj.data.vertices:
+            for membership in vertex.groups:
+                if membership.group == group_index:
+                    weights[vertex.index] = membership.weight
+                    break
+    if not np.isfinite(weights).all() or np.any((weights < 0.0) | (weights > 1.0)):
+        raise ValueError(f"STATIC '{obj.name}' compliance weights must be in [0, 1].")
+    document = {"weights": weights, "area_weighted": bool(assigned.static_soft_area_weighted) and not loki}
+    if loki:
+        density = float(assigned.static_soft_surface_density)
+        if not np.isfinite(density) or density <= 0.0:
+            raise ValueError(f"STATIC ‘{obj.name}’ 的论文模式需要有限且大于零的面密度（kg/m²）。")
+        document["loki_surface_density_kg_m2"] = density
+    return document
+
+
 def compute_mesh_hash(context):
     """Compute a fast hash of mesh topology for validation.
 
@@ -163,7 +194,7 @@ def compute_mesh_hash(context):
                 continue
             from ..uuid_registry import resolve_assigned
             obj = resolve_assigned(assigned)
-            if obj is None or obj.type not in ("MESH", "CURVE"):
+            if obj is None or obj.type not in ("MESH", "CURVE", "CURVES"):
                 continue
 
             if obj.type == "CURVE" and group.object_type == "ROD":
@@ -172,6 +203,14 @@ def compute_mesh_hash(context):
                     n_pts = len(s.bezier_points) if s.type == "BEZIER" else len(s.points)
                     group_hash["vertex_count"] += n_pts
                     group_hash["edge_count"] += max(0, n_pts - 1)
+                continue
+
+            if obj.type == "CURVES":
+                # Hair Curves: a point is a rod vertex, so the original
+                # point and segment counts are the topology.
+                from ..hair_curves import point_count, rod_edges
+                group_hash["vertex_count"] += point_count(obj)
+                group_hash["edge_count"] += len(rod_edges(obj))
                 continue
 
             mesh = obj.data
@@ -241,6 +280,34 @@ def compute_mesh_hash(context):
     return hash_data
 
 
+def use_object_contact_lengths(group):
+    return (group.object_type != "SAND" and group.use_group_bounding_box_diagonal
+            and getattr(group, "relative_contact_per_object", False))
+
+
+def compute_object_bounding_box_diagonal(obj, *, projected_proxy=None):
+    """World-axis bounds for one object, independent of other objects and translation."""
+    if obj.type == "MESH":
+        if not obj.data.vertices:
+            return MIN_GROUP_DIAGONAL
+        local = np.empty(3 * len(obj.data.vertices), dtype=np.float32)
+        obj.data.vertices.foreach_get("co", local)
+        local = local.reshape(-1, 3)
+    elif obj.type in {"CURVE", "CURVES"}:
+        local = np.asarray(obj.bound_box, dtype=np.float64)
+    else:
+        raise ValueError(f"Object '{obj.name}' has no supported contact geometry")
+
+    placement = projected_proxy(obj) if projected_proxy is not None else None
+    matrix = obj.matrix_world if placement is None else placement
+    linear = np.asarray(matrix.to_3x3(), dtype=np.float64)
+    points = local @ linear.T
+    diagonal = float(np.linalg.norm(np.ptp(points, axis=0)))
+    if not np.isfinite(diagonal):
+        raise ValueError(f"Object '{obj.name}' has non-finite contact bounds")
+    return max(diagonal, MIN_GROUP_DIAGONAL)
+
+
 def compute_group_bounding_box_diagonal(group, *, projected_proxy=None):
     """Compute the maximal diagonal length of the bounding box that encapsulates all objects in a group."""
     min_coord = None
@@ -253,13 +320,13 @@ def compute_group_bounding_box_diagonal(group, *, projected_proxy=None):
         if not assigned_obj.included:
             continue
         obj = resolve_assigned(assigned_obj)
-        if not obj or obj.type not in ("MESH", "CURVE"):
+        if not obj or obj.type not in ("MESH", "CURVE", "CURVES"):
             continue
 
         placement = projected_proxy(obj) if projected_proxy is not None else None
         world_mat = obj.matrix_world if placement is None else placement
 
-        if obj.type == "CURVE":
+        if obj.type in ("CURVE", "CURVES"):
             # Use Blender's bound_box which works for all object types
             for corner in obj.bound_box:
                 world_pos = world_mat @ Vector(corner)
@@ -582,7 +649,7 @@ def _validate_export_representations(scene):
             obj = resolve_assigned(assigned)
             if obj is None:
                 continue  # Existing identity validation owns missing objects.
-            if obj.type == "MESH" or (obj.type == "CURVE" and group.object_type == "ROD"):
+            if obj.type == "MESH" or (obj.type in ("CURVE", "CURVES") and group.object_type == "ROD"):
                 continue
             raise ValueError(
                 f"Object '{obj.name}' ({obj.type}) in group '{group.name}' "
@@ -598,22 +665,30 @@ def _build_obj_data(context, *, persist_topology_hash: bool) -> list:
     ))
 
 
-def _build_obj_data_steps(context, *, persist_topology_hash: bool):
+def _build_obj_data_steps(context, *, persist_topology_hash: bool, chunked: bool = False):
     from ..pin_reference import validate_export_pin_references
     validate_export_pin_references(context)
+    if chunked:
+        yield ("Checking geometry references...", 0, 1)
     _validate_export_representations(context.scene)
+    if chunked:
+        yield ("Checking export representations...", 0, 1)
     from ..bone_mass import producer_preflight, producer_mass_transaction
     from ..rigid_pose import suspend_playback
     if persist_topology_hash:
         with producer_mass_transaction(context):
             with suspend_playback():
-                return (yield from _build_author_obj_data(context, persist_topology_hash=True))
-    producer_preflight(context, commit=False)
+                return (yield from _build_author_obj_data(
+                    context, persist_topology_hash=True, chunked=chunked))
+    producer_preflight(context, commit=True)
+    if chunked:
+        yield ("Preparing geometry check...", 0, 1)
     with suspend_playback():
-        return (yield from _build_author_obj_data(context, persist_topology_hash=False))
+        return (yield from _build_author_obj_data(
+            context, persist_topology_hash=False, chunked=chunked))
 
 
-def _build_author_obj_data(context, *, persist_topology_hash: bool):
+def _build_author_obj_data(context, *, persist_topology_hash: bool, chunked: bool = False):
     """Construct the list-of-group dicts that ``encode_obj`` serializes to CBOR.
 
     Factored so ``compute_data_hash`` can fingerprint the same source
@@ -642,6 +717,11 @@ def _build_author_obj_data(context, *, persist_topology_hash: bool):
         find_linked_duplicate_siblings,
     )
     seen = {}
+    total_objects = 0
+    done_objects = 0
+    if chunked:
+        total_objects = max(1, sum(1 for g in iter_export_groups(scene)
+                                   for a in g.assigned_objects if a.included))
     for group in iter_export_groups(scene):
         for assigned in group.assigned_objects:
             if not assigned.included:
@@ -747,6 +827,9 @@ def _build_author_obj_data(context, *, persist_topology_hash: bool):
                             f"All by Trait > Loose Geometry, then Mesh > Delete "
                             f"> Loose, before transferring."
                         )
+            if chunked:
+                done_objects += 1
+                yield ("Validating scene objects: {done}/{total} objects", done_objects, total_objects)
 
     # The topology summary is COMPUTED here and stamped by the caller, once
     # the upload is actually accepted. Stamping here would record a topology as
@@ -754,7 +837,11 @@ def _build_author_obj_data(context, *, persist_topology_hash: bool):
     # stage, and the stale-topology warning would then never fire.
     data = []
     with evaluate_at_start_frame(context, state):
-        encoded = yield from _encode_obj_inner(context, scene, state, data)
+        if chunked:
+            yield ("Encoding scene geometry...", 0, 1)
+        encoded = yield from _encode_obj_inner(
+            context, scene, state, data, chunked=chunked,
+            record_upload_snapshot=persist_topology_hash)
     # Scene validated and populated its cold Static arrays, so this
     # topology stamp does not independently read the same input.
     if persist_topology_hash:
@@ -762,7 +849,7 @@ def _build_author_obj_data(context, *, persist_topology_hash: bool):
     return encoded
 
 
-def _refuse_degenerate_tessellation(context, scene, state):
+def _refuse_degenerate_tessellation(context, scene, state, *, chunked: bool = False):
     """Refuse a scene whose tessellation leaves the solver no usable rest shape.
 
     Runs inside the starting-frame evaluation block, which is what makes it
@@ -779,12 +866,20 @@ def _refuse_degenerate_tessellation(context, scene, state):
     )
     from ..uuid_registry import resolve_assigned
 
+    total = 0
+    done = 0
+    if chunked:
+        total = max(1, sum(1 for g in iter_export_groups(scene)
+                           for a in g.assigned_objects if a.included))
     for group in iter_export_groups(scene):
         for assigned in group.assigned_objects:
             if not assigned.included:
                 continue
             obj = resolve_assigned(assigned)
             if obj is None or obj.type != "MESH":
+                done += 1
+                if chunked:
+                    yield ("Checking degenerate tessellation: {done}/{total} objects", done, total)
                 continue
             # A near-collinear rest triangle carries an inverse the elastic
             # Hessian squares into a NaN. The solver refuses it too, either at
@@ -887,12 +982,16 @@ def _refuse_degenerate_tessellation(context, scene, state):
                     polygons=polygons,
                     repairable=degenerate["all_repairable_by_triangulation"],
                 )
+            done += 1
+            if chunked:
+                yield ("Checking degenerate tessellation: {done}/{total} objects", done, total)
 
 
-def _encode_obj_inner(context, scene, state, data):
+def _encode_obj_inner(context, scene, state, data, *, chunked: bool = False,
+                      record_upload_snapshot: bool = False):
     # The starting-frame block is already open here, which is the whole reason
     # this gate runs at this point rather than with the other validators.
-    _refuse_degenerate_tessellation(context, scene, state)
+    yield from _refuse_degenerate_tessellation(context, scene, state, chunked=chunked)
 
     # The DATA payload is deliberately timing-free: every animation channel
     # below ships FRAME OFFSETS relative to the resolved start frame, and
@@ -928,7 +1027,13 @@ def _encode_obj_inner(context, scene, state, data):
     # Track canonical meshes for deduplication: hash -> first object name
     canonical_meshes = {}
     from .proxy_start import projection_lookup
-    projected_proxy = projection_lookup(scene)
+    projected_proxy = projection_lookup(
+        scene, record_upload_snapshot=record_upload_snapshot)
+    total_meshes = 0
+    done_meshes = 0
+    if chunked:
+        total_meshes = max(1, sum(1 for g in iter_export_groups(scene)
+                                  for a in g.assigned_objects if a.included))
 
     for group in iter_export_groups(scene):
         objects_info = []
@@ -958,6 +1063,9 @@ def _encode_obj_inner(context, scene, state, data):
                 if motion_jobs and not share_motion:
                     yield from sample_motion_steps(context, start_frame, motion_jobs)
                     motion_jobs.clear()
+                if chunked:
+                    done_meshes += 1
+                    yield ("Encoding scene: {done}/{total} objects", done_meshes, total_meshes)
                 continue
 
             # For CURVE objects in ROD groups, sample in local space.
@@ -978,6 +1086,35 @@ def _encode_obj_inner(context, scene, state, data):
                         "spline to Bezier or Poly."
                     )
                 vert, edges_array, _ = sample_rod_input(obj, context, Matrix.Identity(4))
+                stitch_data = None
+                uv = []
+                tri = None
+                mesh_ref = None
+            elif obj.type == "CURVES":
+                # Hair Curves: each point is a rod vertex and each pair of
+                # consecutive points of a curve a segment, so the index
+                # space of the pins and of the solver output is the point
+                # index. Shipped in local space at the starting-frame
+                # evaluation, as a mesh ROD is, so a modifier that follows
+                # the scalp in front of the cache reaches the solve.
+                from ..hair_curves import (
+                    local_positions,
+                    refuse_unseen_surface_follow,
+                    refuse_unsimulatable,
+                    rod_edges,
+                )
+                if group.object_type != "ROD":
+                    raise ValueError(
+                        f"Hair Curves '{obj.name}' is in group "
+                        f"'{group.name}', a {group.object_type} group, and "
+                        "is simulated as rods only. Move it to a Rod group."
+                    )
+                refuse_unsimulatable(obj, group.name)
+                refuse_unseen_surface_follow(obj, group.name, context)
+                vert = _shipped_local_verts(
+                    obj, context, state, group, local_positions(obj),
+                )
+                edges_array = rod_edges(obj)
                 stitch_data = None
                 uv = []
                 tri = None
@@ -1092,6 +1229,9 @@ def _encode_obj_inner(context, scene, state, data):
 
             info = {}
             if group.object_type == "STATIC":
+                compliance = _encode_static_soft_compliance(group, assigned, obj)
+                if compliance is not None:
+                    info["static_soft_compliance_v1"] = compliance
                 # Static-deform cache wins over fcurves and static_ops:
                 # the depsgraph already composes parent/object fcurves
                 # and modifier deformation into the cache, so the rigid
@@ -1337,6 +1477,9 @@ def _encode_obj_inner(context, scene, state, data):
                 info["transform"] = np.eye(4, dtype=np.float64)
 
             objects_info.append(info)
+            if chunked:
+                done_meshes += 1
+                yield ("Encoding scene: {done}/{total} objects", done_meshes, total_meshes)
 
         if motion_jobs:
             yield from sample_motion_steps(context, start_frame, motion_jobs)
@@ -1369,14 +1512,24 @@ def encode_obj_with_hash(context) -> tuple[bytes, str]:
     because ``_build_obj_data`` produces a fixed dict-insertion order
     and ``cbor2.dumps`` preserves that order.
     """
-    return finish_encode_steps(encode_obj_with_hash_steps(context))
+    return finish_encode_steps(encode_obj_with_hash_steps(context, chunked=False))
 
 
-def encode_obj_with_hash_steps(context):
-    from .cbor_encode import dumps_envelope
+def encode_obj_with_hash_steps(context, *, chunked=True):
+    from .cbor_encode import dumps_envelope, dumps_envelope_steps
     tree = yield from _build_obj_data_steps(context, persist_topology_hash=True)
-    encoded = dumps_envelope("Scene", tree)
+    encoded = (yield from dumps_envelope_steps("Scene", tree)) if chunked else dumps_envelope("Scene", tree)
     return encoded, hashlib.sha256(encoded).hexdigest()
+
+
+def compute_data_hash_steps(context, *, chunked: bool = True):
+    """Chunked geometry fingerprint used by the staged Run click check."""
+    from .cbor_encode import dumps_envelope
+    tree = yield from _build_obj_data_steps(
+        context, persist_topology_hash=False, chunked=chunked)
+    if chunked:
+        yield ("Hashing scene payload...", 0, 1)
+    return hashlib.sha256(dumps_envelope("Scene", tree)).hexdigest()
 
 
 def compute_data_hash(context) -> str:
@@ -1388,6 +1541,5 @@ def compute_data_hash(context) -> str:
     upload path should do that). Raises ``ValueError`` for the same
     duplicate-assignment / encoding errors ``encode_obj`` raises.
     """
-    from .cbor_encode import dumps_envelope
-    tree = _build_obj_data(context, persist_topology_hash=False)
-    return hashlib.sha256(dumps_envelope("Scene", tree)).hexdigest()
+    from ..utils import finish_encode_steps
+    return finish_encode_steps(compute_data_hash_steps(context, chunked=False))

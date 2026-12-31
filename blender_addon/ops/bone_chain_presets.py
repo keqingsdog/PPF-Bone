@@ -46,14 +46,17 @@ def _joint_parent_status(bone, arm=None):
     parent = bone.parent
     if parent is None:
         return False, 'bone has no parent'
-    parent_settings = parent.ppf_bone_physics
-    settings = bone.ppf_bone_physics
-    if arm is not None:
-        from ..core.encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
-        if effective_parent_joint_pair(bone, parent_joint_pairs(arm)):
-            return False, 'parent uses an imported MMD joint'
+    parent_settings = parent.s1_bone_physics
+    settings = bone.s1_bone_physics
+    # Cheap RNA precondition first: the PMX joint suppression lookup parses
+    # the stored MMD joint table and scans armature bones, so it must not run
+    # on a timer when the hierarchy joint is disabled at the RNA level.
     if not settings.use_hierarchy_joint:
         return False, 'parent joint is disabled'
+    if arm is not None:
+        from ..core.encoder.pmx_joints import parent_joint_pairs, suppresses_native_hierarchy_joint
+        if suppresses_native_hierarchy_joint(bone, parent_joint_pairs(arm), arm):
+            return False, 'parent uses an imported MMD joint'
     if parent_settings.enabled:
         if not parent_settings.proxy or not parent_settings.body_uuid:
             return False, 'enabled parent has no physical proxy/body'
@@ -66,7 +69,7 @@ def _joint_parent_status(bone, arm=None):
 
 
 def _targets_for_bone(arm, bone):
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     valid_parent, _reason = _joint_parent_status(bone, arm)
     if not valid_parent:
         return []
@@ -75,7 +78,7 @@ def _targets_for_bone(arm, bone):
                          f'{settings.joint_mode} is a hard joint')
     if not settings.joint_uuid:
         raise ValueError(f'{bone.name}: a real parent joint is available but has no joint UUID')
-    if bone.parent.ppf_bone_physics.enabled:
+    if bone.parent.s1_bone_physics.enabled:
         validate_proxy_owner(arm, bone.parent)
     curves.canonical_uuid(settings.joint_uuid, 'joint_uuid')
     return [{'kind': 'JOINT', 'joint_uuid': settings.joint_uuid, 'channel': channel}
@@ -124,14 +127,14 @@ def _active_physical_bone(context):
     arm, bone = active_armature(context), active_bone(context)
     if arm is None or bone is None or context.mode not in {'OBJECT', 'POSE'}:
         raise ValueError('Select an active physical bone in Object or Pose mode')
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     if not settings.enabled or not settings.proxy:
         raise ValueError(f'{bone.name}: create and enable its physical body first')
     validate_proxy_owner(arm, bone)
     valid_parent, reason = _joint_parent_status(bone, arm)
     if not valid_parent:
         raise ValueError(f'{bone.name}: no real parent joint is available ({reason})')
-    if bone.parent.ppf_bone_physics.enabled:
+    if bone.parent.s1_bone_physics.enabled:
         validate_proxy_owner(arm, bone.parent)
     if settings.joint_mode in {'HINGE', 'D6'}:
         raise ValueError(f'{bone.name}: direct restoring controls require a compliant parent joint')
@@ -144,7 +147,7 @@ def _read_direct_values(context, bone):
     """Return authored normalized controls only for compatible linear AUTO curves."""
     state = read_state(context.scene)
     if state['mode'] == 'LEGACY':
-        settings = bone.ppf_bone_physics
+        settings = bone.s1_bone_physics
         frequency = (curves.mmd_automatic_frequency(settings)
                      if curves.mmd_automatic_angular_channels(settings)
                      else curve_author.COMMON_ANGULAR_FREQUENCY_HZ)
@@ -159,7 +162,7 @@ def _read_direct_values(context, bone):
     values = {}
     for channel in _DIRECT_CHANNELS:
         key = curves.target_key({'kind': 'JOINT',
-                                 'joint_uuid': bone.ppf_bone_physics.joint_uuid,
+                                 'joint_uuid': bone.s1_bone_physics.joint_uuid,
                                  'channel': channel})
         binding = by_target.get(key)
         if binding is None:
@@ -201,7 +204,7 @@ def _read_anchor_values(context, bone):
     state = read_state(context.scene)
     if state['mode'] == 'LEGACY' or state['document'] is None:
         return defaults
-    key = curves.target_key({'kind': 'JOINT', 'joint_uuid': bone.ppf_bone_physics.joint_uuid, 'channel': 'anchor'})
+    key = curves.target_key({'kind': 'JOINT', 'joint_uuid': bone.s1_bone_physics.joint_uuid, 'channel': 'anchor'})
     binding = next((b for b in state['document']['bindings'] if curves.target_key(b['target']) == key), None)
     if binding is None or not binding['enabled']:
         return defaults
@@ -219,7 +222,7 @@ def _read_anchor_values(context, bone):
 
 
 class PPF_OT_BoneRestoringControlsLoad(bpy.types.Operator):
-    bl_idname = 'ppf.bone_restoring_controls_load'
+    bl_idname = 's1_ppf.bone_restoring_controls_load'
     bl_label = '载入当前恢复参数'
     bl_description = '读取固定SI参数或上次构建实际K/C；自动值属于上次构建，不冒充材质或形状改变后的当前值。载入不改变仿真数据'
     bl_options = {'REGISTER', 'UNDO'}
@@ -235,7 +238,7 @@ class PPF_OT_BoneRestoringControlsLoad(bpy.types.Operator):
 
 
 class PPF_OT_BoneRestoringControlsApply(bpy.types.Operator):
-    bl_idname = 'ppf.bone_restoring_controls_apply'
+    bl_idname = 's1_ppf.bone_restoring_controls_apply'
     bl_label = '应用当前恢复参数'
     bl_description = '只把改动的轴写成固定物理刚度/阻尼；未修改通道保留自动质量适配或原曲线。位置连接须显式勾选，零值写入启用的零曲线'
     bl_options = {'REGISTER', 'UNDO'}
@@ -252,7 +255,7 @@ class PPF_OT_BoneRestoringControlsApply(bpy.types.Operator):
 
 
 class PPF_OT_BoneRestoringPhysicalNew(bpy.types.Operator):
-    bl_idname='ppf.bone_restoring_physical_new'
+    bl_idname='s1_ppf.bone_restoring_physical_new'
     bl_label='设置固定刚度'
     bl_description='显式输入新的固定刚度和阻尼，确认后立即替换此通道；零初值是新输入，不代表预设实际值。其他通道保留'
     bl_options={'REGISTER','UNDO'}
@@ -286,10 +289,10 @@ class PPF_OT_BoneRestoringPhysicalNew(bpy.types.Operator):
 
 def _material_plan(context, arm, bone, material_id, mask):
     validate_proxy_owner(arm, bone)
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     paths = [path for block, label in ((context.scene, 'scene'), (arm.data, 'armature data'), (arm, 'armature object'))
              for path in _owner_animation_paths(block, label)]
-    prefix = bone.path_from_id() + '.ppf_bone_physics.'
+    prefix = bone.path_from_id() + '.s1_bone_physics.'
     fields = set()
     if mask.get('material'): fields.update(('material_preset','solid_model','solid_young_modulus','solid_poisson_ratio','solid_deformation_damping'))
     if mask.get('mass'): fields.update(('mass_mode','density'))
@@ -320,9 +323,9 @@ def apply_chain_preset(context, preset_id, scope='SELECTED', mask=None):
     if mask.get('restoring'):
         for bone in bones:
             paths=[path for block,label in ((context.scene,'scene'),(arm.data,'armature data'),(arm,'armature object')) for path in _owner_animation_paths(block,label)]
-            prefix=bone.path_from_id()+'.ppf_bone_physics.'
+            prefix=bone.path_from_id()+'.s1_bone_physics.'
             fields=('soft_limit_policy','soft_limit_frequency_hz','soft_limit_strength')
-            cp=bone.path_from_id()+'.ppf_bone_restoring_controls.'
+            cp=bone.path_from_id()+'.s1_bone_restoring_controls.'
             if any(any(path==prefix+f or path.startswith(prefix+f+'[') for f in fields) or path.startswith(cp) for path in paths): raise ValueError(bone.name+': selected restoring fields are animated')
     preset = CHAIN_PRESETS[preset_id]
     plans = [_material_plan(context, arm, bone, preset.material_id, mask) for bone in bones] if mask.get('material') or mask.get('mass') else []
@@ -366,7 +369,7 @@ def apply_chain_preset(context, preset_id, scope='SELECTED', mask=None):
     # Validate ownership and animation before any writes.
     groups = []
     for bone in bones if plans else []:
-        settings=bone.ppf_bone_physics
+        settings=bone.s1_bone_physics
         group=_owned_group(settings,'SOLID' if settings.physical_model=='SOFT' else 'PDRD')
         if settings.proxy is None or context.scene.objects.get(settings.proxy.name)!=settings.proxy or group is None or sum(g.uuid==settings.group_uuid for g in iterate_active_object_groups(context.scene))!=1:
             raise ValueError(bone.name+': proxy or material ownership invalid')
@@ -385,8 +388,8 @@ def apply_chain_preset(context, preset_id, scope='SELECTED', mask=None):
             _density_plan(settings,group,values['density'])
     snapshots = [(settings, snapshot_rna(settings), group, snapshot_rna(group))
                  for (settings, _), group in zip(plans, groups)]
-    curve_snapshot = snapshot_rna(context.scene.ppf_restoring_curves)
-    control_snapshots = [(bone, snapshot_rna(bone.ppf_bone_physics), snapshot_rna(bone.ppf_bone_restoring_controls)) for bone in target_bones]
+    curve_snapshot = snapshot_rna(context.scene.s1_restoring_curves)
+    control_snapshots = [(bone, snapshot_rna(bone.s1_bone_physics), snapshot_rna(bone.s1_bone_restoring_controls)) for bone in target_bones]
     try:
         with material_write_guard():
             for ((settings, values), group) in zip(plans, groups):
@@ -414,10 +417,10 @@ def apply_chain_preset(context, preset_id, scope='SELECTED', mask=None):
         strength_bend = frequency_to_strength(preset.bend_hz)
         strength_twist = frequency_to_strength(preset.twist_hz)
         for bone in target_bones:
-            bone.ppf_bone_physics.soft_limit_policy='AUTO_INERTIA'
-            bone.ppf_bone_physics.soft_limit_frequency_hz=max(10.,2.*max(preset.bend_hz,preset.twist_hz))
-            bone.ppf_bone_physics.soft_limit_strength=1.
-            controls = bone.ppf_bone_restoring_controls
+            bone.s1_bone_physics.soft_limit_policy='AUTO_INERTIA'
+            bone.s1_bone_physics.soft_limit_frequency_hz=max(10.,2.*max(preset.bend_hz,preset.twist_hz))
+            bone.s1_bone_physics.soft_limit_strength=1.
+            controls = bone.s1_bone_restoring_controls
             controls.bend_strength = strength_bend
             controls.twist_strength = strength_twist
             controls.damping_ratio = preset.damping_ratio
@@ -425,8 +428,8 @@ def apply_chain_preset(context, preset_id, scope='SELECTED', mask=None):
             controls.anchor_damping_ratio = preset.damping_ratio
             controls.anchor_status = '已应用链预设自动连接；按构建有效质量适配'
             controls.apply_anchor = False
-            controls.loaded_joint_uuid = bone.ppf_bone_physics.joint_uuid
-            controls.loaded_bone_uuid = bone.ppf_bone_physics.bone_uuid
+            controls.loaded_joint_uuid = bone.s1_bone_physics.joint_uuid
+            controls.loaded_bone_uuid = bone.s1_bone_physics.bone_uuid
             controls.draft_loaded = True
             controls.physical_draft_loaded = False
             controls.physical_available = (False,)*4
@@ -435,15 +438,15 @@ def apply_chain_preset(context, preset_id, scope='SELECTED', mask=None):
             for settings, snapshot, group, group_snapshot in snapshots:
                 restore_rna(settings, snapshot); restore_rna(group, group_snapshot)
             for bone, settings_snapshot, controls_snapshot in control_snapshots:
-                restore_rna(bone.ppf_bone_physics, settings_snapshot)
-                restore_rna(bone.ppf_bone_restoring_controls, controls_snapshot)
-            restore_rna(context.scene.ppf_restoring_curves, curve_snapshot)
+                restore_rna(bone.s1_bone_physics, settings_snapshot)
+                restore_rna(bone.s1_bone_restoring_controls, controls_snapshot)
+            restore_rna(context.scene.s1_restoring_curves, curve_snapshot)
         raise
     return len(bones), len(target_bones), len(material_only_bones)
 
 
 class PPF_OT_BoneChainPresetApply(bpy.types.Operator):
-    bl_idname = 'ppf.bone_chain_preset_apply'
+    bl_idname = 's1_ppf.bone_chain_preset_apply'
     bl_label = '应用骨骼链预设'
     bl_description = '显式应用材质/质量起点和弯曲、扭转、锚点质量/惯量自适应恢复曲线'
     bl_options = {'REGISTER', 'UNDO'}
@@ -452,7 +455,7 @@ class PPF_OT_BoneChainPresetApply(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            state = context.window_manager.ppf_bone_preset_library
+            state = context.window_manager.s1_bone_preset_library
             mask = {key: getattr(state, 'apply_'+key) for key in ('restoring','material','mass')}
             if not any(mask.values()):
                 self.report({'INFO'}, '未选择应用内容，未做修改'); return {'CANCELLED'}
@@ -479,4 +482,7 @@ def register():
 
 def unregister():
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

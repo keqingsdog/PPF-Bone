@@ -50,7 +50,9 @@ def sample_parent_motion(context, armature, parent_bone_name: str,
         for offset in range(frame_count):
             sample_frame = start_frame + offset
             scene.frame_set(sample_frame)
-            context.view_layer.update()
+            from .sampling_scope import needs_view_layer_update
+            if needs_view_layer_update():
+                context.view_layer.update()
             pose_bone = armature.pose.bones.get(parent_bone_name)
             if pose_bone is None:
                 raise ValueError(f"BLENDER_BONE_INVALID: missing nonphysical parent bone {parent_bone_name!r}")
@@ -79,7 +81,7 @@ def prepare_parent_track(armature, parent_bone_name):
     parent = armature.pose.bones[parent_bone_name]
     chain = []
     current = parent
-    while current is not None and not current.bone.ppf_bone_physics.enabled:
+    while current is not None and not current.bone.s1_bone_physics.enabled:
         chain.append(current)
         current = current.parent
     request = dict(arm=armature, parent=parent, ancestor=current, chain=chain,
@@ -151,7 +153,7 @@ def finish_parent_track(request, initial_world):
         return 'root_motion', dict(mode='kinematic', authoring='object_world_trs',
             initial_frame=_frame(initial_world, 'automatic parent initial'), keys=request['keys'])
     return 'physical_ancestor_bridge_v1', dict(version=1,
-        ancestor_bone_uuid=ancestor.bone.ppf_bone_physics.bone_uuid,
-        ancestor_body_uuid=ancestor.bone.ppf_bone_physics.body_uuid,
+        ancestor_bone_uuid=ancestor.bone.s1_bone_physics.bone_uuid,
+        ancestor_body_uuid=ancestor.bone.s1_bone_physics.body_uuid,
         ancestor_bone_name=ancestor.name, ancestor_to_parent_blender=request['reference'].tolist(),
         chain=request['records'])

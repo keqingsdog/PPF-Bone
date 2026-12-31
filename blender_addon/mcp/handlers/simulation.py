@@ -47,7 +47,7 @@ def transfer_data():
 
     _require_operator_poll(SOLVER_OT_Transfer, "transfer data")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.solver.transfer()
+    bpy.ops.s1_solver.transfer()
     return {
         "message": "Data transfer initiated",
         "current_status": com.info.status.value,
@@ -61,7 +61,7 @@ def run_simulation():
 
     _require_operator_poll(SOLVER_OT_Run, "start simulation")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.solver.run()
+    bpy.ops.s1_solver.run()
     return {
         "message": "Simulation started",
         "current_status": com.info.status.value,
@@ -75,7 +75,7 @@ def resume_simulation():
 
     _require_operator_poll(SOLVER_OT_Resume, "resume simulation")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.solver.resume()
+    bpy.ops.s1_solver.resume()
     return {
         "message": "Simulation resumed",
         "current_status": com.info.status.value,
@@ -109,7 +109,7 @@ def update_params():
 
     _require_operator_poll(SOLVER_OT_UpdateParams, "update parameters")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.solver.update_params()
+    bpy.ops.s1_solver.update_params()
     return {
         "message": "Parameter update initiated",
         "current_status": com.info.status.value,
@@ -123,7 +123,7 @@ def delete_remote_data():
 
     _require_operator_poll(SOLVER_OT_DeleteRemoteData, "delete remote data")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.solver.delete_remote_data()
+    bpy.ops.s1_solver.delete_remote_data()
     return {
         "message": "Remote data deletion initiated",
         "current_status": com.info.status.value,
@@ -137,7 +137,7 @@ def fetch_animation():
 
     _require_operator_poll(SOLVER_OT_FetchData, "fetch animation")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.solver.fetch_remote_data()
+    bpy.ops.s1_solver.fetch_remote_data()
     return {
         "message": "Animation fetch initiated",
         "current_status": com.info.status.value,
@@ -151,7 +151,7 @@ def clear_local_animation():
 
     _require_operator_poll(SOLVER_OT_ClearAnimation, "clear animation")
     # Use bpy.ops since the operator contains complex clear logic
-    bpy.ops.solver.clear_animation()
+    bpy.ops.s1_solver.clear_animation()
     return "Local animation data cleared"
 
 
@@ -233,7 +233,7 @@ def resume_simulation_from(frame: int):
         if saved_frame == target:
             target_index = i
     state.checkpoint_frames_index = target_index
-    bpy.ops.solver.resume_from("EXEC_DEFAULT")
+    bpy.ops.s1_solver.resume_from("EXEC_DEFAULT")
     return {
         "message": f"Resuming simulation from checkpoint frame {target}",
         "current_status": com.info.status.value,
@@ -311,7 +311,7 @@ def export_usd(filepath: str):
             (crate), .usda (ASCII), .usd or .usdz (package). The parent
             directory must already exist.
     """
-    return _export_sim_cache(bpy.ops.solver.export_usd, filepath, "USD")
+    return _export_sim_cache(bpy.ops.s1_solver.export_usd, filepath, "USD")
 
 
 @mcp_handler
@@ -328,7 +328,7 @@ def export_alembic(filepath: str):
             blend-relative prefix is resolved. The parent directory must
             already exist.
     """
-    return _export_sim_cache(bpy.ops.solver.export_alembic, filepath, "Alembic")
+    return _export_sim_cache(bpy.ops.s1_solver.export_alembic, filepath, "Alembic")
 
 
 @mcp_handler
@@ -542,7 +542,7 @@ def abort_bake():
     This stops the bake inside Blender. abort_operation stops an operation on
     the solver server, which is a different job.
     """
-    return _request_abort(_bake_job_state(), bpy.ops.solver.bake_abort, "bake")
+    return _request_abort(_bake_job_state(), bpy.ops.s1_solver.bake_abort, "bake")
 
 
 @mcp_handler
@@ -572,7 +572,7 @@ def abort_static_deformation_capture():
     """
     return _request_abort(
         _static_capture_job_state(),
-        bpy.ops.solver.capture_abort,
+        bpy.ops.s1_solver.capture_abort,
         "STATIC deformation capture",
     )
 
@@ -598,7 +598,7 @@ def abort_pin_deformation_capture():
     """
     return _request_abort(
         _pin_capture_job_state(),
-        bpy.ops.solver.pin_capture_abort,
+        bpy.ops.s1_solver.pin_capture_abort,
         "pin deformation capture",
     )
 

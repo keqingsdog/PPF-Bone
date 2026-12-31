@@ -10,7 +10,7 @@ _KINDS = frozenset(('scene', 'material', 'pin'))
 def _fields(kind):
     if kind not in _KINDS:
         raise ValueError('Unknown profile selection kind')
-    return kind + '_profile_path', kind + '_profile_selection', '_ppf_' + kind + '_profile_name_v1'
+    return kind + '_profile_path', kind + '_profile_selection', '_s1_' + kind + '_profile_name_v1'
 
 def validate_name(name):
     if not isinstance(name, str) or name in ('', 'NONE') or '\x00' in name:

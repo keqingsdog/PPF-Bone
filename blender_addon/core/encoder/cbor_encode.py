@@ -19,9 +19,13 @@ get cbor2 via ``blender_manifest.toml``; the rig prepares it through
 
 from __future__ import annotations
 
+from tempfile import SpooledTemporaryFile
+from itertools import islice
+
 import numpy as np
 
 SCHEMA_VERSION = 2
+_MEMORY_LIMIT = 128_000_000
 
 
 def _write_xyz_float_rows(encoder, value):
@@ -112,19 +116,196 @@ def dumps_envelope(kind: str, payload) -> bytes:
     cbor2 = get_cbor2()
 
     envelope = {"version": SCHEMA_VERSION, "kind": kind, "payload": payload}
-    import tempfile
-
-    print(f"[PPF encode] {kind}: disk CBOR begin", flush=True)
-    # TMPDIR must name disk-backed storage in the launch environment.
-    # The producer tree remains unchanged; only the output sink differs.
-    with tempfile.TemporaryFile(mode="w+b", prefix="ppf-cbor-") as stream:
+    # The spool starts with BytesIO and only opens a disk file when the
+    # encoded payload reaches the memory limit, with no estimation pass.
+    with SpooledTemporaryFile(max_size=_MEMORY_LIMIT - 1, mode="w+b",
+                              prefix="ppf-cbor-") as stream:
         cbor2.dump(envelope, stream, default=_numpy_default)
-        stream.flush()
         size = stream.tell()
-        print(f"[PPF encode] {kind}: disk CBOR complete ({size} bytes)", flush=True)
         stream.seek(0)
         data = stream.read()
         if len(data) != size:
             raise OSError("Incomplete staged CBOR read")
-    print(f"[PPF encode] {kind}: bytes ready", flush=True)
     return data
+
+
+def _splittable_tree(root, minimum=8192):
+    """Return container identities to split, or None for non-owned/RNA data.
+
+    Preflight is deliberately synchronous: no value of an unverified tree is
+    retained across a UI tick. Only plain Python values and owned NumPy memory
+    may enter the yielding writer. Shared objects are visited once.
+    """
+    expanded = set()
+    done = {}
+    visiting = set()
+
+    def inspect(value):
+        kind = type(value)
+        if value is None or kind in (bool, int, float, str, bytes):
+            return False
+        if isinstance(value, np.generic):
+            if value.dtype.hasobject: raise TypeError('object scalar')
+            return False
+        if kind is np.ndarray:
+            if value.dtype.hasobject: raise TypeError('object array')
+            base = value
+            while isinstance(base, np.ndarray) and base.base is not None:
+                base = base.base
+            if not (isinstance(base, np.ndarray) and base.base is None or isinstance(base, bytes)):
+                raise TypeError('unowned array')
+            return False
+        if kind not in (dict, list, tuple):
+            raise TypeError('non-plain value')
+        identity = id(value)
+        if identity in visiting: raise TypeError('cyclic container')
+        if identity in done:
+            return done[identity]
+        visiting.add(identity)
+        large = len(value) >= minimum
+        # Pin maps commonly share one plain configuration for many integer
+        # vertex indices. Validate that pattern without a Python call per key.
+        if kind is dict and large:
+            first = next(iter(value.values()))
+            if (all(type(key) is int for key in value)
+                    and all(item is first for item in value.values())):
+                inspect(first)
+                visiting.remove(identity)
+                done[identity] = True
+                expanded.add(identity)
+                return True
+        if kind is dict:
+            for key, item in value.items():
+                large = inspect(key) or large
+                large = inspect(item) or large
+        else:
+            for item in value:
+                large = inspect(item) or large
+        visiting.remove(identity)
+        done[identity] = large
+        if large: expanded.add(identity)
+        return large
+
+    try:
+        inspect(root)
+    except (TypeError, RecursionError):
+        return None
+    return expanded
+
+
+def _large_container_hint(payload, minimum=8192):
+    """Bounded probe: small common payloads retain the original fast path."""
+    if type(payload) is dict:
+        pins = payload.get("pin_config")
+        if type(pins) is dict:
+            for mapping in pins.values():
+                if type(mapping) is dict and len(mapping) >= minimum:
+                    return True
+    pending = [(payload, 0)]
+    inspected = 0
+    while pending and inspected < 64:
+        value, depth = pending.pop()
+        inspected += 1
+        if type(value) not in (dict, list, tuple):
+            continue
+        if len(value) >= minimum:
+            return True
+        if depth >= 4:
+            continue
+        children = value.values() if type(value) is dict else value
+        for index, child in enumerate(children):
+            if index >= 8:
+                break
+            if type(child) in (dict, list, tuple):
+                pending.append((child, depth + 1))
+    return False
+
+
+def dumps_envelope_steps(kind: str, payload):
+    """Encode a proven plain-data tree in bounded groups on the UI thread."""
+    if not _large_container_hint(payload):
+        return dumps_envelope(kind, payload)
+    expanded = _splittable_tree(payload)
+    if not expanded:
+        return dumps_envelope(kind, payload)
+    from ..module import get_cbor2
+    cbor2 = get_cbor2()
+    with SpooledTemporaryFile(max_size=_MEMORY_LIMIT - 1, mode="w+b", prefix="ppf-cbor-") as stream:
+        encoder = cbor2.CBOREncoder(stream, default=_numpy_default)
+
+        def write_batch(batch, is_map):
+            value = dict(batch) if is_map else batch
+            raw = cbor2.dumps(value, default=_numpy_default)
+            n = len(batch)
+            header = 1 if n < 24 else 2 if n < 256 else 3 if n < 65536 else 5
+            encoder.write(raw[header:])
+
+        def write(value):
+            value_type = type(value)
+            if value_type is dict and id(value) in expanded:
+                encoder.encode_length(5, len(value))
+                first = next(iter(value.values()), None)
+                if (len(value) >= 8192 and id(first) not in expanded
+                        and all(type(key) is int for key in value)
+                        and all(item is first for item in value.values())):
+                    items = iter(value.items())
+                    while True:
+                        batch = list(islice(items, 1024))
+                        if not batch:
+                            break
+                        write_batch(batch, True)
+                        yield ("Encoding binary payload...", 0, 1)
+                    return
+                batch = []
+                for key, item in value.items():
+                    if id(key) in expanded or id(item) in expanded:
+                        if batch:
+                            write_batch(batch, True)
+                            batch.clear()
+                            yield ("Encoding binary payload...", 0, 1)
+                        yield from write(key)
+                        yield from write(item)
+                    else:
+                        batch.append((key, item))
+                        if len(batch) == 1024:
+                            write_batch(batch, True)
+                            batch.clear()
+                            yield ("Encoding binary payload...", 0, 1)
+                if batch:
+                    write_batch(batch, True)
+                    yield ("Encoding binary payload...", 0, 1)
+            elif value_type in (list, tuple) and id(value) in expanded:
+                encoder.encode_length(4, len(value))
+                batch = []
+                for item in value:
+                    if id(item) in expanded:
+                        if batch:
+                            write_batch(batch, False)
+                            batch.clear()
+                            yield ("Encoding binary payload...", 0, 1)
+                        yield from write(item)
+                    else:
+                        batch.append(item)
+                        if len(batch) == 1024:
+                            write_batch(batch, False)
+                            batch.clear()
+                            yield ("Encoding binary payload...", 0, 1)
+                if batch:
+                    write_batch(batch, False)
+                    yield ("Encoding binary payload...", 0, 1)
+            else:
+                encoder.encode(value)
+
+        encoder.encode_length(5, 3)
+        encoder.encode("version")
+        encoder.encode(SCHEMA_VERSION)
+        encoder.encode("kind")
+        encoder.encode(kind)
+        encoder.encode("payload")
+        yield from write(payload)
+        size = stream.tell()
+        stream.seek(0)
+        result = stream.read()
+        if len(result) != size:
+            raise OSError("Incomplete staged CBOR read")
+        return result

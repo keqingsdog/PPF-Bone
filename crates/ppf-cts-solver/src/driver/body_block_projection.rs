@@ -59,10 +59,33 @@ pub fn assemble(vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize],
 
 pub struct SparseBodyMatrix { pub body_count:usize, pub free:Vec<usize>, pub blocks:std::collections::BTreeMap<(usize,usize),[[f32;6];6]> }
 
+pub struct SparseBodyMatrixF64 { pub body_count:usize, pub free:Vec<usize>, pub blocks:std::collections::BTreeMap<(usize,usize),[[f64;6];6]> }
+
 pub struct FlatBodyMatrix {
     pub body_count: usize,
     pub free: Vec<usize>,
     pub blocks: Vec<((usize, usize), [[f32; 6]; 6])>,
+}
+
+pub struct FlatBodyMatrixF64 {
+    pub body_count: usize,
+    pub free: Vec<usize>,
+    pub blocks: Vec<((usize, usize), [[f64; 6]; 6])>,
+}
+
+pub fn assemble_sparse_f64(vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize],
+                blocks: &[Block], body_base: usize, joints: &[Joint<'_>],
+                pair_limit: Option<usize>,
+) -> Result<SparseBodyMatrixF64, &'static str> {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fast = *FAST.get_or_init(|| enabled("PPF_SPARSE_CAPTURE_ARITH"));
+    let compact = *COMPACT.get_or_init(|| enabled("PPF_SPARSE_CAPTURE_COMPACT"));
+    if compact {
+        compact::assemble_f64(vbody, prot, bodies, free, blocks, body_base, joints, pair_limit)
+    } else {
+        assemble_sparse_f64_impl(vbody, prot, bodies, free, blocks, body_base, joints, pair_limit, fast)
+    }
 }
 
 pub fn assemble_sparse(vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize],
@@ -104,6 +127,26 @@ fn assemble_sparse_impl(
     vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize], blocks: &[Block],
     body_base: usize, joints: &[Joint<'_>], pair_limit: Option<usize>, fast: bool,
 ) -> Result<SparseBodyMatrix, &'static str> {
+    let f64_mat = assemble_sparse_f64_impl(vbody, prot, bodies, free, blocks, body_base, joints, pair_limit, fast)?;
+    let mut converted = std::collections::BTreeMap::new();
+    for (key, block) in f64_mat.blocks {
+        let mut dst = [[0f32; 6]; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                dst[i][j] = block[i][j] as f32;
+                if !dst[i][j].is_finite() { return Err("nonfinite result"); }
+            }
+        }
+        converted.insert(key, dst);
+    }
+    Ok(SparseBodyMatrix { body_count: f64_mat.body_count, free: f64_mat.free, blocks: converted })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_sparse_f64_impl(
+    vbody: &[u32], prot: &[f32], bodies: usize, free: &[usize], blocks: &[Block],
+    body_base: usize, joints: &[Joint<'_>], pair_limit: Option<usize>, fast: bool,
+) -> Result<SparseBodyMatrixF64, &'static str> {
     if prot.len()!=vbody.len().checked_mul(3).ok_or("extent")? {return Err("prot extent");}
     let mut slots=vec![None;bodies];
     for (i,&b) in free.iter().enumerate() {if b>=bodies || slots[b].replace(i).is_some(){return Err("free body mapping");}}
@@ -170,7 +213,12 @@ fn assemble_sparse_impl(
             }
         }}
     }
-    let mut converted=std::collections::BTreeMap::new(); for (key,block) in out {let mut dst=[[0f32;6];6]; for i in 0..6 {for j in 0..6 {dst[i][j]=block[i][j] as f32;if !dst[i][j].is_finite(){return Err("nonfinite result");}}} converted.insert(key,dst);} Ok(SparseBodyMatrix{body_count:bodies,free:free.to_vec(),blocks:converted})
+    for block in out.values() {
+        if block.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("nonfinite result");
+        }
+    }
+    Ok(SparseBodyMatrixF64 { body_count: bodies, free: free.to_vec(), blocks: out })
 }
 
 

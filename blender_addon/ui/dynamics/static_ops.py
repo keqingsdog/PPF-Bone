@@ -31,7 +31,7 @@ def _get_selected_assigned(group):
 class OBJECT_OT_AddStaticOp(Operator):
     """Add a move/spin/scale op to the selected static object"""
 
-    bl_idname = "object.add_static_op"
+    bl_idname = "s1_object.add_static_op"
     bl_label = "Add Static Op"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -77,7 +77,7 @@ class OBJECT_OT_AddStaticOp(Operator):
 class OBJECT_OT_RemoveStaticOp(Operator):
     """Remove the selected static op"""
 
-    bl_idname = "object.remove_static_op"
+    bl_idname = "s1_object.remove_static_op"
     bl_label = "Remove Static Op"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -103,7 +103,7 @@ class OBJECT_OT_RemoveStaticOp(Operator):
 class OBJECT_OT_MoveStaticOp(Operator):
     """Reorder the selected static op"""
 
-    bl_idname = "object.move_static_op"
+    bl_idname = "s1_object.move_static_op"
     bl_label = "Move Static Op"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -143,4 +143,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

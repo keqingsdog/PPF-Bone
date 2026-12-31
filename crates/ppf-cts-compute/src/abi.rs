@@ -632,6 +632,17 @@ mod bound {
             bytes: usize,
             err: *mut BeError,
         ) -> i32;
+        /// CUDA's pinned scalar readback. `first` is an ELEMENT index (not a
+        /// byte offset) and `count` is in f32 elements. The library reads only
+        /// a small scalar window through its pinned staging buffer.
+        pub fn be_read_scalars(
+            be: *mut BeBackend,
+            handle: Handle,
+            first: u32,
+            dst: *mut f32,
+            count: u32,
+            err: *mut BeError,
+        ) -> i32;
         pub fn be_copy(
             be: *mut BeBackend,
             dst: Handle,
@@ -1576,6 +1587,46 @@ mod device_impl {
                 return Err(fault_from(code, &err, "be_read"));
             }
             Ok(())
+        }
+
+        fn read_scalars_f32(
+            &mut self,
+            handle: Handle,
+            first: usize,
+            dst: &mut [f32],
+        ) -> Result<bool, Fault> {
+            // Only the CUDA library routes this symbol through pinned staging
+            // memory. Other backends either do not export it or keep the normal
+            // path, so the trait answer falls back to `be_read` untouched.
+            if self.info.backend != "cuda" || dst.is_empty() {
+                return Ok(false);
+            }
+            if first > u32::MAX as usize || dst.len() > u32::MAX as usize {
+                return Ok(false);
+            }
+            let mut err = BeError::slot();
+            // Safety: the window and destination are validated by the library;
+            // `first` and `dst.len()` have been checked to fit the u32 ABI.
+            let code = unsafe {
+                be_read_scalars(
+                    self.backend,
+                    handle,
+                    first as u32,
+                    dst.as_mut_ptr(),
+                    dst.len() as u32,
+                    &mut err,
+                )
+            };
+            if code == status::OK {
+                return Ok(true);
+            }
+            if code == status::MISUSE {
+                // Window/shape refusal: let the caller run the original
+                // `be_read`, which will report the same refusal with the
+                // established error path rather than losing it here.
+                return Ok(false);
+            }
+            Err(fault_from(code, &err, "be_read_scalars"))
         }
 
         /// THE ADDRESS, WHERE THE LIBRARY HAS ONE. A NULL answer is not a
