@@ -30,47 +30,32 @@
 //! | the CCD line search: the traversal, the pair filters and all four ACCD sweeps (`contact/ccd_sweep.kernel.cpp` over `contact/accd.hpp`) | the seed, the dispatch order, and the reduce over the two per-primitive arrays |
 //! | the pierce predicate and the allowance rule (`intersection.rs`) | which pairs are candidates |
 //!
-//! Not one force, Hessian, distance or barrier term is computed in this file,
-//! and with the line search on the device not one time of impact is either: no
-//! candidate pair is held anywhere.
+//! Dynamic contacts are assembled in two passes. A read-only walk appends
+//! (query, primitive) pairs, counting even the pairs past the end of a list.
+//! Only the four counts return to the host. If a list was short, we can grow
+//! and repeat every walk before any force, block or friction record is written.
 //!
-//! # The scatter is serial, and that is not a performance compromise
-//!
-//! `compute::atomic_add` on the host seam is a plain read, add and write back,
-//! so two contacts sharing a vertex or a CSR slot make a parallel scatter a
-//! DATA RACE rather than a different fold order. Every pass below evaluates
-//! over disjoint candidate ranges and scatters in one serial pass in ascending
-//! pair order, which is also what makes the assembled matrix independent of the
-//! thread count.
-//!
-//! NOTHING HERE CUTS A RANGE ITSELF. Which passes may be split and which must
-//! run as one ascending pass is DECLARED, in `super::kernels`, as each row's
-//! `Scatter`; the backend reads that and decides the width. The four
-//! narrow-phase visitors and the three collision-mesh ones are `Disjoint`,
-//! because each candidate pair writes its own staging slot and folds nothing;
-//! the force scatters that read those slots are `Atomic`, which is what keeps
-//! them serial.
-//!
-//! # The candidate set is chunked, and the chunk bound is memory
-//!
-//! One candidate pair stages 144 floats of extended Hessian, so a scene with a
-//! million candidates would stage half a gigabyte. The walk therefore runs in
-//! fixed-size chunks: evaluate a chunk in parallel, scatter it, move on. Chunks
-//! are taken in ascending order and each is scattered before the next is
-//! evaluated, so the result is the same at any chunk size.
+//! Each embed dispatch gets a contiguous span of one list. The four kinds
+//! share a dynamic-block reserve until it fills. On the host, only scratch
+//! probes and disjoint collection run in parallel. List claims and deposits
+//! stay ordered so split dispatches preserve the fp32 accumulation order.
 
 use crate::data::{DataSet, ParamSet};
 
 use super::ccd::{self, Filter};
 use ppf_cts_compute::{AllocLabel, Device, EncoderExt, Fault, Pod, ReadbackBuffer, StagedBuffer};
 use super::kernels::OverlapFirstFlaggedLeafArgs;
-use super::dyncsr::DynCsrMat;
+use super::dyncsr::{BLOCKS_PER_PAIR, DeviceStaging, DynCsrMat};
+#[cfg(feature = "cpu")]
+use super::kernels::{ContactEdgeEdgeCollectArgs, ContactEdgeEdgeGatherArgs};
+#[cfg(all(test, feature = "cpu"))]
+use super::kernels::ContactEdgeEdgeTraverseArgs;
 use super::fixedcsr::FixedCsr;
 use super::friction_memory::FrictionMemoryRefs;
 use super::intersection::{self, Report};
 use super::kernels::{
     AabbEdgeContactQueryArgs, AabbEdgeContactQueryMaskedArgs, AabbEdgeScanQueryArgs,
-    AabbEdgeScanQueryMaskedArgs,
+    AabbEdgeScanQueryMaskedArgs, AabbQualityArgs,
     AabbLeafActiveArgs, AabbPointContactQueryArgs, AabbPointContactQueryMaskedArgs,
     AabbVertexScanQueryMaskedArgs,
     AabbVertexScanQueryArgs, CcdCollisionEdgeEdgeArgs, CcdCollisionPointFaceC2mArgs,
@@ -78,7 +63,8 @@ use super::kernels::{
     CollisionEdgeEdgeTraverseArgs,
     CollisionPointFaceC2mTraverseArgs,
     CollisionPointFaceM2cTraverseArgs,
-    ContactEdgeEdgeTraverseArgs, ContactPointEdgeTraverseArgs, ContactPointFaceTraverseArgs, ContactPointPointTraverseArgs,
+    ContactEdgeEdgeListArgs, ContactPointEdgeListArgs, ContactPointFaceListArgs, ContactPointPointListArgs,
+    ContactEdgeEdgePairsArgs, ContactPointEdgePairsArgs, ContactPointFacePairsArgs, ContactPointPointPairsArgs,
     EdgeCentroidArgs, FaceCentroidArgs, VecFillArgs, VecFillU32Args,
     VertexCentroidArgs};
 use super::lbvh::{self, Aabb, Tree};
@@ -98,6 +84,55 @@ enum Kind {
     EdgeEdge,
 }
 
+// Common fork fields for all four pair embeds. With memory disabled,
+// residual is a live placeholder for the unused handles in the arena ABI.
+macro_rules! embed_record {
+    ($ty:ident, $a:ident, $force:ident, $out_fixed_value:ident, $dyn_stage:ident, $queries:ident;
+     $($field:ident $(: $value:expr)?),* $(,)?) => {
+        $ty {
+            x0: $a.x0,
+            x: $a.x,
+            vertex_prop: $a.vertex_prop,
+            start_link_index: $a.start_link.index,
+            start_link_offset: $a.start_link.offset,
+            has_start_link: $a.start_link.present,
+            fixed_index: $a.fixed_index,
+            fixed_offset: $a.fixed_offset,
+            fixed_value: $a.fixed_value,
+            row_count: $a.row_count,
+            friction_mode: $a.friction_mode,
+            friction_eps: $a.friction_eps,
+            residual: $a.residual,
+            memory_word0: $a.memory.map_or($a.residual, |m| m.memory_word0),
+            memory_word1: $a.memory.map_or($a.residual, |m| m.memory_word1),
+            memory_slip: $a.memory.map_or($a.residual, |m| m.memory_slip),
+            record_word0: $a.memory.map_or($a.residual, |m| m.record_word0),
+            record_word1: $a.memory.map_or($a.residual, |m| m.record_word1),
+            record_vertex: $a.memory.map_or($a.residual, |m| m.record_vertex),
+            record_float: $a.memory.map_or($a.residual, |m| m.record_float),
+            record_count: $a.memory.map_or($a.residual, |m| m.record_count),
+            memory_count: $a.memory.map_or(0, |m| m.memory_count),
+            record_capacity: $a.memory.map_or(0, |m| m.record_capacity),
+            mesh_memory_active: u32::from($a.memory.is_some()),
+            dt: $a.dt,
+            out_vertex_force: $force,
+            out_fixed_value: $out_fixed_value,
+            dyn_claim: $dyn_stage.claim,
+            dyn_row: $dyn_stage.row,
+            dyn_column: $dyn_stage.column,
+            dyn_block: $dyn_stage.block,
+            dyn_capacity: $dyn_stage.capacity,
+            statistics_contact_count: $a.statistics.contact_count,
+            statistics_contact_count_size: $a.statistics.contact_count_size,
+            statistics_object_index: $a.statistics.object_index,
+            statistics_object_index_size: $a.statistics.object_index_size,
+            count: $queries as u32,
+            seam_arena_count: 0,
+            $($field $(: $value)?),*
+        }
+    };
+}
+
 impl Kind {
     const ORDER: [Kind; 4] = [
         Kind::PointFace,
@@ -107,7 +142,113 @@ impl Kind {
     ];
 }
 
-/// The contact subsystem's per-run state.
+/// The pairs each contact kind's walk found, two words each (the query and the
+/// primitive it met), and the counters the walks claim slots from. Kept across
+/// steps, and grown only.
+///
+/// ONE READBACK FOR THE FOUR COUNTS, once every walk has run: a wait for the
+/// device a kind is most of the assembly's time in a scene of few contacts.
+#[derive(Default)]
+struct PairLists {
+    claim: ReadbackBuffer<u32>,
+    pair: [ppf_cts_compute::Buffer<u32>; Kind::ORDER.len()],
+}
+
+impl PairLists {
+    // A span uses u32 byte offsets. Buffer::size requests a quarter of
+    // headroom on growth, so budget that too for two words per pair.
+    const MOST: usize = (u32::MAX as usize / std::mem::size_of::<u32>()) * 4 / 5 / 2;
+
+    /// Zero the four counts, so a kind that walks nothing has found nothing.
+    fn start<D: Device>(&mut self, device: &mut D) -> FatalResult<()> {
+        let kinds = self.pair.len();
+        if self.claim.len() < kinds {
+            self.claim.size(device, kinds, AllocLabel("contact.pair_claim"))?;
+        }
+        device.fill_zero(self.claim.handle(), kinds * std::mem::size_of::<u32>())?;
+        Ok(())
+    }
+
+    /// What the walk of `kind` over `queries` queries writes: its counter, its
+    /// list, and how many pairs the list holds.
+    fn open<D: Device>(
+        &mut self,
+        device: &mut D,
+        kind: Kind,
+        queries: usize,
+    ) -> FatalResult<(ppf_cts_compute::Handle, ppf_cts_compute::Handle, u32)> {
+        let list = &mut self.pair[kind as usize];
+        // A query count is a sizing hint, never a bound on the walk.
+        let queries = queries.min(Self::MOST);
+        if list.len() < 2 * queries {
+            list.size(device, 2 * queries, AllocLabel("contact.pair_list"))?;
+        }
+        Ok((self.claim.span(kind as usize, 1), list.handle(), (list.len() / 2) as u32))
+    }
+
+    /// Read the counts back. A walk that found more than its list holds has
+    /// embedded nothing: its list grows to the count, and there is no answer
+    /// until the walks have run again. The walk counts every pair, held or not,
+    /// so the second walk of the same positions fits. More than `most` pairs of
+    /// a kind is fatal.
+    fn settle<D: Device>(
+        &mut self,
+        device: &mut D,
+        most: usize,
+    ) -> FatalResult<Option<[usize; Kind::ORDER.len()]>> {
+        self.claim.download(device)?;
+        let most = most.min(Self::MOST);
+        let found = std::array::from_fn(|i| self.claim.host()[i] as usize);
+        // Reject impossible counts before any list grows.
+        for kind in Kind::ORDER {
+            let claimed = found[kind as usize];
+            if claimed > most {
+                let capacity = self.pair[kind as usize].len() / 2;
+                return Err(Fatal::out_of_memory(format!(
+                    "solver driver: {claimed} contact pairs exceed the list limit \
+                     kind={kind:?} claimed={claimed} capacity={capacity} most={most}"
+                )));
+            }
+        }
+        let mut short = false;
+        for kind in Kind::ORDER {
+            let claimed = found[kind as usize];
+            let list = &mut self.pair[kind as usize];
+            let capacity = list.len() / 2;
+            if claimed > capacity {
+                let label = AllocLabel("contact.pair_list");
+                list.size(device, 2 * claimed, label).map_err(|fault| {
+                    let mut fatal = Fatal::from(fault);
+                    fatal.detail.push_str(&format!(
+                        " kind={kind:?} claimed={claimed} capacity={capacity} most={most}"
+                    ));
+                    fatal
+                })?;
+                // Offer the spare words too. The next walk overwrites every
+                // live slot, including any beyond the previous logical end.
+                let grown = (list.handle().allocated as usize / 2).min(most);
+                list.size(device, 2 * grown, label)?;
+                if std::env::var_os("PPF_CONTACT_PAIR_TRACE").is_some_and(|v| v == "1") {
+                    eprintln!(
+                        "PPF_CONTACT_PAIR_GROW kind={kind:?} claimed={claimed} \
+                         capacity={capacity} new_capacity={grown}"
+                    );
+                }
+                short = true;
+            }
+        }
+        Ok((!short).then_some(found))
+    }
+}
+
+/// The pairs one embed dispatch takes from its kind's list.
+struct PairSpan {
+    first: usize,
+    count: usize,
+    /// Every pair the kind listed.
+    found: usize,
+}
+
 /// Write a rest-pose static array to the device, once.
 ///
 /// # Safety
@@ -196,7 +337,7 @@ struct ContactQueryProbe {
 
 impl ContactQueryProbe {
     unsafe fn prepare<D: Device>(
-        &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs,
+        &mut self, device: &mut D, record: &ContactEdgeEdgeListArgs,
     ) -> Result<Option<ppf_cts_compute::Handle>, Fault> {
         let count = record.count as usize;
         let vertex_count = record.vertex_prop.size;
@@ -212,9 +353,8 @@ impl ContactQueryProbe {
         let trace = *TRACE.get_or_init(|| {
             std::env::var_os("PPF_CPU_EE_QUERY_PROBE_TRACE").is_some_and(|v| v == "1")
         });
-        let probe = ContactEdgeEdgeTraverseArgs {
-            // The production fused allocation uses 16 * count, so its
-            // u32 capacity cannot collide with this witness-only sentinel.
+        let probe = ContactEdgeEdgeListArgs {
+            // The ordinary list pass leaves dyn_capacity at zero.
             dyn_capacity: u32::MAX,
             statistics_contact_count_size: record.count,
             statistics_object_index_size: vertex_count,
@@ -242,7 +382,7 @@ impl ContactQueryProbe {
 
     #[cfg(feature = "cpu")]
     unsafe fn launch_ordered<D: Device>(
-        &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs,
+        &mut self, device: &mut D, record: &ContactEdgeEdgeListArgs,
     ) -> Result<bool, Fault> {
         let count = record.count as usize;
         let vertices = record.vertex_prop.size;
@@ -257,7 +397,7 @@ impl ContactQueryProbe {
             Err(Fault::Alloc { .. }) => return Ok(false),
             Err(fault) => return Err(fault),
         }
-        let probe = ContactEdgeEdgeTraverseArgs {
+        let probe = ContactEdgeEdgeListArgs {
             dyn_capacity: u32::MAX,
             statistics_contact_count_size: record.count,
             statistics_object_index_size: vertices,
@@ -266,7 +406,7 @@ impl ContactQueryProbe {
             ..*record
         };
         Ok(unsafe { device.launch_ordered_with_probe(
-            "contact.edge_edge.traverse", record, &probe, self.witness.handle(), record.count, None,
+            "contact.edge_edge.list", record, &probe, self.witness.handle(), record.count, None,
         )? }.is_some())
     }
 
@@ -393,13 +533,12 @@ impl ContactQueryProbe {
 #[derive(Default)]
 struct EdgePairCache {
     words: ppf_cts_compute::Buffer<u32>,
-    counts: Vec<u32>,
 }
 
 #[cfg(feature = "cpu")]
 impl EdgePairCache {
-    // Keep these in step with contact_narrow.kernel.cpp (no generated ABI
-    // changes): collect uses a reserved dyn_capacity, replay a reserved
+    // Keep these in step with contact_narrow.kernel.cpp. Speculative
+    // collection uses a reserved dyn_capacity, replay a reserved
     // node_count. The low five root bits carry the per-query pair limit.
     const COLLECT: u32 = u32::MAX - 1;
     const REPLAY: u32 = u32::MAX;
@@ -417,15 +556,12 @@ impl EdgePairCache {
         })
     }
 
-    unsafe fn records<D: Device>(
-        &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs, shell_layout: bool,
-        pair_limit: usize,
-    ) -> Result<Option<(ContactEdgeEdgeTraverseArgs, ContactEdgeEdgeTraverseArgs, u32)>, Fault> {
-        let fallback = |_| Ok(None);
-        let count = record.count as usize;
+    fn supported<D: Device>(
+        device: &D, record: &ContactEdgeEdgeListArgs, shell_layout: bool,
+    ) -> bool {
         let vertices = record.vertex_prop.size;
         let params = record.edge_param.size;
-        if !shell_layout || !device.supports_empty_claim_probe() || count == 0
+        !(!shell_layout || !device.supports_empty_claim_probe() || record.count == 0
             || (record.has_start_link != 0 && (!super::ordered_geom_cache::options().linked
                 || !matches!(record.has_start_link, 1..=3)
                 || record.start_link_offset.size <= vertices))
@@ -436,24 +572,28 @@ impl EdgePairCache {
             || record.count.checked_mul(2) != Some(record.edge.size)
             || vertices.checked_mul(3).is_none_or(|n| n > record.x.size)
             || record.node_count.checked_mul(2).is_none_or(|n| n > record.node.size)
-            || record.tree_aabb.size != record.node_count || record.root >= record.node_count
-        {
+            || record.tree_aabb.size != record.node_count || record.root >= record.node_count)
+    }
+
+    unsafe fn records<D: Device>(
+        &mut self, device: &mut D, record: &ContactEdgeEdgeListArgs, shell_layout: bool,
+        pair_limit: usize,
+    ) -> Result<Option<(ContactEdgeEdgeListArgs, ContactEdgeEdgeListArgs, u32)>, Fault> {
+        let fallback = |_| Ok(None);
+        let count = record.count as usize;
+        if !Self::supported(device, record, shell_layout) {
             return fallback("unsupported");
         }
+        let vertices = record.vertex_prop.size;
+        let params = record.edge_param.size;
         let _phase = crate::driver::phase::start("assembly.contact.edge_edge.pair_collect");
         let budget_words = Self::MAX_BYTES / std::mem::size_of::<u32>();
-        // Two header words per query in the memory budget: the device header
-        // and its readback. Pair payload stays in the device allocation.
-        let limit = pair_limit.min((budget_words / count).saturating_sub(2)
+        let limit = pair_limit.min((budget_words / count).saturating_sub(1)
                                                  / Self::PAIR_WORDS);
         if limit == 0 {
             return fallback("budget");
         }
         let words = count * (1 + Self::PAIR_WORDS * limit);
-        if self.counts.try_reserve(count.saturating_sub(self.counts.len())).is_err() {
-            return fallback("alloc");
-        }
-        self.counts.resize(count, 0);
         if self.words.len() < words {
             match self.words.size(device, words, AllocLabel("contact.ee_pair_cache")) {
                 Ok(()) => {}
@@ -462,7 +602,7 @@ impl EdgePairCache {
             }
         }
         let scratch = self.words.span(0, words);
-        let collect = ContactEdgeEdgeTraverseArgs {
+        let collect = ContactEdgeEdgeListArgs {
             dyn_capacity: Self::COLLECT,
             dyn_row: scratch,
             barrier_id: limit as u32,
@@ -471,7 +611,7 @@ impl EdgePairCache {
             row_count: params,
             ..*record
         };
-        let replay = ContactEdgeEdgeTraverseArgs {
+        let replay = ContactEdgeEdgeListArgs {
             node: scratch,
             node_count: Self::REPLAY,
             root: (record.count << Self::LIMIT_BITS) | limit as u32,
@@ -481,7 +621,7 @@ impl EdgePairCache {
     }
 
     unsafe fn launch_fused<D: Device>(
-        &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs, shell_layout: bool,
+        &mut self, device: &mut D, record: &ContactEdgeEdgeListArgs, shell_layout: bool,
     ) -> Result<bool, Fault> {
         let min_count = if std::env::var_os("PPF_CPU_ORDERED_SMALL_THRESHOLD").is_some_and(|v| v == "1") {
             512u32
@@ -502,10 +642,13 @@ impl EdgePairCache {
         )? }.is_some())
     }
 
-    unsafe fn prepare<D: Device>(
-        &mut self, device: &mut D, record: &ContactEdgeEdgeTraverseArgs, shell_layout: bool,
+    /// Parallel collection owns one header and one cache lane per query.
+    /// Gather appends in query order, walking only overflowing lanes again.
+    /// Decline before the first append if scratch is unavailable.
+    unsafe fn gather<D: Device>(
+        &mut self, device: &mut D, record: &ContactEdgeEdgeListArgs, shell_layout: bool,
         pair_limit: usize,
-    ) -> Result<Option<ContactEdgeEdgeTraverseArgs>, Fault> {
+    ) -> Result<bool, Fault> {
         static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace = *TRACE.get_or_init(|| {
             std::env::var_os("PPF_CPU_EE_PAIR_CACHE_TRACE").is_some_and(|v| v == "1")
@@ -513,31 +656,89 @@ impl EdgePairCache {
         let started = trace.then(std::time::Instant::now);
         let fallback = |reason| {
             if trace { eprintln!("PPF_CPU_EE_PAIR_CACHE fallback=true reason={reason}"); }
-            Ok(None)
+            Ok(false)
         };
-        let Some((collect, replay, limit)) = (unsafe {
-            self.records(device, record, shell_layout, pair_limit)?
-        }) else { return fallback("unavailable"); };
-        let count = record.count as usize;
-        // Safety: the reserved collect mode classifies geometry and writes
-        // only to its own query header and lane, not to any production buffer.
-        match unsafe { device.launch_disjoint_probe("contact.edge_edge.pair_collect", &collect, record.count) } {
-            Ok(Some(_)) => {}
-            Ok(None) => return fallback("unsupported"),
-            Err(Fault::Device { .. }) => return fallback("diagnostic"),
-            Err(fault) => return Err(fault),
+        if !Self::supported(device, record, shell_layout) || pair_limit == 0 {
+            return fallback("unavailable");
         }
-        self.words.read(device, 0, &mut self.counts)?;
-        if self.counts.iter().any(|&n| n > limit) {
-            return fallback("overflow");
+        let queries = record.count as usize;
+        let chunk = queries.min(65_536);
+        let words = chunk * (1 + pair_limit);
+        if self.words.len() < words {
+            match self.words.size(device, words, AllocLabel("contact.ee_pair_cache")) {
+                Ok(()) => {}
+                Err(Fault::Alloc { .. }) => return fallback("alloc"),
+                Err(fault) => return Err(fault),
+            }
+        }
+        let mut pairs = 0u64;
+        let mut nonempty = 0;
+        let mut counts = if trace { vec![0u32; chunk] } else { Vec::new() };
+        let _phase = crate::driver::phase::start("assembly.contact.edge_edge.pair_collect");
+        for first in (0..queries).step_by(chunk) {
+            let count = chunk.min(queries - first);
+            let collect = ContactEdgeEdgeCollectArgs {
+                x: record.x,
+                edge: record.edge,
+                vertex_prop: record.vertex_prop,
+                start_link_index: record.start_link_index,
+                start_link_offset: record.start_link_offset,
+                has_start_link: record.has_start_link,
+                edge_prop: record.edge_prop,
+                edge_param: record.edge_param,
+                friction_mode: record.friction_mode,
+                node: record.node,
+                node_count: record.node_count,
+                tree_aabb: record.tree_aabb,
+                root: record.root,
+                query: record.query,
+                query_base: first as u32,
+                cache_count: self.words.span(0, count),
+                cache_other: self.words.span(chunk, count * pair_limit),
+                cache_capacity: pair_limit as u32,
+                count: count as u32,
+                seam_arena_count: 0,
+            };
+            let gather = ContactEdgeEdgeGatherArgs {
+                x: record.x,
+                edge: record.edge,
+                vertex_prop: record.vertex_prop,
+                start_link_index: record.start_link_index,
+                start_link_offset: record.start_link_offset,
+                has_start_link: record.has_start_link,
+                edge_prop: record.edge_prop,
+                edge_param: record.edge_param,
+                friction_mode: record.friction_mode,
+                node: record.node,
+                node_count: record.node_count,
+                tree_aabb: record.tree_aabb,
+                root: record.root,
+                query: record.query,
+                query_base: collect.query_base,
+                cache_count: collect.cache_count,
+                cache_other: collect.cache_other,
+                cache_capacity: collect.cache_capacity,
+                claim: record.claim,
+                pair: record.pair,
+                capacity: record.capacity,
+                count: count as u32,
+                seam_arena_count: 0,
+            };
+            unsafe {
+                device.launch("contact.edge_edge.collect", &collect, count as u32)?;
+                device.launch("contact.edge_edge.gather", &gather, count as u32)?;
+            }
+            if trace {
+                self.words.read(device, 0, &mut counts[..count])?;
+                pairs += counts[..count].iter().map(|&n| u64::from(n)).sum::<u64>();
+                nonempty += counts[..count].iter().filter(|&&n| n != 0).count();
+            }
         }
         if let Some(started) = started {
-            let pairs: u64 = self.counts.iter().map(|&n| u64::from(n)).sum();
-            let nonempty = self.counts.iter().filter(|&&n| n != 0).count();
-            eprintln!("PPF_CPU_EE_PAIR_CACHE fallback=false queries={count} nonempty={nonempty} pairs={pairs} capacity={limit} elapsed_us={}",
+            eprintln!("PPF_CPU_EE_PAIR_CACHE fallback=false queries={queries} nonempty={nonempty} pairs={pairs} capacity={pair_limit} elapsed_us={}",
                       started.elapsed().as_micros());
         }
-        Ok(Some(replay))
+        Ok(true)
     }
 }
 
@@ -640,6 +841,30 @@ fn cpu_point_query_probe_enabled() -> bool {
     })
 }
 
+/// An unflagged overlap slot is available only during one completed sweep.
+/// No attributes are collected on the ordinary Newton path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CutCapture {
+    Disabled,
+    Rigid,
+    Primitive,
+}
+
+impl CutCapture {
+    /// Request evidence only where the pressure detector may consume it.
+    pub(super) fn on_step(self, step: u32, cap: u32) -> Self {
+        let scheduled = match self {
+            Self::Disabled => return Self::Disabled,
+            Self::Rigid => step >= 16 && step % 8 == 0,
+            Self::Primitive => step >= 32 && step % 32 == 0,
+        };
+        let first = if self == Self::Rigid { 16 } else { 32 };
+        if scheduled || (step >= first && cap > 0 && step.saturating_add(1) >= cap) {
+            self
+        } else { Self::Disabled }
+    }
+}
+
 pub struct Contact {
     /// The device fold's levels; see [`super::reduce::DeviceFold`]. The line
     /// search's two time-of-impact arrays are reduced through it rather than
@@ -648,6 +873,13 @@ pub struct Contact {
     /// The ladder that reduces the two overlap report arrays to the one slot
     /// [`Contact::collect_assembly_overlap`] reads.
     overlap_fold: super::reduce::DeviceWordFold,
+    /// Per-internal-node normalized surface-area words for the adaptive tree
+    /// policy, and the ladder that sums them into one scalar.
+    quality_words: ppf_cts_compute::Buffer<u32>,
+    quality_fold: super::reduce::DeviceWordFold,
+    /// The tree-quality scalar recorded when the three trees were last built
+    /// with a fresh Morton order. Zero means "not measured yet".
+    quality_baseline: f64,
     /// The scene's per-vertex inverse rolling inertia and angular velocity,
     /// staged once. Non-zero inertia is what makes a vertex a SAND grain; the
     /// omega is what the point-point visitor turns into the contact-point slip
@@ -656,10 +888,6 @@ pub struct Contact {
     /// How many grains the scene carries, so a grain-free scene pays one
     /// comparison and no readback.
     grains: usize,
-    /// The three per-vertex friction accumulators, WRITTEN BY THE KERNEL.
-    ///
-    /// The fused point-point traversal accumulates into them by atomics,
-    /// straight into the per-vertex arrays, with no per-pair staging.
     /// The three trees the broad phase walks, over the faces, the edges and
     /// the surface vertices, rebuilt each step.
     face_tree: Tree,
@@ -747,6 +975,7 @@ pub struct Contact {
     /// One tally per self-contact kind, downloaded together after all passes.
     /// The host widens each count before summing, preserving the u64 total.
     assembled_device: ReadbackBuffer<u32>,
+    pairs: PairLists,
     /// The fused collider passes' tally: slot 0 counts ACCEPTED contacts and
     /// slot 1 counts broad-phase CANDIDATES. Separate from
     /// `assembled_device` because the collider passes also report candidates.
@@ -836,9 +1065,13 @@ impl Contact {
             .max(collider_vertices);
         let mut live = Contact {
             assembled_device: ReadbackBuffer::default(),
+            pairs: PairLists::default(),
             collider_tally: ReadbackBuffer::default(),
             fold: super::reduce::DeviceFold::default(),
             overlap_fold: super::reduce::DeviceWordFold::default(),
+            quality_words: ppf_cts_compute::Buffer::none(),
+            quality_fold: super::reduce::DeviceWordFold::default(),
+            quality_baseline: 0.0,
             grain_inv_inertia: Default::default(),
             grains: 0,
             face_tree: Tree::default(),
@@ -1246,6 +1479,166 @@ impl Contact {
         self.refresh_leaves(device, data, mesh, positions, positions, 1.0, windows)
     }
 
+    /// Scale-invariant SAH mass of the three trees:
+    /// `sum(area(internal node)) / area(root)` averaged over the internal
+    /// nodes of all non-trivial trees, weighted by each tree's internal-node
+    /// count. A fresh Morton tree sits at its own baseline; a refit over a
+    /// stale ordering lets sibling boxes overlap and grows this number.
+    ///
+    /// # Safety
+    /// `device` must be the device owning the trees.
+    pub unsafe fn tree_quality<D: Device>(&mut self, device: &mut D) -> FatalResult<f64> {
+        let mut parts: Vec<(ppf_cts_compute::Handle, ppf_cts_compute::Handle, u32, u32, u32, u32, u32)> =
+            Vec::new();
+        let mut total: u32 = 0;
+        for (leaves, tree) in [
+            (self.faces, &mut self.face_tree),
+            (self.edges, &mut self.edge_tree),
+            (self.surface_vertices, &mut self.vertex_tree),
+        ] {
+            let leaves = leaves as u32;
+            if leaves < 2 || tree.node_count <= leaves || tree.root >= tree.node_count {
+                continue;
+            }
+            let internal = tree.node_count - leaves;
+            parts.push((
+                tree.node.handle(), tree.aabb.handle(), leaves, tree.node_count,
+                tree.root, total, internal,
+            ));
+            total = total
+                .checked_add(internal)
+                .ok_or_else(|| Fatal::invariant("contact tree quality word count overflow"))?;
+        }
+        if total == 0 {
+            return Ok(1.0);
+        }
+        self.quality_words
+            .size(device, total as usize, AllocLabel("contact.tree_quality"))?;
+        self.quality_fold.size_sum(device, total)?;
+        let spans: Vec<(u32, ppf_cts_compute::Handle)> = parts
+            .iter()
+            .map(|&(_, _, _, _, _, offset, internal)| {
+                (internal, self.quality_words.span(offset as usize, internal as usize))
+            })
+            .collect();
+        let fold = &self.quality_fold;
+        device.run("contact.tree_quality", |encoder| {
+            for (&(nodes, aabb, leaf_count, node_count, root, _, internal), &(_, out)) in
+                parts.iter().zip(spans.iter())
+            {
+                let args = AabbQualityArgs {
+                    nodes,
+                    aabb,
+                    leaf_count,
+                    node_count,
+                    root,
+                    out,
+                    count: internal,
+                    seam_arena_count: 0,
+                };
+                // Safety: the record names buffers owned by this Contact,
+                // borrowed for the whole call; each thread writes its own word.
+                unsafe { encoder.elements(&args, internal)? };
+            }
+            // Safety: the kernel above wrote every word of the span.
+            unsafe { fold.encode_sum(encoder, self.quality_words.handle(), total) }
+        })?;
+        let sum = self.quality_fold.read_sum(device)?;
+        Ok(sum as f64 / 1048576.0 / f64::from(total))
+    }
+
+    /// Keep the three trees useful across steps with the cheapest of refit and
+    /// rebuild.
+    ///
+    /// A refit preserves the Morton order the tree was built with. Small
+    /// deformation and rigid motion keep that order nearly optimal and a refit
+    /// costs a fraction of a rebuild; once the geometry moves far enough, the
+    /// fixed order leaves internal boxes enclosing unrelated primitives and
+    /// every query pays for it. The policy measures the actual tree quality
+    /// after the refit (normalized internal surface-area mass) and rebuilds
+    /// when it exceeds the fresh-build baseline by the configured ratio.
+    /// `PPF_BVH_REBUILD_EACH_STEP=1` forces rebuild every step (diagnostic),
+    /// `PPF_BVH_ADAPTIVE=0` restores the unconditional refit, and
+    /// `PPF_BVH_QUALITY_THRESHOLD` overrides the ratio (default 1.15).
+    ///
+    /// # Safety
+    /// As [`Contact::refresh_leaves`].
+    pub unsafe fn maintain_trees<D: Device>(
+        &mut self,
+        device: &mut D,
+        data: &DataSet,
+        mesh: MeshRefs,
+        positions: ppf_cts_compute::Handle,
+        windows: Windows,
+    ) -> FatalResult<bool> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Policy {
+            Adaptive,
+            AlwaysRebuild,
+            AlwaysRefit,
+        }
+        static CONFIG: std::sync::OnceLock<(Policy, f64, bool)> = std::sync::OnceLock::new();
+        let (policy, threshold, receipt) = *CONFIG.get_or_init(|| {
+            let always = std::env::var_os("PPF_BVH_REBUILD_EACH_STEP")
+                .is_some_and(|value| value == "1");
+            let off = std::env::var_os("PPF_BVH_ADAPTIVE")
+                .is_some_and(|value| value == "0");
+            let threshold = std::env::var("PPF_BVH_QUALITY_THRESHOLD")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 1.0)
+                .unwrap_or(1.15);
+            let receipt = std::env::var_os("PPF_BVH_QUALITY_RECEIPT")
+                .is_some_and(|value| value == "1");
+            let policy = if always {
+                Policy::AlwaysRebuild
+            } else if off {
+                Policy::AlwaysRefit
+            } else {
+                Policy::Adaptive
+            };
+            (policy, threshold, receipt)
+        });
+        if policy == Policy::AlwaysRebuild {
+            self.rebuild_trees(device, data, mesh, positions, windows)?;
+            self.quality_baseline = self.tree_quality(device)?;
+            return Ok(true);
+        }
+        self.refresh_leaves(device, data, mesh, positions, positions, 1.0, windows)?;
+        if policy == Policy::AlwaysRefit {
+            return Ok(false);
+        }
+        let quality = self.tree_quality(device)?;
+        let baseline = self.quality_baseline;
+        if !(baseline > 0.0) {
+            self.quality_baseline = quality;
+            if receipt {
+                eprintln!(
+                    "BVH_QUALITY quality={quality:.6} baseline={quality:.6} ratio=1.000000 rebuild=false initial=true"
+                );
+            }
+            return Ok(false);
+        }
+        let ratio = quality / baseline;
+        if ratio > threshold {
+            self.rebuild_trees(device, data, mesh, positions, windows)?;
+            let fresh = self.tree_quality(device)?;
+            self.quality_baseline = fresh;
+            if receipt {
+                eprintln!(
+                    "BVH_QUALITY quality={quality:.6} baseline={baseline:.6} ratio={ratio:.6} rebuild=true fresh={fresh:.6}"
+                );
+            }
+            return Ok(true);
+        }
+        if receipt {
+            eprintln!(
+                "BVH_QUALITY quality={quality:.6} baseline={baseline:.6} ratio={ratio:.6} rebuild=false"
+            );
+        }
+        Ok(false)
+    }
+
     /// Refresh every leaf box against a swept motion, re-merge, and apply the
     /// collision windows.
     ///
@@ -1262,9 +1655,17 @@ impl Contact {
         windows: Windows,
     ) -> FatalResult<()> {
         static MERGE_REFIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let merge_refit = cfg!(cuda_backend)
-            && *MERGE_REFIT.get_or_init(|| std::env::var_os("PPF_CUDA_CONTACT_MERGE_REFIT")
-                .is_some_and(|value| value == "1"))
+        // Wave 1 W1-D (AGG-04): the three-sibling refit kernel already exists
+        // in the CPU kernel library; enable it on the host backend by default
+        // (PPF_CPU_CONTACT_MERGE_REFIT=0 escapes). CUDA keeps its opt-in gate.
+        let merge_requested = (device.info().backend == "host"
+            && !std::env::var_os("PPF_CPU_CONTACT_MERGE_REFIT").is_some_and(|v| v == "0"))
+            || (cfg!(cuda_backend)
+                && *MERGE_REFIT.get_or_init(|| {
+                    std::env::var_os("PPF_CUDA_CONTACT_MERGE_REFIT")
+                        .is_some_and(|value| value == "1")
+                }));
+        let merge_refit = merge_requested
             && !device.missing().contains(&super::kernels::id::AABB_REFIT_MERGE_THREE);
         let mut ops: Vec<lbvh::RefitOp> = Vec::new();
         let face = mesh.face;
@@ -1346,11 +1747,6 @@ impl Contact {
     /// # Safety
     /// `data` and `param` must be live and every slice sized for the scene.
     #[allow(clippy::too_many_arguments)]
-    /// The three per-vertex friction accumulators, uploaded for the integrate.
-    ///
-    /// The fold writes the host halves, so this is where they reach the device:
-    /// once per step, after the last Newton iteration's fold, which is the
-    /// converged sum the integrate consumes.
     /// Query boxes must be prepared for `x` and the current materials and
     /// windows. Neither assembly pass modifies those inputs or query boxes.
     pub unsafe fn assemble_prepared<D: Device>(
@@ -1426,33 +1822,28 @@ impl Contact {
             queries
         };
         let profile = std::env::var_os("PPF_PROFILE_CONTACT_FAMILIES").is_some_and(|v| v == "1");
-        for kind in Kind::ORDER {
-            let started = profile.then(std::time::Instant::now);
-            // The default paths traverse and embed in one pass. The optional
-            // CPU EE pair cache splits geometry and ordered assembly without
-            // changing this family order.
-            match kind {
-                Kind::PointFace => {
-                    self.traverse_and_embed_point_face(device, &inputs, fixed, force, queries.0)?;
-                    if let Some(t) = started { super::log::mark("advance", "profile_self_pf", t.elapsed()); }
-                    continue;
-                }
-                Kind::PointEdge => {
-                    self.traverse_and_embed_point_edge(device, &inputs, fixed, force, queries.0)?;
-                    if let Some(t) = started { super::log::mark("advance", "profile_self_pe", t.elapsed()); }
-                    continue;
-                }
-                Kind::EdgeEdge => {
-                    self.traverse_and_embed_edge_edge(device, &inputs, fixed, force, queries.1)?;
-                    if let Some(t) = started { super::log::mark("advance", "profile_self_ee", t.elapsed()); }
-                    continue;
-                }
-                Kind::PointPoint => {
-                    self.traverse_and_embed_point_point(device, &inputs, fixed, force, queries.0)?;
-                    if let Some(t) = started { super::log::mark("advance", "profile_self_pp", t.elapsed()); }
-                    continue;
+        let mut elapsed = [std::time::Duration::ZERO; Kind::ORDER.len()];
+        // Settle every family before any embed. The cull and query boxes
+        // are unchanged across retries, and no solver state needs restoring.
+        let found = loop {
+            self.pairs.start(device)?;
+            for kind in Kind::ORDER {
+                let started = profile.then(std::time::Instant::now);
+                self.list_pairs(device, kind, &inputs, queries)?;
+                if let Some(t) = started {
+                    elapsed[kind as usize] += t.elapsed();
                 }
             }
+            if let Some(found) = self.pairs.settle(device, PairLists::MOST)? {
+                break found;
+            }
+        };
+        self.embed_pairs(device, &inputs, fixed, force, found, profile.then_some(&mut elapsed))?;
+        if profile {
+            super::log::mark("advance", "profile_self_pf", elapsed[Kind::PointFace as usize]);
+            super::log::mark("advance", "profile_self_pe", elapsed[Kind::PointEdge as usize]);
+            super::log::mark("advance", "profile_self_pp", elapsed[Kind::PointPoint as usize]);
+            super::log::mark("advance", "profile_self_ee", elapsed[Kind::EdgeEdge as usize]);
         }
         if let Some(memory) = inputs.memory {
             self.embed_frozen_mesh_friction(device, &inputs, &memory, fixed, force, diagonal)?;
@@ -1470,7 +1861,7 @@ impl Contact {
     }
 
     /// Route the upstream frozen pairs into the same operator as Bone's
-    /// traversals, including cross-element Hessian blocks outside fixed CSR.
+    /// pair embeds, including cross-element Hessian blocks outside fixed CSR.
     unsafe fn embed_frozen_mesh_friction<D: Device>(
         &mut self,
         device: &mut D,
@@ -1484,15 +1875,21 @@ impl Contact {
         if entries == 0 {
             return Ok(());
         }
-        let capacity = 10 * entries;
-        self.matrix.reserve_device_staging(device, capacity)?;
-        let staging = self.matrix.device_staging(device, capacity)?;
         let (_, _, values, _) = fixed.device_push_refs();
-        super::friction_memory::launch_frozen(
-            device, memory, a.x0, a.x, a.friction_eps,
-            (a.fixed_index, a.fixed_offset, values, a.row_count), force, diagonal, &staging,
-        )?;
-        self.matrix.take_device_staged(device, capacity)?;
+        let mut first = 0;
+        while first < entries {
+            let batch = self.matrix.staging_batch(entries - first, BLOCKS_PER_PAIR)?;
+            let capacity = BLOCKS_PER_PAIR * batch;
+            self.matrix.reserve_device_staging(device, capacity)?;
+            let staging = self.matrix.device_staging(device, capacity)?;
+            super::friction_memory::launch_frozen_batch(
+                device, memory, a.x0, a.x, a.friction_eps,
+                (a.fixed_index, a.fixed_offset, values, a.row_count), force, diagonal,
+                &staging, first as u32, batch as u32,
+            )?;
+            self.matrix.take_device_staged(device, capacity)?;
+            first += batch;
+        }
         Ok(())
     }
 
@@ -1586,27 +1983,106 @@ impl Contact {
         Ok(())
     }
 
-    /// The candidate pairs of one contact type, from the broad phase.
-    ///
-    /// THE WALK IS A DISPATCH, so this takes a device and the query boxes go by
-    /// handle rather than by `host()`. The trees are device-resident for the
-    /// same reason.
-    /// Point-face contact, traversed and embedded in ONE pass.
-    ///
-    /// THE PAIR LIST NEVER EXISTS. The embed functor is handed to the BVH
-    /// traversal: a thread owns a query vertex, the traversal hands it each
-    /// overlapping face, and the narrow-phase core runs on the pair in place.
-    /// A staged form would walk the tree into a candidate list, download it and
-    /// evaluate it in chunks, which is two whole-array transfers per pass.
+    /// List geometry only. Query handles may be the CPU rigid-cull masks.
     ///
     /// # Safety
-    /// Every handle the record names must outlive the dispatch.
-    unsafe fn traverse_and_embed_point_face<D: Device>(
+    /// The handles and query boxes must stay live throughout the walk.
+    unsafe fn list_pairs<D: Device>(
+        &mut self,
+        device: &mut D,
+        kind: Kind,
+        inputs: &NarrowPhaseInputs,
+        queries: (ppf_cts_compute::Handle, ppf_cts_compute::Handle),
+    ) -> FatalResult<()> {
+        // Safety: the caller's.
+        match kind {
+            Kind::PointFace => unsafe { self.list_point_face(device, inputs, queries.0) },
+            Kind::PointEdge => unsafe { self.list_point_edge(device, inputs, queries.0) },
+            Kind::PointPoint => unsafe { self.list_point_point(device, inputs, queries.0) },
+            Kind::EdgeEdge => unsafe { self.list_edge_edge(device, inputs, queries.1) },
+        }
+    }
+
+    /// Embed the listed pairs of the four kinds, one thread a pair.
+    ///
+    /// ONE RESERVE FOR ALL OF THEM, read back once, unless it does not fit in
+    /// one allocation (`DynCsrMat::staging_batch`): then a reserve serves the
+    /// pairs it holds, is read back, and the next one opens. The blocks need
+    /// real dynamic slots: a point-face or an edge-edge pair couples vertices
+    /// of two elements, which the fixed pattern does not hold.
+    ///
+    /// # Safety
+    /// Every handle `inputs` names must outlive the dispatches.
+    unsafe fn embed_pairs<D: Device>(
         &mut self,
         device: &mut D,
         inputs: &NarrowPhaseInputs,
         fixed: &mut FixedCsr<'_>,
         force: ppf_cts_compute::Handle,
+        found: [usize; Kind::ORDER.len()],
+        mut profile: Option<&mut [std::time::Duration; Kind::ORDER.len()]>,
+    ) -> FatalResult<()> {
+        let mut left: usize = found.iter().sum();
+        // The open reserve and the pairs it still takes.
+        let mut open: Option<(DeviceStaging, usize)> = None;
+        for kind in Kind::ORDER {
+            let started = profile.is_some().then(std::time::Instant::now);
+            let found = found[kind as usize];
+            let mut first = 0;
+            while first < found {
+                if open.as_ref().is_some_and(|(_, room)| *room == 0) {
+                    self.close_reserve(device, open.take())?;
+                }
+                if open.is_none() {
+                    let room = self.matrix.staging_batch(left, BLOCKS_PER_PAIR)?;
+                    let capacity = BLOCKS_PER_PAIR * room;
+                    self.matrix.reserve_device_staging(device, capacity)?;
+                    open = Some((self.matrix.device_staging(device, capacity)?, room));
+                }
+                let Some((stage, room)) = open.as_mut() else { unreachable!("opened above") };
+                let count = (*room).min(found - first);
+                (*room, left) = (*room - count, left - count);
+                let span = PairSpan { first, count, found };
+                // Safety: the caller's.
+                match kind {
+                    Kind::PointFace => unsafe {
+                        self.embed_point_face(device, inputs, fixed, force, stage, span)
+                    }?,
+                    Kind::PointEdge => unsafe {
+                        self.embed_point_edge(device, inputs, fixed, force, stage, span)
+                    }?,
+                    Kind::PointPoint => unsafe {
+                        self.embed_point_point(device, inputs, fixed, force, stage, span)
+                    }?,
+                    Kind::EdgeEdge => unsafe {
+                        self.embed_edge_edge(device, inputs, fixed, force, stage, span)
+                    }?,
+                }
+                first += count;
+            }
+            if let (Some(t), Some(times)) = (started, profile.as_deref_mut()) {
+                times[kind as usize] += t.elapsed();
+            }
+        }
+        self.close_reserve(device, open)
+    }
+
+    /// Read back what the embeds staged into a reserve, if one is open.
+    fn close_reserve<D: Device>(
+        &mut self,
+        device: &mut D,
+        open: Option<(DeviceStaging, usize)>,
+    ) -> FatalResult<()> {
+        match open {
+            Some((stage, _)) => self.matrix.take_device_staged(device, stage.capacity as usize),
+            None => Ok(()),
+        }
+    }
+
+    unsafe fn list_point_face<D: Device>(
+        &mut self,
+        device: &mut D,
+        inputs: &NarrowPhaseInputs,
         query: ppf_cts_compute::Handle,
     ) -> FatalResult<()> {
         let queries = self.point_query.len();
@@ -1614,45 +2090,8 @@ impl Contact {
             return Ok(());
         }
         let a = inputs;
-        let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
-        // REAL DYNAMIC SLOTS, because a point-face pair NEEDS them: the vertex
-        // and the face it touches share no element, so their block is outside
-        // the fixed pattern by construction and the dynamic matrix is where it
-        // belongs. Zero capacity here is not a stricter rule, it is a dropped
-        // coupling.
-        //
-        // SIZED FROM THE QUERY COUNT, not from a constant. A fused pass has
-        // no chunks to reserve against, so its slab must cover the whole pass.
-        // Sixteen blocks a QUERY is the worst case expressed against what this
-        // pass actually dispatches, bounded by the scene rather than by the
-        // candidate count, which is what asked for 4.3 GB once; a fixed
-        // per-chunk bound has no meaning here, and measured, edge-edge on
-        // `drape` staged more than one in a single pass and stopped on the
-        // overflow fatal.
-        //
-        // An overflow is the loud fatal below rather than a silent drop, and
-        // `reserve_device_staging` is what stops the handles being
-        // `Handle::NONE`: an unallocated buffer spans to `u32::MAX` and the
-        // generated entry's arena assert fires inside a file nobody wrote.
-        let capacity = 16 * queries;
-        self.matrix.reserve_device_staging(device, capacity)?;
-        let dyn_stage = self.matrix.device_staging(device, capacity)?;
-        // A live placeholder is required by the generated arena ABI. Its
-        // slots are never accessed with the memory bridge disabled.
-        let fallback = a.residual;
-        let args = ContactPointFaceTraverseArgs {
-            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
-            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
-            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
-            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
-            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
-            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
-            record_float: a.memory.map_or(fallback, |m| m.record_float),
-            record_count: a.memory.map_or(fallback, |m| m.record_count),
-            memory_count: a.memory.map_or(0, |m| m.memory_count),
-            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
-            mesh_memory_active: u32::from(a.memory.is_some()),
-            x0: a.x0,
+        let (claim, pair, capacity) = self.pairs.open(device, Kind::PointFace, queries)?;
+        let args = ContactPointFaceListArgs {
             x: a.x,
             face: a.face,
             vertex_prop: a.vertex_prop,
@@ -1662,33 +2101,26 @@ impl Contact {
             face_prop: a.face_prop,
             vertex_param: a.vertex_param,
             face_param: a.face_param,
-            fixed_index: a.fixed_index,
-            fixed_offset: a.fixed_offset,
-            fixed_value: a.fixed_value,
-            row_count: a.row_count,
+            // Only the CPU probe and cache modes use these fields. Even
+            // dormant scratch handles must resolve to a bound arena.
             friction_mode: a.friction_mode,
-            barrier_id: a.barrier_id,
-            friction_eps: a.friction_eps,
-            residual: a.residual,
-            dt: a.dt,
-            out_vertex_force: force,
-            out_fixed_value,
-            dyn_claim: dyn_stage.claim,
-            dyn_row: dyn_stage.row,
-            dyn_column: dyn_stage.column,
-            dyn_block: dyn_stage.block,
-            dyn_capacity: dyn_stage.capacity,
-            statistics_contact_count: a.statistics.contact_count,
-            statistics_contact_count_size: a.statistics.contact_count_size,
-            statistics_object_index: a.statistics.object_index,
-            statistics_object_index_size: a.statistics.object_index_size,
+            dyn_capacity: 0,
+            dyn_row: pair,
+            barrier_id: 0,
+            assembled: claim,
+            statistics_contact_count_size: 0,
+            statistics_object_index_size: 0,
+            row_count: 0,
+            friction_eps: 0.0,
+            dt: 0.0,
             node: self.face_tree.node.handle(),
             node_count: self.face_tree.node_count,
             tree_aabb: self.face_tree.aabb.span(0, self.face_tree.aabb.len()),
             root: self.face_tree.root,
             query,
-            assembled: self.assembled_device.span(0, 1),
-            out_overlap: self.overlap_vertex.handle(),
+            claim,
+            pair,
+            capacity,
             count: queries as u32,
             seam_arena_count: 0,
         };
@@ -1712,7 +2144,7 @@ impl Contact {
                     unsafe { self.point_pair_cache.launch(
                         device, "contact.point_face.pair_cache", &args, args.count, mode,
                         |scratch, limit, packed_root| (
-                            ContactPointFaceTraverseArgs {
+                            ContactPointFaceListArgs {
                                 dyn_capacity: u32::MAX - 1, dyn_row: scratch,
                                 barrier_id: limit, statistics_contact_count_size: args.count,
                                 statistics_object_index_size: bounds.primitives,
@@ -1721,7 +2153,7 @@ impl Contact {
                                 dt: f32::from_bits(bounds.vertex_params),
                                 ..args
                             },
-                            ContactPointFaceTraverseArgs { node: scratch, node_count: u32::MAX, root: packed_root, ..args },
+                            ContactPointFaceListArgs { node: scratch, node_count: u32::MAX, root: packed_root, ..args },
                         ),
                     )? }
                 } else { false }
@@ -1736,7 +2168,7 @@ impl Contact {
             ) {
                 unsafe { self.point_query_probe.launch_point_ordered(
                     device, "contact.point_face.ordered", &args, args.count,
-                    |assembled| ContactPointFaceTraverseArgs {
+                    |assembled| ContactPointFaceListArgs {
                         dyn_capacity: u32::MAX,
                         statistics_contact_count_size: bounds.primitives,
                         statistics_object_index_size: bounds.vertices,
@@ -1771,9 +2203,7 @@ impl Contact {
                     ) {
                         if let Some(masked) = unsafe { self.point_query_probe.prepare_point(
                             device, "assembly.contact.point_face.query_probe", "contact.point_face.witness",
-                            args.count, query, |assembled| ContactPointFaceTraverseArgs {
-                                // The original fused capacity is 16 * count.
-                                // Only the scratch launch sets this sentinel.
+                            args.count, query, |assembled| ContactPointFaceListArgs {
                                 dyn_capacity: u32::MAX,
                                 statistics_contact_count_size: bounds.primitives,
                                 statistics_object_index_size: bounds.vertices,
@@ -1792,33 +2222,16 @@ impl Contact {
         };
         // Safety: every buffer the record names is borrowed for the whole call.
         if !ran_ordered {
-            let _phase = crate::driver::phase::start("assembly.contact.point_face.traverse");
-            unsafe { device.launch("contact.point_face.traverse", &args, queries as u32) }?;
+            let _phase = crate::driver::phase::start("assembly.contact.point_face.list");
+            unsafe { device.launch("contact.point_face.list", &args, queries as u32) }?;
         }
-        self.matrix.take_device_staged(device, capacity).map_err(|fault| {
-            let _ = &fault;
-            Fatal::invariant(format!(
-                "solver driver: the fused point-face traversal staged more than the {capacity} \
-                 dynamic blocks reserved for it. Every block past the offer was DROPPED, which \
-                 is a lost Hessian coupling; the reserve is one pass wide and needs raising"
-            ))
-        })?;
         Ok(())
     }
 
-    /// point-edge contact, traversed and embedded in ONE pass.
-    ///
-    /// The same fusion as [`Self::traverse_and_embed_point_face`], for this
-    /// kind; see it for why no pair list exists in this path.
-    ///
-    /// # Safety
-    /// Every handle the record names must outlive the dispatch.
-    unsafe fn traverse_and_embed_point_edge<D: Device>(
+    unsafe fn list_point_edge<D: Device>(
         &mut self,
         device: &mut D,
         inputs: &NarrowPhaseInputs,
-        fixed: &mut FixedCsr<'_>,
-        force: ppf_cts_compute::Handle,
         query: ppf_cts_compute::Handle,
     ) -> FatalResult<()> {
         let queries = self.point_query.len();
@@ -1826,43 +2239,8 @@ impl Contact {
             return Ok(());
         }
         let a = inputs;
-        let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
-        // SIZED FROM THE QUERY COUNT, not from a constant. A fused pass has
-        // no chunks to reserve against, so its slab must cover the whole pass.
-        // Sixteen blocks a QUERY is the worst case expressed against what this
-        // pass actually dispatches, bounded by the scene rather than by the
-        // candidate count, which is what asked for 4.3 GB once; a fixed
-        // per-chunk bound has no meaning here, and measured, edge-edge on
-        // `drape` staged more than one in a single pass and stopped on the
-        // overflow fatal.
-        //
-        // An overflow is the loud fatal below rather than a silent drop, and
-        // `reserve_device_staging` is what stops the handles being
-        // `Handle::NONE`: an unallocated buffer spans to `u32::MAX` and the
-        // generated entry's arena assert fires inside a file nobody wrote.
-        let capacity = 16 * queries;
-        self.matrix.reserve_device_staging(device, capacity)?;
-        let dyn_stage = self.matrix.device_staging(device, capacity)?;
-        // A live placeholder is required by the generated arena ABI. Its
-        // slots are never accessed with the memory bridge disabled.
-        let fallback = a.residual;
-        let record = ContactPointEdgeTraverseArgs {
-            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
-            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
-            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
-            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
-            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
-            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
-            record_float: a.memory.map_or(fallback, |m| m.record_float),
-            record_count: a.memory.map_or(fallback, |m| m.record_count),
-            memory_count: a.memory.map_or(0, |m| m.memory_count),
-            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
-            mesh_memory_active: u32::from(a.memory.is_some()),
-            statistics_contact_count: a.statistics.contact_count,
-            statistics_contact_count_size: a.statistics.contact_count_size,
-            statistics_object_index: a.statistics.object_index,
-            statistics_object_index_size: a.statistics.object_index_size,
-            x0: a.x0,
+        let (claim, pair, capacity) = self.pairs.open(device, Kind::PointEdge, queries)?;
+        let record = ContactPointEdgeListArgs {
             x: a.x,
             face: a.face,
             edge: a.edge,
@@ -1876,29 +2254,26 @@ impl Contact {
             edge_face_index: a.edge_face_index,
             edge_face_offset: a.edge_face_offset,
             has_edge_face: a.has_edge_face,
-            fixed_index: a.fixed_index,
-            fixed_offset: a.fixed_offset,
-            fixed_value: a.fixed_value,
-            row_count: a.row_count,
+            // Only the CPU probe and cache modes use these fields. Even
+            // dormant scratch handles must resolve to a bound arena.
             friction_mode: a.friction_mode,
-            barrier_id: a.barrier_id,
-            friction_eps: a.friction_eps,
-            residual: a.residual,
-            dt: a.dt,
-            out_vertex_force: force,
-            out_fixed_value,
-            dyn_claim: dyn_stage.claim,
-            dyn_row: dyn_stage.row,
-            dyn_column: dyn_stage.column,
-            dyn_block: dyn_stage.block,
-            dyn_capacity: dyn_stage.capacity,
+            dyn_capacity: 0,
+            dyn_row: pair,
+            barrier_id: 0,
+            assembled: claim,
+            statistics_contact_count_size: 0,
+            statistics_object_index_size: 0,
+            row_count: 0,
+            friction_eps: 0.0,
+            dt: 0.0,
             node: self.edge_tree.node.handle(),
             node_count: self.edge_tree.node_count,
             tree_aabb: self.edge_tree.aabb.span(0, self.edge_tree.aabb.len()),
             root: self.edge_tree.root,
             query,
-            assembled: self.assembled_device.span(1, 1),
-            out_overlap: self.overlap_vertex.handle(),
+            claim,
+            pair,
+            capacity,
             count: queries as u32,
             seam_arena_count: 0,
         };
@@ -1922,7 +2297,7 @@ impl Contact {
                     unsafe { self.point_pair_cache.launch(
                         device, "contact.point_edge.pair_cache", &record, record.count, mode,
                         |scratch, limit, packed_root| (
-                            ContactPointEdgeTraverseArgs {
+                            ContactPointEdgeListArgs {
                                 dyn_capacity: u32::MAX - 1, dyn_row: scratch,
                                 barrier_id: limit, statistics_contact_count_size: record.count,
                                 statistics_object_index_size: bounds.primitives,
@@ -1931,7 +2306,7 @@ impl Contact {
                                 dt: f32::from_bits(bounds.vertex_params),
                                 ..record
                             },
-                            ContactPointEdgeTraverseArgs { node: scratch, node_count: u32::MAX, root: packed_root, ..record },
+                            ContactPointEdgeListArgs { node: scratch, node_count: u32::MAX, root: packed_root, ..record },
                         ),
                     )? }
                 } else { false }
@@ -1946,7 +2321,7 @@ impl Contact {
             ) {
                 unsafe { self.point_query_probe.launch_point_ordered(
                     device, "contact.point_edge.ordered", &record, record.count,
-                    |assembled| ContactPointEdgeTraverseArgs {
+                    |assembled| ContactPointEdgeListArgs {
                         dyn_capacity: u32::MAX,
                         statistics_contact_count_size: bounds.primitives,
                         statistics_object_index_size: bounds.vertices,
@@ -1981,9 +2356,7 @@ impl Contact {
                     ) {
                         if let Some(masked) = unsafe { self.point_query_probe.prepare_point(
                             device, "assembly.contact.point_edge.query_probe", "contact.point_edge.witness",
-                            record.count, query, |assembled| ContactPointEdgeTraverseArgs {
-                                // The original fused capacity is 16 * count.
-                                // Only the scratch launch sets this sentinel.
+                            record.count, query, |assembled| ContactPointEdgeListArgs {
                                 dyn_capacity: u32::MAX,
                                 statistics_contact_count_size: bounds.primitives,
                                 statistics_object_index_size: bounds.vertices,
@@ -2002,31 +2375,76 @@ impl Contact {
         };
         // Safety: every buffer the record names is borrowed for the whole call.
         if !ran_ordered {
-            let _phase = crate::driver::phase::start("assembly.contact.point_edge.traverse");
-            unsafe { device.launch("contact.point_edge.traverse", &record, queries as u32) }?;
+            let _phase = crate::driver::phase::start("assembly.contact.point_edge.list");
+            unsafe { device.launch("contact.point_edge.list", &record, queries as u32) }?;
         }
-        self.matrix.take_device_staged(device, capacity).map_err(|fault| {
-            let _ = &fault;
-            Fatal::invariant(format!(
-                "solver driver: the fused point-edge traversal staged more than \
-                 the {capacity} dynamic blocks reserved for it; the reserve needs raising"
-            ))
-        })?;
         Ok(())
     }
 
-    /// Edge-edge contact, traversed and embedded in one pass by default.
-    /// The opt-in CPU path first classifies into bounded per-query scratch,
-    /// then replays the same order without walking the tree a second time.
-    ///
-    /// # Safety
-    /// Every handle the record names must outlive the dispatch.
-    unsafe fn traverse_and_embed_edge_edge<D: Device>(
+    unsafe fn list_point_point<D: Device>(
         &mut self,
         device: &mut D,
         inputs: &NarrowPhaseInputs,
-        fixed: &mut FixedCsr<'_>,
-        force: ppf_cts_compute::Handle,
+        query: ppf_cts_compute::Handle,
+    ) -> FatalResult<()> {
+        let queries = self.point_query.len();
+        if queries == 0 || self.vertex_tree.node_count == 0 {
+            return Ok(());
+        }
+        let a = inputs;
+        let (claim, pair, capacity) = self.pairs.open(device, Kind::PointPoint, queries)?;
+        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
+        let mut record = ContactPointPointListArgs {
+            x: a.x,
+            face: a.face,
+            edge: a.edge,
+            vertex_prop: a.vertex_prop,
+            start_link_index: a.start_link.index,
+            start_link_offset: a.start_link.offset,
+            has_start_link: a.start_link.present,
+            vertex_param: a.vertex_param,
+            vertex_edge_index: a.vertex_edge_index,
+            vertex_edge_offset: a.vertex_edge_offset,
+            has_vertex_edge: a.has_vertex_edge,
+            vertex_face_index: a.vertex_face_index,
+            vertex_face_offset: a.vertex_face_offset,
+            has_vertex_face: a.has_vertex_face,
+            node: self.vertex_tree.node.handle(),
+            node_count: self.vertex_tree.node_count,
+            tree_aabb: self.vertex_tree.aabb.span(0, self.vertex_tree.aabb.len()),
+            root: self.vertex_tree.root,
+            query,
+            claim,
+            pair,
+            capacity,
+            count: queries as u32,
+            seam_arena_count: 0,
+        };
+        #[cfg(feature = "cpu")]
+        {
+            static PP_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let pp_probe_on = *PP_PROBE.get_or_init(|| {
+                !std::env::var_os("PPF_CPU_PP_QUERY_PROBE")
+                    .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+            });
+            if pp_probe_on && a.start_link.present == 0 && self.grains == 0 {
+                if let Some(masked) = unsafe { self.probe_point_point_queries_cpu(device, &record, query)? } {
+                    record.query = masked;
+                }
+            }
+        }
+        // Safety: every buffer the record names is borrowed for the whole call.
+        {
+            let _phase = crate::driver::phase::start("assembly.contact.point_point.list");
+            unsafe { device.launch("contact.point_point.list", &record, queries as u32) }?;
+        }
+        Ok(())
+    }
+
+    unsafe fn list_edge_edge<D: Device>(
+        &mut self,
+        device: &mut D,
+        inputs: &NarrowPhaseInputs,
         query: ppf_cts_compute::Handle,
     ) -> FatalResult<()> {
         let queries = self.edge_query.len();
@@ -2034,43 +2452,9 @@ impl Contact {
             return Ok(());
         }
         let a = inputs;
-        let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
-        // SIZED FROM THE QUERY COUNT, not from a constant. A fused pass has
-        // no chunks to reserve against, so its slab must cover the whole pass.
-        // Sixteen blocks a QUERY is the worst case expressed against what this
-        // pass actually dispatches, bounded by the scene rather than by the
-        // candidate count, which is what asked for 4.3 GB once; a fixed
-        // per-chunk bound has no meaning here, and measured, edge-edge on
-        // `drape` staged more than one in a single pass and stopped on the
-        // overflow fatal.
-        //
-        // An overflow is the loud fatal below rather than a silent drop, and
-        // `reserve_device_staging` is what stops the handles being
-        // `Handle::NONE`: an unallocated buffer spans to `u32::MAX` and the
-        // generated entry's arena assert fires inside a file nobody wrote.
-        let capacity = 16 * queries;
-        self.matrix.reserve_device_staging(device, capacity)?;
-        let dyn_stage = self.matrix.device_staging(device, capacity)?;
-        // A live placeholder is required by the generated arena ABI. Its
-        // slots are never accessed with the memory bridge disabled.
-        let fallback = a.residual;
-        let mut record = ContactEdgeEdgeTraverseArgs {
-            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
-            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
-            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
-            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
-            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
-            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
-            record_float: a.memory.map_or(fallback, |m| m.record_float),
-            record_count: a.memory.map_or(fallback, |m| m.record_count),
-            memory_count: a.memory.map_or(0, |m| m.memory_count),
-            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
-            mesh_memory_active: u32::from(a.memory.is_some()),
-            statistics_contact_count: a.statistics.contact_count,
-            statistics_contact_count_size: a.statistics.contact_count_size,
-            statistics_object_index: a.statistics.object_index,
-            statistics_object_index_size: a.statistics.object_index_size,
-            x0: a.x0,
+        let (claim, pair, capacity) = self.pairs.open(device, Kind::EdgeEdge, queries)?;
+        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
+        let mut record = ContactEdgeEdgeListArgs {
             x: a.x,
             edge: a.edge,
             vertex_prop: a.vertex_prop,
@@ -2079,29 +2463,26 @@ impl Contact {
             has_start_link: a.start_link.present,
             edge_prop: a.edge_prop,
             edge_param: a.edge_param,
-            fixed_index: a.fixed_index,
-            fixed_offset: a.fixed_offset,
-            fixed_value: a.fixed_value,
-            row_count: a.row_count,
+            // Only the CPU probe and cache modes use these fields. Even
+            // dormant scratch handles must resolve to a bound arena.
             friction_mode: a.friction_mode,
-            barrier_id: a.barrier_id,
-            friction_eps: a.friction_eps,
-            residual: a.residual,
-            dt: a.dt,
-            out_vertex_force: force,
-            out_fixed_value,
-            dyn_claim: dyn_stage.claim,
-            dyn_row: dyn_stage.row,
-            dyn_column: dyn_stage.column,
-            dyn_block: dyn_stage.block,
-            dyn_capacity: dyn_stage.capacity,
+            dyn_capacity: 0,
+            dyn_row: pair,
+            barrier_id: 0,
+            assembled: claim,
+            statistics_contact_count_size: 0,
+            statistics_object_index_size: 0,
+            row_count: 0,
+            friction_eps: 0.0,
+            dt: 0.0,
             node: self.edge_tree.node.handle(),
             node_count: self.edge_tree.node_count,
             tree_aabb: self.edge_tree.aabb.span(0, self.edge_tree.aabb.len()),
             root: self.edge_tree.root,
             query,
-            assembled: self.assembled_device.span(2, 1),
-            out_overlap: self.overlap_edge.handle(),
+            claim,
+            pair,
+            capacity,
             count: queries as u32,
             seam_arena_count: 0,
         };
@@ -2137,10 +2518,10 @@ impl Contact {
         } else if ee_mode == super::ordered_geom_cache::EdgeMode::Pairs {
             let shell_layout = self.grains == 0 && record.query.size == record.count
                 && generated_ccd_tree_layout(&self.edge_tree, queries);
-            if let Some(replay) = unsafe {
-                self.ee_pair_cache.prepare(device, &record, shell_layout, EdgePairCache::configured_limit())?
+            if unsafe {
+                self.ee_pair_cache.gather(device, &record, shell_layout, EdgePairCache::configured_limit())?
             } {
-                record = replay;
+                return Ok(());
             }
         } else {
             static EE_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2161,73 +2542,105 @@ impl Contact {
             }
         }
         if !ran_fused && !ran_ordered_probe {
-            let _phase = crate::driver::phase::start("assembly.contact.edge_edge.traverse");
-            unsafe { device.launch("contact.edge_edge.traverse", &record, queries as u32) }?;
+            let _phase = crate::driver::phase::start("assembly.contact.edge_edge.list");
+            unsafe { device.launch("contact.edge_edge.list", &record, queries as u32) }?;
         }
-        self.matrix.take_device_staged(device, capacity).map_err(|fault| {
-            let _ = &fault;
-            Fatal::invariant(format!(
-                "solver driver: the fused edge-edge traversal staged more than \
-                 the {capacity} dynamic blocks reserved for it; the reserve needs raising"
-            ))
-        })?;
         Ok(())
     }
 
-    /// point-point contact, traversed and embedded in ONE pass.
-    ///
-    /// THE LAST OF THE FOUR. Its SAND grain triple is accumulated into the
-    /// per-vertex arrays with atomics, which is the only shape a fused pass can
-    /// take: a host fold would need per-pair slots, and a fused pass is
-    /// precisely one that never materializes them.
+    /// The point-face embed over `pairs` of the kind's list.
     ///
     /// # Safety
     /// Every handle the record names must outlive the dispatch.
-    unsafe fn traverse_and_embed_point_point<D: Device>(
+    unsafe fn embed_point_face<D: Device>(
         &mut self,
         device: &mut D,
         inputs: &NarrowPhaseInputs,
         fixed: &mut FixedCsr<'_>,
         force: ppf_cts_compute::Handle,
-        query: ppf_cts_compute::Handle,
+        dyn_stage: &DeviceStaging,
+        pairs: PairSpan,
     ) -> FatalResult<()> {
-        let queries = self.point_query.len();
-        if queries == 0 || self.vertex_tree.node_count == 0 {
-            return Ok(());
-        }
         let a = inputs;
         let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
-        let capacity = 16 * queries;
-        self.matrix.reserve_device_staging(device, capacity)?;
-        let dyn_stage = self.matrix.device_staging(device, capacity)?;
-        // A live placeholder is required by the generated arena ABI. Its
-        // slots are never accessed with the memory bridge disabled.
-        let fallback = a.residual;
-        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
-        let mut record = ContactPointPointTraverseArgs {
-            memory_word0: a.memory.map_or(fallback, |m| m.memory_word0),
-            memory_word1: a.memory.map_or(fallback, |m| m.memory_word1),
-            memory_slip: a.memory.map_or(fallback, |m| m.memory_slip),
-            record_word0: a.memory.map_or(fallback, |m| m.record_word0),
-            record_word1: a.memory.map_or(fallback, |m| m.record_word1),
-            record_vertex: a.memory.map_or(fallback, |m| m.record_vertex),
-            record_float: a.memory.map_or(fallback, |m| m.record_float),
-            record_count: a.memory.map_or(fallback, |m| m.record_count),
-            memory_count: a.memory.map_or(0, |m| m.memory_count),
-            record_capacity: a.memory.map_or(0, |m| m.record_capacity),
-            mesh_memory_active: u32::from(a.memory.is_some()),
-            statistics_contact_count: a.statistics.contact_count,
-            statistics_contact_count_size: a.statistics.contact_count_size,
-            statistics_object_index: a.statistics.object_index,
-            statistics_object_index_size: a.statistics.object_index_size,
-            x0: a.x0,
-            x: a.x,
+        let count = pairs.count;
+        let record = embed_record!(ContactPointFacePairsArgs, a, force, out_fixed_value, dyn_stage, count;
+            face: a.face,
+            face_prop: a.face_prop,
+            vertex_param: a.vertex_param,
+            face_param: a.face_param,
+            barrier_id: a.barrier_id,
+            assembled: self.assembled_device.span(0, 1),
+            out_overlap: self.overlap_vertex.handle(),
+            pair: self.pairs.pair[Kind::PointFace as usize].span(2 * pairs.first, 2 * count),
+            claim: self.pairs.claim.span(Kind::PointFace as usize, 1),
+            found: pairs.found as u32,
+        );
+        let _phase = crate::driver::phase::start("assembly.contact.point_face.pairs");
+        // Safety: every buffer the record names is borrowed for the whole call.
+        unsafe { device.launch("contact.point_face.pairs", &record, count as u32) }?;
+        Ok(())
+    }
+
+    /// The point-edge embed over `pairs` of the kind's list.
+    ///
+    /// # Safety
+    /// Every handle the record names must outlive the dispatch.
+    unsafe fn embed_point_edge<D: Device>(
+        &mut self,
+        device: &mut D,
+        inputs: &NarrowPhaseInputs,
+        fixed: &mut FixedCsr<'_>,
+        force: ppf_cts_compute::Handle,
+        dyn_stage: &DeviceStaging,
+        pairs: PairSpan,
+    ) -> FatalResult<()> {
+        let a = inputs;
+        let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
+        let count = pairs.count;
+        let record = embed_record!(ContactPointEdgePairsArgs, a, force, out_fixed_value, dyn_stage, count;
             face: a.face,
             edge: a.edge,
-            vertex_prop: a.vertex_prop,
-            start_link_index: a.start_link.index,
-            start_link_offset: a.start_link.offset,
-            has_start_link: a.start_link.present,
+            edge_prop: a.edge_prop,
+            vertex_param: a.vertex_param,
+            edge_param: a.edge_param,
+            edge_face_index: a.edge_face_index,
+            edge_face_offset: a.edge_face_offset,
+            has_edge_face: a.has_edge_face,
+            barrier_id: a.barrier_id,
+            assembled: self.assembled_device.span(1, 1),
+            out_overlap: self.overlap_vertex.handle(),
+            pair: self.pairs.pair[Kind::PointEdge as usize].span(2 * pairs.first, 2 * count),
+            claim: self.pairs.claim.span(Kind::PointEdge as usize, 1),
+            found: pairs.found as u32,
+        );
+        let _phase = crate::driver::phase::start("assembly.contact.point_edge.pairs");
+        // Safety: every buffer the record names is borrowed for the whole call.
+        unsafe { device.launch("contact.point_edge.pairs", &record, count as u32) }?;
+        Ok(())
+    }
+
+    /// The point-point embed over `pairs` of the kind's list.
+    /// It adds each sand grain's torque, stiffness and normal to the per-vertex
+    /// arrays with atomics.
+    ///
+    /// # Safety
+    /// Every handle the record names must outlive the dispatch.
+    unsafe fn embed_point_point<D: Device>(
+        &mut self,
+        device: &mut D,
+        inputs: &NarrowPhaseInputs,
+        fixed: &mut FixedCsr<'_>,
+        force: ppf_cts_compute::Handle,
+        dyn_stage: &DeviceStaging,
+        pairs: PairSpan,
+    ) -> FatalResult<()> {
+        let a = inputs;
+        let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
+        let count = pairs.count;
+        let record = embed_record!(ContactPointPointPairsArgs, a, force, out_fixed_value, dyn_stage, count;
+            face: a.face,
+            edge: a.edge,
             vertex_param: a.vertex_param,
             vertex_edge_index: a.vertex_edge_index,
             vertex_edge_offset: a.vertex_edge_offset,
@@ -2235,67 +2648,57 @@ impl Contact {
             vertex_face_index: a.vertex_face_index,
             vertex_face_offset: a.vertex_face_offset,
             has_vertex_face: a.has_vertex_face,
-            fixed_index: a.fixed_index,
-            fixed_offset: a.fixed_offset,
-            fixed_value: a.fixed_value,
-            row_count: a.row_count,
-            friction_mode: a.friction_mode,
             barrier_id: a.barrier_id,
-            friction_eps: a.friction_eps,
-            residual: a.residual,
-            dt: a.dt,
             grain_inv_inertia: a.grain_inv_inertia,
             grain_omega: a.grain_omega,
-            out_vertex_force: force,
-            out_fixed_value,
-            dyn_claim: dyn_stage.claim,
-            dyn_row: dyn_stage.row,
-            dyn_column: dyn_stage.column,
-            dyn_block: dyn_stage.block,
-            dyn_capacity: dyn_stage.capacity,
             grain_torque_vertex: a.grain_torque,
             grain_stiffness_vertex: a.grain_stiffness,
             grain_normal_vertex: a.grain_normal,
             grains_present: u32::from(self.grains > 0),
-            node: self.vertex_tree.node.handle(),
-            node_count: self.vertex_tree.node_count,
-            tree_aabb: self.vertex_tree.aabb.span(0, self.vertex_tree.aabb.len()),
-            root: self.vertex_tree.root,
-            query,
             assembled: self.assembled_device.span(3, 1),
             out_overlap: self.overlap_vertex.handle(),
-            count: queries as u32,
-            seam_arena_count: 0,
-        };
-        #[cfg(feature = "cpu")]
-        {
-            static PP_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let pp_probe_on = *PP_PROBE.get_or_init(|| {
-                !std::env::var_os("PPF_CPU_PP_QUERY_PROBE")
-                    .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-            });
-            if pp_probe_on && a.start_link.present == 0 && self.grains == 0 {
-                if let Some(masked) = unsafe { self.probe_point_point_queries_cpu(device, &record, query)? } {
-                    record.query = masked;
-                }
-            }
-        }
+            pair: self.pairs.pair[Kind::PointPoint as usize].span(2 * pairs.first, 2 * count),
+            claim: self.pairs.claim.span(Kind::PointPoint as usize, 1),
+            found: pairs.found as u32,
+        );
+        let _phase = crate::driver::phase::start("assembly.contact.point_point.pairs");
         // Safety: every buffer the record names is borrowed for the whole call.
-        {
-            let _phase = crate::driver::phase::start("assembly.contact.point_point.traverse");
-            unsafe { device.launch("contact.point_point.traverse", &record, queries as u32) }?;
-        }
-        self.matrix.take_device_staged(device, capacity).map_err(|_| {
-            Fatal::invariant(format!(
-                "solver driver: the fused point-point traversal staged more than the \
-                 {capacity} dynamic blocks reserved for it; the reserve needs raising"
-            ))
-        })?;
+        unsafe { device.launch("contact.point_point.pairs", &record, count as u32) }?;
         Ok(())
     }
 
-
-
+    /// The edge-edge embed over `pairs` of the kind's list.
+    ///
+    /// # Safety
+    /// Every handle the record names must outlive the dispatch.
+    unsafe fn embed_edge_edge<D: Device>(
+        &mut self,
+        device: &mut D,
+        inputs: &NarrowPhaseInputs,
+        fixed: &mut FixedCsr<'_>,
+        force: ppf_cts_compute::Handle,
+        dyn_stage: &DeviceStaging,
+        pairs: PairSpan,
+    ) -> FatalResult<()> {
+        let a = inputs;
+        let (_fi, _fo, out_fixed_value, _rc) = fixed.device_push_refs();
+        let count = pairs.count;
+        let record = embed_record!(ContactEdgeEdgePairsArgs, a, force, out_fixed_value, dyn_stage, count;
+            edge: a.edge,
+            edge_prop: a.edge_prop,
+            edge_param: a.edge_param,
+            barrier_id: a.barrier_id,
+            assembled: self.assembled_device.span(2, 1),
+            out_overlap: self.overlap_edge.handle(),
+            pair: self.pairs.pair[Kind::EdgeEdge as usize].span(2 * pairs.first, 2 * count),
+            claim: self.pairs.claim.span(Kind::EdgeEdge as usize, 1),
+            found: pairs.found as u32,
+        );
+        let _phase = crate::driver::phase::start("assembly.contact.edge_edge.pairs");
+        // Safety: every buffer the record names is borrowed for the whole call.
+        unsafe { device.launch("contact.edge_edge.pairs", &record, count as u32) }?;
+        Ok(())
+    }
 
     /// The ACCD filter over this step's candidate sweeps.
     ///
@@ -2314,6 +2717,15 @@ impl Contact {
     /// long, and the leaves refreshed against this same sweep.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn line_search<D: Device>(
+        &mut self, device:&mut D, data:&DataSet, mesh:MeshRefs, param:&ParamSet,
+        x0:ppf_cts_compute::Handle, x1:ppf_cts_compute::Handle, windows:Windows,
+    ) -> FatalResult<Filter> {
+        self.line_search_with_cuts(device,data,mesh,param,x0,x1,windows,CutCapture::Disabled)
+    }
+
+    /// Keep the ordinary path free of additional pair writes. Only recoverable
+    /// rigid curve trials and eligible Newton samples request attribution.
+    pub(super) unsafe fn line_search_with_cuts<D: Device>(
         &mut self,
         device: &mut D,
         // NAMED AND UNREAD, as `refresh_leaves` names it: every array the six
@@ -2327,7 +2739,16 @@ impl Contact {
         x0: ppf_cts_compute::Handle,
         x1: ppf_cts_compute::Handle,
         windows: Windows,
+        capture: CutCapture,
     ) -> FatalResult<Filter> {
+        // Dynamic and collider sweeps share slots. Rigid-only records have
+        // no pool tags, so only primitive records may coexist with colliders.
+        let capture_rigid = match capture {
+            CutCapture::Rigid if self.collider_vertices == 0 => 1,
+            CutCapture::Primitive => 2,
+            _ => 0,
+        };
+        let capture_local = u32::from(capture == CutCapture::Primitive);
         let max_t = param.line_search_max_t;
         let ccd_eps = param.ccd_eps;
         let mut filter = Filter::new(max_t);
@@ -2458,7 +2879,7 @@ impl Contact {
                     ccd_eps,
                     out_toi: self.toi_vertex.handle(),
                     out_overlap: self.overlap_vertex.handle(),
-                    query_count: count,
+                    capture_rigid, query_count: count,
                     count,
                     seam_arena_count: 0,
                 };
@@ -2490,7 +2911,7 @@ impl Contact {
                     ccd_eps,
                     out_toi: self.toi_vertex.handle(),
                     out_overlap: self.overlap_vertex.handle(),
-                    query_count: count,
+                    capture_rigid, query_count: count,
                     count,
                     seam_arena_count: 0,
                 };
@@ -2517,7 +2938,7 @@ impl Contact {
                     node_count:self.edge_tree.node_count,aabb:self.edge_tree.aabb.handle(),
                     root:self.edge_tree.root,active:vertex_mask,has_active:has_vertex_mask,
                     max_t,ccd_eps,out_toi:self.toi_vertex.handle(),out_overlap:self.overlap_vertex.handle(),
-                    query_count:count,count,seam_arena_count:0,
+                    capture_rigid, query_count:count,count,seam_arena_count:0,
                 };
                 encoder.elements(&args, count)?;
             }
@@ -2532,6 +2953,7 @@ impl Contact {
                 if self.surface_vertices > 0 && self.collider_faces > 0 {
                     let count = self.surface_vertices as u32;
                     let args = CcdCollisionPointFaceM2cArgs {
+                        capture_local,
                         x0,
                         x1,
                         collider_vertex_prop: self.collider_prop.handle(),
@@ -2563,6 +2985,7 @@ impl Contact {
                 if self.collider_vertices > 0 && self.faces > 0 {
                     let count = self.collider_vertices as u32;
                     let args = CcdCollisionPointFaceC2mArgs {
+                        capture_local,
                         x0,
                         x1,
                         collider_vertex: self.collider_vertex.handle(),
@@ -2622,7 +3045,7 @@ impl Contact {
                     ccd_eps,
                     out_toi_ee: self.toi_edge.handle(),
                     out_overlap_ee: self.overlap_edge.handle(),
-                    query_count: count,
+                    capture_rigid, query_count: count,
                     count,
                     seam_arena_count: 0,
                 };
@@ -2630,6 +3053,7 @@ impl Contact {
 
                 if self.has_collision_mesh() && self.collider_edges > 0 {
                     let args = CcdCollisionEdgeEdgeArgs {
+                        capture_local,
                         x0,
                         x1,
                         edge: mesh.edge,
@@ -2695,6 +3119,26 @@ impl Contact {
             }
         }
         Ok(None)
+    }
+
+    /// Read one reducing pair from the *same dispatch* that supplied this
+    /// slot. No second ACCD evaluation, no inferred winner from an inherited
+    /// vertex seed and no download unless recovery is actually being probed.
+    pub(super) fn cut_record<D: Device>(
+        &mut self, device: &mut D, query: (&str, usize),
+    ) -> Result<Option<[u32; ccd::OVERLAP_WORDS]>, Fault> {
+        let reports = match query.0 {
+            "vertex-space" => &mut self.overlap_vertex,
+            "edge-space" => &mut self.overlap_edge,
+            _ => return Ok(None),
+        };
+        if query.1 >= reports.len()/ccd::OVERLAP_WORDS { return Ok(None); }
+        let mut words = [0u32; ccd::OVERLAP_WORDS];
+        let n = std::mem::size_of_val(&words);
+        // SAFETY: exactly one aligned, in-bounds flat six-word record.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), n) };
+        device.read(reports.handle(), n*query.1, bytes)?;
+        Ok(Some(words))
     }
 
     /// Zero both overlap slot arrays. Shared by the assembly and the line
@@ -3800,8 +4244,7 @@ struct NarrowPhaseInputs {
     memory: Option<FrictionMemoryRefs>,
     /// The per-object statistics channel; see [`StatisticsRefs`].
     statistics: StatisticsRefs,
-    /// The SAND grain inputs and the three per-pair blocks the point-point
-    /// visitor writes. Inert for a scene with no grain: `grain_inv_inertia`
+    /// The SAND grain inputs to the point-point embed. Inert for a scene with no grain: `grain_inv_inertia`
     /// is all zeros and every grain branch reads false.
     grain_inv_inertia: ppf_cts_compute::Handle,
     grain_omega: ppf_cts_compute::Handle,
@@ -3959,6 +4402,10 @@ impl Contact {
         }
     }
 }
+#[cfg(all(test, feature = "cpu"))]
+#[path = "contact_twopass_tests.rs"]
+mod twopass_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4056,17 +4503,90 @@ mod tests {
                     query: query.handle(), assembled: assembled.handle(), out_overlap: overlap.handle(),
                     count: 5, seam_arena_count: 0,
                 };
-                let replay = limit.and_then(|n| unsafe {
-                    cache.prepare(&mut device, &native, true, n).unwrap()
-                });
-                assert_eq!(replay.is_some(), expect_replay);
-                if expect_replay {
-                    assert_eq!(cache.counts, [4, 0, 0, 0, 0]);
-                    // Replay is independent of the BVH and query boxes: feed
-                    // inactive boxes and verify it still embeds the four hits.
-                    let inactive = buffer(&mut device, &[Aabb::default(); 5]);
-                    let replay = ContactEdgeEdgeTraverseArgs { query: inactive.handle(), ..replay.unwrap() };
-                    unsafe { device.launch("test.ee_pair_cache.replay", &replay, 5).unwrap(); }
+                if let Some(n) = limit {
+                    let pair_claim = buffer(&mut device, &[0u32]);
+                    let pair = buffer(&mut device, &[0u32; 10]);
+                    let list = ContactEdgeEdgeListArgs {
+                        x: native.x, edge: native.edge, vertex_prop: native.vertex_prop,
+                        start_link_index: native.start_link_index, start_link_offset: native.start_link_offset,
+                        has_start_link: native.has_start_link, edge_prop: native.edge_prop,
+                        edge_param: native.edge_param, friction_mode: native.friction_mode,
+                        dyn_capacity: 0, dyn_row: pair.handle(), barrier_id: 0,
+                        assembled: pair_claim.handle(), statistics_contact_count_size: 0,
+                        statistics_object_index_size: 0, row_count: 0, friction_eps: 0.0, dt: 0.0,
+                        node: native.node, node_count: native.node_count, tree_aabb: native.tree_aabb,
+                        root: native.root, query: native.query, claim: pair_claim.handle(),
+                        pair: pair.handle(), capacity: 5, count: 5, seam_arena_count: 0,
+                    };
+                    if expect_replay {
+                        let (collect, replay, _) = unsafe {
+                            cache.records(&mut device, &list, true, n).unwrap().unwrap()
+                        };
+                        unsafe { device.launch_disjoint_probe("test.ee_pair_cache.collect", &collect, 5).unwrap().unwrap(); }
+                        let mut counts = [0; 5];
+                        cache.words.read(&mut device, 0, &mut counts).unwrap();
+                        assert_eq!(counts, [4, 0, 0, 0, 0]);
+                        // An inactive query proves that replay uses the cached primitives.
+                        let inactive = buffer(&mut device, &[Aabb::default(); 5]);
+                        let replay = ContactEdgeEdgeListArgs { query: inactive.handle(), ..replay };
+                        unsafe { device.launch("test.ee_pair_cache.replay", &replay, 5).unwrap(); }
+                    } else if n == 0 {
+                        unsafe { device.launch("test.ee_pair_cache.list", &list, 5).unwrap(); }
+                    } else {
+                        assert!(unsafe { cache.gather(&mut device, &list, true, n).unwrap() });
+                    }
+                    assert_eq!(cells(&mut device, &pair_claim), [4]);
+                    assert_eq!(&cells(&mut device, &pair)[..8], &[0, 4, 0, 3, 0, 2, 0, 1]);
+                    // The two overlaps straddle the batch boundary. Only the first may report.
+                    for (first, count) in [(0, 3), (3, 1)] {
+                        let embed = ContactEdgeEdgePairsArgs {
+                            memory_word0: native.memory_word0,
+                            memory_word1: native.memory_word1,
+                            memory_slip: native.memory_slip,
+                            memory_count: native.memory_count,
+                            record_word0: native.record_word0,
+                            record_word1: native.record_word1,
+                            record_vertex: native.record_vertex,
+                            record_float: native.record_float,
+                            record_count: native.record_count,
+                            record_capacity: native.record_capacity,
+                            mesh_memory_active: native.mesh_memory_active,
+                            statistics_contact_count: native.statistics_contact_count,
+                            statistics_contact_count_size: native.statistics_contact_count_size,
+                            statistics_object_index: native.statistics_object_index,
+                            statistics_object_index_size: native.statistics_object_index_size,
+                            x0: native.x0,
+                            x: native.x,
+                            edge: native.edge,
+                            vertex_prop: native.vertex_prop,
+                            start_link_index: native.start_link_index,
+                            start_link_offset: native.start_link_offset,
+                            has_start_link: native.has_start_link,
+                            edge_prop: native.edge_prop,
+                            edge_param: native.edge_param,
+                            fixed_index: native.fixed_index,
+                            fixed_offset: native.fixed_offset,
+                            fixed_value: native.fixed_value,
+                            row_count: native.row_count,
+                            friction_mode: native.friction_mode,
+                            barrier_id: native.barrier_id,
+                            friction_eps: native.friction_eps,
+                            residual: native.residual,
+                            dt: native.dt,
+                            out_vertex_force: native.out_vertex_force,
+                            out_fixed_value: native.out_fixed_value,
+                            dyn_claim: native.dyn_claim,
+                            dyn_row: native.dyn_row,
+                            dyn_column: native.dyn_column,
+                            dyn_block: native.dyn_block,
+                            dyn_capacity: native.dyn_capacity,
+                            assembled: native.assembled,
+                            out_overlap: native.out_overlap,
+                            pair: pair.span(2 * first, 2 * count),
+                            claim: pair_claim.handle(), found: 4, count: count as u32, seam_arena_count: 0,
+                        };
+                        unsafe { device.launch("test.ee_pair_cache.pairs", &embed, count as u32).unwrap(); }
+                    }
                 } else {
                     unsafe { device.launch("test.ee_pair_cache.native", &native, 5).unwrap(); }
                 }
@@ -4084,7 +4604,9 @@ mod tests {
                  cells(&mut device, &row), cells(&mut device, &col), float_bits(&mut device, &block)]
             };
             let expected = run(None, false);
+            assert_eq!(run(Some(0), false), expected);
             assert_eq!(run(Some(16), true), expected);
+            assert_eq!(run(Some(16), false), expected);
             assert_eq!(run(Some(1), false), expected);
         });
     }
@@ -5763,6 +6285,63 @@ mod tests {
         data
     }
     #[test]
+    fn primitive_records_follow_static_pool_and_clear_between_sweeps() {
+        use crate::data::START_LINK_COLLISION_VERTEX as STATIC;
+        for k in 0..3 {
+            let data = match k {
+                0 => scene_over_a_collider(0.5),
+                1 => scene_under_a_collider_vertex(0.5),
+                _ => scene_over_a_collider_edge(0.5),
+            };
+            let param = collision_param();
+            // All test streams and dataset buffers live for the complete pass.
+            unsafe {
+                let mut device = host_device();
+                let mut contact = Contact::allocate(&mut device, &data).unwrap();
+                let mesh = crate::driver::state::test_mesh_of(&mut device, &data);
+                let refs = mesh.refs();
+                let start = crate::driver::state::slice_or_empty(
+                    data.vertex.curr.data as *const f32, 3 * data.vertex.curr.size as usize,
+                );
+                let mut end = start.to_vec();
+                for v in end.chunks_exact_mut(3) { v[1] -= 1.0; }
+                let from = crate::driver::state::position_block(&mut device, start, "test.cut.x0");
+                let to = crate::driver::state::position_block(&mut device, &end, "test.cut.x1");
+                let (x0,x1) = (from.handle(),to.handle());
+                let windows = Windows::default();
+                contact.rebuild_trees(&mut device,&data,refs,x0,windows).unwrap();
+                contact.refresh_leaves(&mut device,&data,refs,x0,x1,param.line_search_max_t,windows).unwrap();
+                let mut saved = None;
+                for mode in [CutCapture::Primitive, CutCapture::Disabled] {
+                    let filter = contact.line_search_with_cuts(
+                        &mut device,&data,refs,&param,x0,x1,windows,mode,
+                    ).unwrap();
+                    let t = filter.time_of_impact();
+                    assert!(t>0.49 && t<0.5 && filter.overlapping_start().is_none());
+                    let query = contact.curve_reject_query(&mut device,t).unwrap().unwrap();
+                    let slot = contact.cut_record(&mut device,query).unwrap().unwrap();
+                    if mode == CutCapture::Disabled {
+                        assert_eq!(saved,Some(t.to_bits()));
+                        assert_eq!(slot,[0; ccd::OVERLAP_WORDS]);
+                        continue;
+                    }
+                    saved = Some(t.to_bits());
+                    assert_eq!(slot[1],0x5050_4708+k);
+                    let w = crate::driver::escape_witness::primitive(
+                        &mut device,&mut contact,mode,&data,&param,x0,x1,refs,windows,query,t,
+                    ).unwrap().unwrap();
+                    assert_eq!(w.toi.to_bits(),t.to_bits());
+                    assert!(w.a[..w.na].iter().all(|v| (v&STATIC!=0)==(k==1)));
+                    assert!(w.b[..w.nb].iter().all(|v| (v&STATIC!=0)==(k!=1)));
+                    let (moving,fixed) = if k==1 {(w.db,w.da)} else {(w.da,w.db)};
+                    assert_eq!(fixed,[0.0;3]);
+                    assert_eq!(moving,[0.0,-1.0,0.0]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn collision_filter_static_truth_table_controls_all_contact_and_ccd_orientations() {
         for (a,b,admitted) in [(0,0,true),(0x00010001,0x00010001,true),
             (0x00010001,0x00020002,false),(0x00020001,0x00010002,true),
@@ -5849,6 +6428,102 @@ mod tests {
             trial.write(&mut device,0,&end_f).unwrap();
             assert!(contact.certify_rounded_candidate(&mut device,&data,mesh,&param,trial.handle(),trial.handle(),Windows::default()).is_err(),
                 "zero-motion exact touching origin must enter the original overlap domain");
+        }
+    }
+
+    #[test]
+    fn aabb_quality_kernel_reports_normalized_sah_mass() {
+        use ppf_cts_compute::Buffer;
+        let mut device = host_device();
+        // A three-leaf tree whose non-root internal node covers a quarter of
+        // the root's surface area: node 3 boxes [0,1]x[0,1] (area 2) under the
+        // root [0,2]x[0,2] (area 8), node 4 is the root. Children are stored
+        // one-based and leaves are the zero second child.
+        let nodes: [u32; 10] = [0, 0, 0, 0, 0, 0, 1, 2, 4, 3];
+        let mut node_buf = Buffer::<u32>::default();
+        node_buf.size(&mut device, nodes.len(), AllocLabel("test.aabb_quality.nodes")).unwrap();
+        node_buf.write(&mut device, 0, &nodes).unwrap();
+        let aabbs: [Aabb; 5] = [
+            Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0], active: true },
+            Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0], active: true },
+            Aabb { min: [0.0; 3], max: [2.0, 2.0, 0.0], active: true },
+            Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0], active: true },
+            Aabb { min: [0.0; 3], max: [2.0, 2.0, 0.0], active: true },
+        ];
+        let mut aabb_buf = Buffer::<Aabb>::default();
+        aabb_buf.size(&mut device, aabbs.len(), AllocLabel("test.aabb_quality.aabb")).unwrap();
+        aabb_buf.write(&mut device, 0, &aabbs).unwrap();
+        let mut out = Buffer::<u32>::default();
+        out.size(&mut device, 2, AllocLabel("test.aabb_quality.out")).unwrap();
+        let args = AabbQualityArgs {
+            nodes: node_buf.handle(),
+            aabb: aabb_buf.handle(),
+            leaf_count: 3,
+            node_count: 5,
+            root: 4,
+            out: out.handle(),
+            count: 2,
+            seam_arena_count: 0,
+        };
+        device
+            .run("test.aabb_quality", |encoder| unsafe { encoder.elements(&args, 2u32) })
+            .unwrap();
+        let mut got = [0u32; 2];
+        out.read(&mut device, 0, &mut got).unwrap();
+        assert_eq!(got[0], 262_144, "a quarter-area internal node must carry 2^20 / 4");
+        assert_eq!(got[1], 1_048_576, "the root must carry the full 2^20 unit");
+    }
+
+    #[test]
+    fn maintain_trees_refits_keeps_quality_bounded_and_rebuilds_above_threshold() {
+        use crate::driver::state::{position_block, slice_or_empty, test_mesh_of};
+        let data = scene_over_a_dynamic_face(0.5);
+        unsafe {
+            let mut device = host_device();
+            let mut contact = Contact::allocate(&mut device, &data).unwrap();
+            let test_mesh = test_mesh_of(&mut device, &data);
+            let mesh = test_mesh.refs();
+            let start_host = slice_or_empty(
+                data.vertex.curr.data as *const f32,
+                3 * data.vertex.curr.size as usize,
+            )
+            .to_vec();
+            let x0 = position_block(&mut device, &start_host, "test.maintain_trees.x0");
+            contact
+                .rebuild_trees(&mut device, &data, mesh, x0.handle(), Windows::default())
+                .unwrap();
+            assert!(
+                !contact
+                    .maintain_trees(&mut device, &data, mesh, x0.handle(), Windows::default())
+                    .unwrap(),
+                "the first call only records the fresh refit as its baseline"
+            );
+            let baseline = contact.tree_quality(&mut device).unwrap();
+            assert!(baseline.is_finite() && baseline > 0.0);
+            let mut moved = start_host.clone();
+            moved[9] = 60.0;
+            moved[10] = 0.5;
+            moved[11] = 60.0;
+            let x1 = position_block(&mut device, &moved, "test.maintain_trees.x1");
+            let updated = contact
+                .maintain_trees(&mut device, &data, mesh, x1.handle(), Windows::default())
+                .unwrap();
+            let after = contact.tree_quality(&mut device).unwrap();
+            assert!(after.is_finite() && after > 0.0);
+            assert!(
+                after <= baseline * 1.15 + 1e-6,
+                "maintain_trees left quality {after} above 1.15x baseline {baseline} (rebuilt={updated})"
+            );
+            // Force the rebuild branch by lowering the recorded baseline.
+            contact.quality_baseline = after * 0.5;
+            assert!(
+                contact
+                    .maintain_trees(&mut device, &data, mesh, x1.handle(), Windows::default())
+                    .unwrap(),
+                "a refit whose quality exceeds the threshold must rebuild"
+            );
+            let fresh = contact.tree_quality(&mut device).unwrap();
+            assert!(fresh.is_finite() && fresh > 0.0);
         }
     }
 
@@ -5958,7 +6633,7 @@ impl Contact {
     unsafe fn probe_point_point_queries_cpu<D: Device>(
         &mut self,
         device: &mut D,
-        record: &ContactPointPointTraverseArgs,
+        record: &ContactPointPointListArgs,
         query: ppf_cts_compute::Handle,
     ) -> Result<Option<ppf_cts_compute::Handle>, Fault> {
         use rayon::prelude::*;

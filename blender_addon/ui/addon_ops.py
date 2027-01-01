@@ -15,7 +15,7 @@ from ..models.groups import get_addon_data
 class ADDON_OT_StartReloadServer(Operator):
     """Start the addon reload server."""
 
-    bl_idname = "addon.start_reload_server"
+    bl_idname = "s1_addon.start_reload_server"
     bl_label = "Start Reload Server"
 
     def execute(self, context):
@@ -44,7 +44,7 @@ class ADDON_OT_StartReloadServer(Operator):
 class ADDON_OT_StopReloadServer(Operator):
     """Stop the addon reload server."""
 
-    bl_idname = "addon.stop_reload_server"
+    bl_idname = "s1_addon.stop_reload_server"
     bl_label = "Stop Reload Server"
 
     def execute(self, context):
@@ -66,7 +66,7 @@ class ADDON_OT_StopReloadServer(Operator):
 class ADDON_OT_TriggerReload(Operator):
     """Trigger addon reload immediately."""
 
-    bl_idname = "addon.trigger_reload"
+    bl_idname = "s1_addon.trigger_reload"
     bl_label = "Trigger Reload"
 
     def execute(self, context):
@@ -91,7 +91,7 @@ class ADDON_OT_TriggerFullReload(Operator):
     bindings. Use this when a PropertyGroup schema change doesn't appear
     after the regular reload."""
 
-    bl_idname = "addon.trigger_full_reload"
+    bl_idname = "s1_addon.trigger_full_reload"
     bl_label = "Trigger Full Reload"
 
     def execute(self, context):

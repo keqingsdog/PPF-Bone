@@ -1325,7 +1325,6 @@ pub fn prepare_native_input(path: &Path) -> Result<Option<ValidatedJointInput>, 
     // validated physical mixed joints, without adding phantom PDRD records.
     let soft=crate::soft_joint::prepare(&input)?;
     crate::cross_links::prepare(&input)?;
-    crate::pmx_joints::prepare(&input, 1.0)?;
     let fem_parents:HashSet<String>=soft.as_ref().map(|s|s.wires.iter()
         .filter(|j|j.wire.enabled).map(|j|j.wire.parent_body_uuid.clone()).collect()).unwrap_or_default();
     // Retain the same strict-prepare evidence for the SECOND (runtime
@@ -1341,6 +1340,9 @@ pub fn prepare_native_input(path: &Path) -> Result<Option<ValidatedJointInput>, 
         return Err(err("root","ROOT_MOTION_BODY_BINDING","roots",None,None,"body-controls carrier requires at least one sealed known controlled body"));
     }
     input.records.roots=roots;
+    // PMX limit stiffness must see the sealed Static/Kinematic roots so a
+    // prescribed parent is not treated as a low-mass mobile endpoint.
+    crate::pmx_joints::prepare(&input, 1.0)?;
     input.records.payload_sha256 = sha256(&input.manifest_bytes);
     Ok(Some(input))
 }

@@ -139,6 +139,73 @@ enum : unsigned {
     CCD_SWEEP_EDGE_EDGE = 3u
 };
 
+// The smaller of two times of impact, NaN-propagating: a NaN time is a broken
+// sweep, and must reach the host's check (`Filter::fold_time`) rather than be
+// dropped by a fminf, which returns the other operand. (Upstream 1.1.0.)
+[[seam::device_fn]] inline float ccd_toi_min(float a, float b) {
+    return (b < a || b != b) ? b : a;
+}
+
+// A non-overlap record can carry an optional witness for a strict reduction.
+// The stored time must still equal the folded output before a reader uses it.
+// These tags do not set flagged and therefore are not overlap reports.
+enum : unsigned {
+    CCD_RIGID_ARMED = 0x50504630u,
+    CCD_RIGID_WITNESS = 0x50504631u,
+    CCD_RIGID_WITNESS_AMBIGUOUS = 0x50504632u,
+    CCD_LOCAL_ARMED = 0x50504700u,
+    CCD_LOCAL_PP = 0x50504701u, CCD_LOCAL_PF = 0x50504702u,
+    CCD_LOCAL_EE = 0x50504703u, CCD_LOCAL_PF_PE = 0x50504704u,
+    CCD_LOCAL_EE_PE0 = 0x50504705u, CCD_LOCAL_PE = 0x50504706u,
+    CCD_LOCAL_EE_PE1 = 0x50504707u, CCD_LOCAL_M2C = 0x50504708u,
+    CCD_LOCAL_C2M = 0x50504709u, CCD_LOCAL_E2C = 0x5050470au,
+    CCD_LOCAL_AMBIGUOUS = 0x505047ffu
+};
+
+[[seam::device_fn]] inline bool ccd_is_local(unsigned kind) {
+    return kind >= CCD_LOCAL_ARMED && kind <= CCD_LOCAL_AMBIGUOUS;
+}
+[[seam::device_fn]] inline bool ccd_is_witness(unsigned kind) {
+    return kind == CCD_RIGID_WITNESS || kind == CCD_RIGID_WITNESS_AMBIGUOUS ||
+           (ccd_is_local(kind) && kind != CCD_LOCAL_ARMED);
+}
+
+[[seam::device_fn]] inline unsigned ccd_capture_kind(unsigned capture) {
+    return (capture & 2u) != 0u ? CCD_LOCAL_ARMED :
+           ((capture & 1u) != 0u ? CCD_RIGID_ARMED : 0u);
+}
+
+[[seam::device_fn]] inline void ccd_local_candidate(
+    CcdOverlapRecord &record, float old_toi, float result, float max_t,
+    unsigned kind, unsigned query, unsigned other) {
+    if (record.flagged != 0u || !(result < max_t)) return;
+    if (result < old_toi) {
+        record.kind = kind; record.elem0 = query; record.elem1 = other;
+        record.d2 = result; record.offset = 0.0f;
+    } else if (result == old_toi && ccd_is_witness(record.kind) && record.d2 == result &&
+               (record.kind != kind || record.elem0 != query || record.elem1 != other)) {
+        record.kind = CCD_LOCAL_AMBIGUOUS;
+    }
+}
+
+[[seam::device_fn]] inline void ccd_witness_candidate(
+    CcdOverlapRecord &record, float old_toi, float result, float max_t,
+    unsigned a, unsigned b, bool homogeneous) {
+    if (record.flagged != 0u || !(result < max_t)) return;
+    const bool usable = homogeneous && a != 0u && b != 0u && a != b;
+    if (result < old_toi) {
+        record.kind = usable ? CCD_RIGID_WITNESS : CCD_RIGID_WITNESS_AMBIGUOUS;
+        record.elem0 = a;
+        record.elem1 = b;
+        record.d2 = result;
+        record.offset = 0.0f;
+    } else if (result == old_toi && ccd_is_witness(record.kind) && record.d2 == result) {
+        const bool same = (record.elem0 == a && record.elem1 == b) ||
+                          (record.elem0 == b && record.elem1 == a);
+        if (!usable || !same) record.kind = CCD_RIGID_WITNESS_AMBIGUOUS;
+    }
+}
+
 // Fold one query's answer into its own slot of the per-primitive arrays.
 //
 // A MIN, so the order of the six dispatches cannot change the number. The slot
@@ -148,9 +215,31 @@ enum : unsigned {
     float *out_toi,
     CcdOverlapRecord *out_overlap, unsigned slot, float toi,
     const CcdOverlapRecord &record) {
-    out_toi[slot] = fmath::min(out_toi[slot], toi);
+    const float previous_toi = out_toi[slot];
+    out_toi[slot] = ccd_toi_min(previous_toi, toi);
     if (record.flagged != 0u && out_overlap[slot].flagged == 0u) {
         out_overlap[slot] = record;
+    } else if (record.flagged == 0u && ccd_is_witness(record.kind) &&
+               record.d2 == toi && toi <= previous_toi && out_overlap[slot].flagged == 0u) {
+        if (toi < previous_toi) {
+            out_overlap[slot] = record;
+        } else if (!ccd_is_witness(out_overlap[slot].kind) ||
+                   out_overlap[slot].d2 != toi) {
+            // An earlier sweep had the same minimum but did not identify its
+            // owner. A later candidate cannot establish a unique owner.
+            out_overlap[slot] = record;
+            out_overlap[slot].kind = ccd_is_local(record.kind) ? CCD_LOCAL_AMBIGUOUS : CCD_RIGID_WITNESS_AMBIGUOUS;
+        } else {
+            const CcdOverlapRecord prior = out_overlap[slot];
+            const bool local = ccd_is_local(record.kind) || ccd_is_local(prior.kind);
+            const bool same = local ? (prior.kind == record.kind && prior.elem0 == record.elem0 && prior.elem1 == record.elem1) :
+                ((prior.elem0 == record.elem0 && prior.elem1 == record.elem1) ||
+                 (prior.elem0 == record.elem1 && prior.elem1 == record.elem0));
+            if (!same || prior.kind == CCD_RIGID_WITNESS_AMBIGUOUS || record.kind == CCD_RIGID_WITNESS_AMBIGUOUS ||
+                prior.kind == CCD_LOCAL_AMBIGUOUS || record.kind == CCD_LOCAL_AMBIGUOUS) {
+                out_overlap[slot].kind = local ? CCD_LOCAL_AMBIGUOUS : CCD_RIGID_WITNESS_AMBIGUOUS;
+            }
+        }
     }
 }
 
@@ -250,7 +339,7 @@ struct CcdPointFaceVisitor {
             const Vec3f t11 = x1[f[1]];
             const Vec3f t12 = x1[f[2]];
             result = accd::point_triangle_ccd<true>(q_p0, q_p1, t00, t01, t02, t10, t11,
-                                              t12, offset, ghat, max_t,
+                                              t12, offset, ghat, max_t, toi,
                                               ccd_eps, &info);
         } else {
             const float offset = 2.0f * vparam.offset;
@@ -262,12 +351,21 @@ struct CcdPointFaceVisitor {
             const Vec3f q01 = x0[f[k]];
             const Vec3f q11 = x1[f[k]];
             result = accd::point_edge_ccd(q_p0, q_p1, q00, q01, q10, q11, offset,
-                                          ghat, max_t, ccd_eps, &info);
+                                          ghat, max_t, toi, ccd_eps, &info);
             kind = CCD_SWEEP_POINT_EDGE;
         }
         ccd_record_overlap(overlap, kind, vertex_index, f[0], info);
         if (result < max_t) {
-            toi = fmath::min(toi, result);
+            if (overlap.kind != 0u && info.cap_exit == 0u) {
+                if (ccd_is_local(overlap.kind)) ccd_local_candidate(overlap, toi, result, max_t,
+                    dup == 3u ? CCD_LOCAL_PF : CCD_LOCAL_PF_PE, vertex_index, index);
+                else ccd_witness_candidate(overlap, toi, result, max_t,
+                    q_vprop.pdrd_body_index, anchor.pdrd_body_index,
+                    dup == 3u && anchor.pdrd_body_index != 0u &&
+                    vertex_prop[f[1]].pdrd_body_index == anchor.pdrd_body_index &&
+                    vertex_prop[f[2]].pdrd_body_index == anchor.pdrd_body_index);
+            }
+            toi = ccd_toi_min(toi, result);
             return true;
         }
         return false;
@@ -332,11 +430,17 @@ struct CcdPointPointVisitor {
         const Vec3f b0 = x0[index];
         const Vec3f b1 = x1[index];
         const float result = accd::point_point_ccd(q_a0, q_a1, b0, b1, offset, ghat,
-                                                   max_t, ccd_eps, &info);
+                                                   max_t, toi, ccd_eps, &info);
         ccd_record_overlap(overlap, CCD_SWEEP_POINT_POINT, vertex_index, index,
                            info);
         if (result < max_t) {
-            toi = fmath::min(toi, result);
+            if (overlap.kind != 0u && info.cap_exit == 0u) {
+                if (ccd_is_local(overlap.kind)) ccd_local_candidate(overlap, toi, result, max_t,
+                    CCD_LOCAL_PP, vertex_index, index);
+                else ccd_witness_candidate(overlap, toi, result, max_t,
+                    q_a.pdrd_body_index, b.pdrd_body_index, true);
+            }
+            toi = ccd_toi_min(toi, result);
             return true;
         }
         return false;
@@ -410,13 +514,14 @@ struct CcdEdgeEdgeVisitor {
         info.flagged = 0u;
         float result = max_t;
         unsigned kind = CCD_SWEEP_EDGE_EDGE;
+        unsigned local_kind = CCD_LOCAL_EE;
         if (!edge_has_shared_vert(e0, e1)) {
             const Vec3f q00 = x0[e1[0]];
             const Vec3f q01 = x0[e1[1]];
             const Vec3f q10 = x1[e1[0]];
             const Vec3f q11 = x1[e1[1]];
             result = accd::edge_edge_ccd(q_p00, q_p01, q00, q01, q_p10, q_p11, q10, q11,
-                                         offset, ghat, max_t, ccd_eps, &info);
+                                         offset, ghat, max_t, toi, ccd_eps, &info);
         } else {
             // TWO EDGES SHARING A VERTEX still have two free endpoints, and
             // either can be driven onto the other's segment, so both
@@ -438,18 +543,35 @@ struct CcdEdgeEdgeVisitor {
                 const Vec3f q02 = x0[idx2];
                 const Vec3f q12 = x1[idx2];
                 const float toi_0 = accd::point_edge_ccd(
-                    q01, q11, q00, q02, q10, q12, offset, ghat, max_t, ccd_eps,
+                    q01, q11, q00, q02, q10, q12, offset, ghat, max_t, toi, ccd_eps,
                     &info);
+                const unsigned capped_0 = info.cap_exit;
                 const float toi_1 = accd::point_edge_ccd(
-                    q02, q12, q00, q01, q10, q11, offset, ghat, max_t, ccd_eps,
+                    q02, q12, q00, q01, q10, q11, offset, ghat, max_t, toi, ccd_eps,
                     &info);
-                result = fmath::min(toi_0, toi_1);
+                result = ccd_toi_min(toi_0, toi_1);
+                local_kind = toi_0 < toi_1 ? CCD_LOCAL_EE_PE0 :
+                    (toi_1 < toi_0 ? CCD_LOCAL_EE_PE1 :
+                     (capped_0 != 0u ? CCD_LOCAL_EE_PE1 :
+                      (info.cap_exit != 0u ? CCD_LOCAL_EE_PE0 : CCD_LOCAL_AMBIGUOUS)));
+                // On a tie retain a real report from either of the two CCDs.
+                info.cap_exit = toi_0 < toi_1 ? capped_0 :
+                    (toi_1 < toi_0 ? info.cap_exit : (capped_0 & info.cap_exit));
                 break;
             }
         }
         ccd_record_overlap(overlap, kind, e0[0], e1[0], info);
         if (result < max_t) {
-            toi = fmath::min(toi, result);
+            if (overlap.kind != 0u && info.cap_exit == 0u) {
+                if (ccd_is_local(overlap.kind)) ccd_local_candidate(overlap, toi, result, max_t,
+                    local_kind, edge_index, index);
+                else ccd_witness_candidate(overlap, toi, result, max_t,
+                    q_anchor_a.pdrd_body_index, anchor_b.pdrd_body_index,
+                    kind == CCD_SWEEP_EDGE_EDGE &&
+                    vertex_prop[e0[1]].pdrd_body_index == q_anchor_a.pdrd_body_index &&
+                    vertex_prop[e1[1]].pdrd_body_index == anchor_b.pdrd_body_index);
+            }
+            toi = ccd_toi_min(toi, result);
             return true;
         }
         return false;
@@ -525,11 +647,13 @@ struct CcdCollisionPointFaceM2cVisitor {
         info.flagged = 0u;
         const float result =
             accd::point_triangle_ccd<true>(p0, p1, t0, t1, t2, t0, t1, t2, offset,
-                                     ghat, max_t, ccd_eps, &info);
+                                     ghat, max_t, toi, ccd_eps, &info);
         ccd_record_overlap(overlap, CCD_SWEEP_POINT_TRIANGLE, vertex_index,
                            f[0], info);
         if (result < max_t) {
-            toi = fmath::min(toi, result);
+            if (ccd_is_local(overlap.kind) && info.cap_exit == 0u)
+                ccd_local_candidate(overlap, toi, result, max_t, CCD_LOCAL_M2C, vertex_index, index);
+            toi = ccd_toi_min(toi, result);
             return true;
         }
         return false;
@@ -603,11 +727,13 @@ struct CcdCollisionPointFaceC2mVisitor {
         info.flagged = 0u;
         const float result =
             accd::point_triangle_ccd<true>(p, p, t00, t01, t02, t10, t11, t12, offset,
-                                     ghat, max_t, ccd_eps, &info);
+                                     ghat, max_t, toi, ccd_eps, &info);
         ccd_record_overlap(overlap, CCD_SWEEP_POINT_TRIANGLE, f[0],
                            vertex_index, info);
         if (result < max_t) {
-            toi = fmath::min(toi, result);
+            if (ccd_is_local(overlap.kind) && info.cap_exit == 0u)
+                ccd_local_candidate(overlap, toi, result, max_t, CCD_LOCAL_C2M, vertex_index, index);
+            toi = ccd_toi_min(toi, result);
             return true;
         }
         return false;
@@ -681,10 +807,12 @@ struct CcdCollisionEdgeEdgeVisitor {
         info.flagged = 0u;
         const float result =
             accd::edge_edge_ccd(p00, p01, q0, q1, p10, p11, q0, q1, offset,
-                                ghat, max_t, ccd_eps, &info);
+                                ghat, max_t, toi, ccd_eps, &info);
         ccd_record_overlap(overlap, CCD_SWEEP_EDGE_EDGE, e0[0], e1[0], info);
         if (result < max_t) {
-            toi = fmath::min(toi, result);
+            if (ccd_is_local(overlap.kind) && info.cap_exit == 0u)
+                ccd_local_candidate(overlap, toi, result, max_t, CCD_LOCAL_E2C, edge_index, index);
+            toi = ccd_toi_min(toi, result);
             return true;
         }
         return false;
@@ -775,7 +903,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const AABB *aabb, unsigned root,
     const unsigned *active, unsigned has_active, float max_t,
     float ccd_eps, float *out_toi,
-    CcdOverlapRecord *out_overlap, unsigned query_count,
+    CcdOverlapRecord *out_overlap, unsigned query_count, unsigned capture_rigid,
     DiagHandle diag, unsigned element) {
     const unsigned i = ccd_morton_remap(vertex_node, element, query_count, diag);
     const VertexProp vprop = vertex_prop[i];
@@ -803,6 +931,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.ccd_eps = ccd_eps;
     op.toi = max_t;
     op.overlap = ccd_no_overlap();
+    op.overlap.kind = ccd_capture_kind(capture_rigid);
     op.diag = diag;
     AABB box = aabb_make_swept_point(p0, p1, max_t,
                                      aabb_leaf_margin(vparam.ghat,
@@ -827,7 +956,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const AABB *aabb, unsigned root,
     const unsigned *active, unsigned has_active, float max_t,
     float ccd_eps, float *out_toi,
-    CcdOverlapRecord *out_overlap, unsigned query_count,
+    CcdOverlapRecord *out_overlap, unsigned query_count, unsigned capture_rigid,
     DiagHandle diag, unsigned element) {
     // The remap tree and the traversal tree are the SAME here, which is why one
     // node array serves both.
@@ -854,6 +983,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.ccd_eps = ccd_eps;
     op.toi = max_t;
     op.overlap = ccd_no_overlap();
+    op.overlap.kind = ccd_capture_kind(capture_rigid);
     op.diag = diag;
     AABB box = aabb_make_swept_point(p0, p1, max_t,
                                      aabb_leaf_margin(vparam.ghat,
@@ -888,7 +1018,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const unsigned *active, unsigned has_active,
     float t_vf_seed, float max_t, float ccd_eps,
     float *out_toi_ee,
-    CcdOverlapRecord *out_overlap_ee, unsigned query_count,
+    CcdOverlapRecord *out_overlap_ee, unsigned query_count, unsigned capture_rigid,
     DiagHandle diag, unsigned element) {
     const unsigned i = ccd_morton_remap(node, element, query_count, diag);
     const Vec2u e = edge[i];
@@ -923,6 +1053,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.ccd_eps = ccd_eps;
     op.toi = t_vf_seed;
     op.overlap = ccd_no_overlap();
+    op.overlap.kind = ccd_capture_kind(capture_rigid);
     op.diag = diag;
     AABB box = aabb_make_swept_edge(p00, p01, p10, p11, t_vf_seed,
                                     aabb_leaf_margin(eparam.ghat,
@@ -957,7 +1088,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const AABB *aabb, unsigned root,
     const unsigned *active, unsigned has_active, float max_t,
     float ccd_eps, float *out_toi,
-    CcdOverlapRecord *out_overlap, DiagHandle diag,
+    CcdOverlapRecord *out_overlap, unsigned capture_local, DiagHandle diag,
     unsigned element) {
     const VertexProp vprop = vertex_prop[element];
     if (vprop.fix_index != 0u) {
@@ -986,6 +1117,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.ccd_eps = ccd_eps;
     op.toi = max_t;
     op.overlap = ccd_no_overlap();
+    if (capture_local != 0u) op.overlap.kind = CCD_LOCAL_ARMED;
     op.diag = diag;
     const AABB box =
         ccd_point_box(x0, x1, vparam, max_t, active, has_active, element);
@@ -1015,7 +1147,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const unsigned *node, unsigned node_count,
     const AABB *aabb, unsigned root, float max_t,
     float ccd_eps, float *out_toi,
-    CcdOverlapRecord *out_overlap, DiagHandle diag,
+    CcdOverlapRecord *out_overlap, unsigned capture_local, DiagHandle diag,
     unsigned element) {
     CcdCollisionPointFaceC2mVisitor op;
     op.x0 = x0;
@@ -1036,6 +1168,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.ccd_eps = ccd_eps;
     op.toi = max_t;
     op.overlap = ccd_no_overlap();
+    if (capture_local != 0u) op.overlap.kind = CCD_LOCAL_ARMED;
     op.diag = diag;
     const Vec3f q = collider_vertex[element];
     const VertexParam vparam =
@@ -1068,7 +1201,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     const unsigned *active, unsigned has_active,
     float t_vf_seed, float max_t, float ccd_eps,
     float *out_toi_ee,
-    CcdOverlapRecord *out_overlap_ee, DiagHandle diag,
+    CcdOverlapRecord *out_overlap_ee, unsigned capture_local, DiagHandle diag,
     unsigned element) {
     const Vec2u e = edge[element];
     const EdgeProp eprop = edge_prop[element];
@@ -1098,6 +1231,7 @@ struct CcdCollisionEdgeEdgeVisitor {
     op.ccd_eps = ccd_eps;
     op.toi = t_vf_seed;
     op.overlap = ccd_no_overlap();
+    if (capture_local != 0u) op.overlap.kind = CCD_LOCAL_ARMED;
     op.diag = diag;
     const AABB box = ccd_edge_box(x0, x1, e, eparam, t_vf_seed, active,
                                   has_active, element);

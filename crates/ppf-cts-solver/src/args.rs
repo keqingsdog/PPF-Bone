@@ -11,6 +11,9 @@ use clap::Parser;
 pub struct ProgramArgs {
     #[clap(long, default_value_t = false)]
     #[serde(skip)]
+    pub require_shell_pressure_caps_v1: bool,
+    #[clap(long, default_value_t = false)]
+    #[serde(skip)]
     pub require_pdrd_object_animation_v1: bool,
     #[clap(long, default_value_t = false)]
     #[serde(skip)]

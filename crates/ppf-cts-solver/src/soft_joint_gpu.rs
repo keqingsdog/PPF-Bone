@@ -22,6 +22,11 @@ pub struct PmxJointGpu {
     pub limit_weight: [f32;2],
     pub frame_a: [f32;4],
     pub frame_b: [f32;4],
+    pub damping: [f32;6],
+    /// Bullet-style finite-stiffness penalty weights for PMX locked axes (mode 2).
+    /// Mode 1 limited axes continue to use `limit_weight`; non-MMD paths never
+    /// enter `pmx_evaluate`.
+    pub soft_lock_weight: [f32;2],
 }
 #[repr(C)]
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -40,8 +45,8 @@ const _:()=assert!(std::mem::size_of::<FemEndpointGpu>()==140);
 const _:()=assert!(std::mem::offset_of!(FemEndpointGpu,dm_inv)==24);
 const _:()=assert!(std::mem::offset_of!(FemEndpointGpu,anchor_bary)==60);
 const _:()=assert!(std::mem::offset_of!(FemEndpointGpu,rest_rotation)==92);
-const _:()=assert!(std::mem::size_of::<PmxJointGpu>()==140);
-const _:()=assert!(std::mem::size_of::<FemJointGpu>()==588);
+const _:()=assert!(std::mem::size_of::<PmxJointGpu>()==172);
+const _:()=assert!(std::mem::size_of::<FemJointGpu>()==620);
 const _:()=assert!(std::mem::offset_of!(FemJointGpu,pmx)==448);
 const _:()=assert!(std::mem::offset_of!(FemJointGpu,v2)==288);
 const _:()=assert!(std::mem::offset_of!(FemJointGpu,control)==360);

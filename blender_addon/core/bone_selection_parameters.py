@@ -37,7 +37,12 @@ _draw_reads=ContextVar('ppf_bone_parameter_draw_reads',default=None)
 def _draw_context_key(context):
     def pointer(value):return value.as_pointer() if value is not None else 0
     obj=context.object
-    bone=obj.data.bones.active if obj is not None and obj.type=='ARMATURE' else None
+    bone=None
+    if obj is not None and obj.type=='ARMATURE':
+        if context.mode=='EDIT_ARMATURE' and obj.mode=='EDIT' and obj.data.edit_bones.active is not None:
+            bone=obj.data.bones.get(obj.data.edit_bones.active.name) or obj.data.bones.active
+        else:
+            bone=obj.data.bones.active
     return (pointer(context.scene),pointer(getattr(context,'view_layer',None)),
             pointer(getattr(context,'window',None)),pointer(getattr(context,'region',None)),
             context.mode,pointer(obj),bone.name if bone is not None else '')
@@ -83,7 +88,7 @@ def _fresh_reads(function):
 
 def _proxy_owner(scene,proxy):
     pairs=[(arm,bone) for arm in scene.objects if arm.type=='ARMATURE' for bone in arm.data.bones
-           if bone.ppf_bone_physics.proxy==proxy]
+           if bone.s1_bone_physics.proxy==proxy]
     if len(pairs)!=1:raise ValueError(proxy.name+'：代理绑定不唯一')
     return pairs[0]
 
@@ -101,10 +106,16 @@ def _resolve_selected_authors_live(context):
                 rows.append((arm,pb.bone))
     elif context.mode=='OBJECT':
         for obj in selected:
-            if obj.type=='MESH' and obj.get('ppf_bone_proxy_owned'):
+            if obj.type=='MESH' and obj.get('s1_bone_proxy_owned'):
                 rows.append(_proxy_owner(context.scene,obj))
         if not rows and active.type=='ARMATURE' and active.data.bones.active is not None:
             rows=[(active,active.data.bones.active)]
+    elif context.mode=='EDIT_ARMATURE':
+        if active.type=='ARMATURE' and active in selected:
+            eb=active.data.edit_bones.active
+            bone=active.data.bones.get(eb.name) if eb is not None else active.data.bones.active
+            if bone is not None:
+                rows.append((active,bone))
     unique=[];seen=set()
     for arm,bone in rows:
         key=(arm.as_pointer(),bone.name)
@@ -122,9 +133,14 @@ def resolve_selected_authors(context):
 def _active_author_live(context):
     obj=context.object
     if obj is None:return None
+    if obj.type=='ARMATURE' and context.mode=='EDIT_ARMATURE':
+        eb=obj.data.edit_bones.active
+        bone=obj.data.bones.get(eb.name) if eb is not None else obj.data.bones.active
+        if bone is not None:
+            return obj,bone
     if obj.type=='ARMATURE' and obj.data.bones.active is not None:
         return obj,obj.data.bones.active
-    if obj.type=='MESH' and obj.get('ppf_bone_proxy_owned'):
+    if obj.type=='MESH' and obj.get('s1_bone_proxy_owned'):
         try:return _proxy_owner(context.scene,obj)
         except ValueError:return None
     return None
@@ -139,7 +155,7 @@ def active_author(context):
 
 def _group_live(context,arm,bone):
     from ..ops.bone_proxy import owned_bone_material
-    return owned_bone_material(context.scene,arm,bone) if bone.ppf_bone_physics.proxy else None
+    return owned_bone_material(context.scene,arm,bone) if bone.s1_bone_physics.proxy else None
 
 
 def _group(context,arm,bone):
@@ -153,7 +169,7 @@ def _group(context,arm,bone):
 def _value_owner(context,field):
     source=active_author(context)
     if source is None:return None
-    return _group(context,*source) if field=='friction' else source[1].ppf_bone_physics
+    return _group(context,*source) if field=='friction' else source[1].s1_bone_physics
 
 
 def hierarchy_joint_field(arm, bone):
@@ -164,7 +180,7 @@ def hierarchy_joint_field(arm, bone):
 
 
 def hierarchy_joint_enabled(arm, bone):
-    return bool(getattr(bone.ppf_bone_physics, hierarchy_joint_field(arm, bone)))
+    return bool(getattr(bone.s1_bone_physics, hierarchy_joint_field(arm, bone)))
 
 
 def _plain(value):
@@ -203,9 +219,9 @@ def _animated(owner,key):
     try:path=owner.path_from_id(key)
     except ValueError:
         if isinstance(owner,PPF_BonePhysics):
-            bones=[b for b in block.bones if b.ppf_bone_physics==owner]
+            bones=[b for b in block.bones if b.s1_bone_physics==owner]
             if len(bones)!=1:return True
-            path=bones[0].path_from_id()+'.ppf_bone_physics.'+key
+            path=bones[0].path_from_id()+'.s1_bone_physics.'+key
         else:return True
     return any(f.data_path==path for f in curves)
 
@@ -221,7 +237,7 @@ def set_selected_parameter(context,field,value,*,assign=None,_indices=None):
     rows=resolve_selected_authors(context)
     source=active_author(context)
     if field == 'angular_restoring_multiplier':
-        rows = [(arm, bone) for arm, bone in rows if bone.ppf_bone_physics.joint_control_mode == 'NATIVE']
+        rows = [(arm, bone) for arm, bone in rows if bone.s1_bone_physics.joint_control_mode == 'NATIVE']
     if not rows or source is None or not any(a==source[0] and b==source[1] for a,b in rows):
         raise ValueError('请选中要统一修改的骨骼或已绑定代理')
     from ..models.bone_bindings import validate_proxy_owner,check_soft_supported,has_physical_joint_parent
@@ -236,7 +252,7 @@ def set_selected_parameter(context,field,value,*,assign=None,_indices=None):
     for arm,bone in rows:
         validate_proxy_owner(arm,bone)
         if context.scene.objects.get(arm.name)!=arm:raise ValueError('目标不在当前场景')
-        settings=bone.ppf_bone_physics;group=_group(context,arm,bone)
+        settings=bone.s1_bone_physics;group=_group(context,arm,bone)
         if settings.proxy:
             if not owned_proxy(context.scene,arm,bone,settings.proxy):
                 raise ValueError(bone.name+'：代理不在当前场景或绑定身份不唯一，请先修复绑定')
@@ -267,7 +283,7 @@ def set_selected_parameter(context,field,value,*,assign=None,_indices=None):
             for index in _indices:target_value[index]=value[index]
         _validate_rna(owner,target_field,target_value)
         if target_field=='use_hierarchy_joint' and target_value and bone.parent:
-            parent=bone.parent.ppf_bone_physics
+            parent=bone.parent.s1_bone_physics
             if parent.enabled and parent.physical_model=='SOFT' and settings.joint_mode!='SOFT':
                 raise ValueError(bone.name+'：软体父级仅支持柔性关节')
             if not parent.enabled and settings.auto_follow_parent and (settings.root_mode!='FREE' or len(settings.root_control_events)):
@@ -316,7 +332,7 @@ def set_selected_parameter(context,field,value,*,assign=None,_indices=None):
                         if field not in MATERIAL and not _equal(_plain(getattr(owner,target_field)),target_value):raise ValueError('参数赋值被拒绝')
                 from ..models import bone_bindings as bindings
                 for arm,bone,owner,_old,_target_value,target_field in changed:
-                    settings=bone.ppf_bone_physics
+                    settings=bone.s1_bone_physics
                     if field=='density':bindings._sync_density(settings,context)
                     elif field in MATERIAL:
                         key='solid_young_modulus' if field=='solid_young_mpa' else field
@@ -353,7 +369,7 @@ def _get(field,definition):
             if active is not None and active[1].parent is None:
                 active=next(((arm,bone) for arm,bone in resolve_selected_authors(bpy.context) if bone.parent),active)
             if active is not None:
-                owner=active[1].ppf_bone_physics
+                owner=active[1].s1_bone_physics
                 target_field=hierarchy_joint_field(*active)
         if owner is None:
             value=definition.keywords.get('default',tuple(0. for _ in range(definition.keywords['size'])) if 'size' in definition.keywords else 0.)
@@ -397,7 +413,7 @@ def _set(field,definition):
 
 
 class PPF_PT_BoneFrictionAnimation(bpy.types.Panel):
-    bl_idname='PPF_PT_bone_friction_animation'
+    bl_idname='S1_PPF_PT_bone_friction_animation'
     bl_label='摩擦关键帧'
     bl_space_type='VIEW_3D'
     bl_region_type='UI'
@@ -427,13 +443,19 @@ def register():
         PPF_SelectionParameters.__annotations__[key]=definition.function(**kwargs)
     _ppf_i18n.register_class(PPF_PT_BoneFrictionAnimation)
     _ppf_i18n.register_class(PPF_SelectionParameters)
-    bpy.types.WindowManager.ppf_selection_parameters=PointerProperty(type=PPF_SelectionParameters,options={'SKIP_SAVE'})
+    bpy.types.WindowManager.s1_selection_parameters=PointerProperty(type=PPF_SelectionParameters,options={'SKIP_SAVE'})
 
 
 def unregister():
-    del bpy.types.WindowManager.ppf_selection_parameters
-    bpy.utils.unregister_class(PPF_SelectionParameters)
-    bpy.utils.unregister_class(PPF_PT_BoneFrictionAnimation)
+    del bpy.types.WindowManager.s1_selection_parameters
+    try:
+        bpy.utils.unregister_class(PPF_SelectionParameters)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(PPF_PT_BoneFrictionAnimation)
+    except RuntimeError:
+        pass
 
 
 def parameter_owner(context,owner,field):
@@ -449,7 +471,7 @@ def parameter_owner(context,owner,field):
     if field=='friction' and context.scene.tool_settings.use_keyframe_insert_auto:return owner
     if field!='friction' and prop is not None and prop.is_animatable:return owner
     if owner!=expected or _animated(owner,target_field):return owner
-    return context.window_manager.ppf_selection_parameters
+    return context.window_manager.s1_selection_parameters
 
 
 class SelectionLayout:
@@ -467,7 +489,7 @@ class SelectionLayout:
                 target=parameter_owner(self.context,owner,field)
                 if field=='use_hierarchy_joint' and target==owner:
                     source=active_author(self.context)
-                    if source is not None and owner==source[1].ppf_bone_physics:
+                    if source is not None and owner==source[1].s1_bone_physics:
                         field=hierarchy_joint_field(*source)
                 if key=='prop' and field=='friction' and owner==_value_owner(self.context,field):
                     row=self.layout.row(align=True);row.use_property_decorate=False
@@ -477,7 +499,7 @@ class SelectionLayout:
                     if target==owner:
                         row.prop_decorator(owner,field)
                     else:
-                        row.popover(panel='PPF_PT_bone_friction_animation',text='',icon='KEY_HLT')
+                        row.popover(panel='S1_PPF_PT_bone_friction_animation',text='',icon='KEY_HLT')
                     rows=resolve_selected_authors(self.context)
                     if target==owner and len(rows)>1:
                         self.layout.label(text='动画或自动关键帧：仅修改活动骨骼，不批量',icon='KEY_HLT')

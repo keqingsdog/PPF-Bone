@@ -7,7 +7,7 @@ from ..models.bone_bindings import active_armature
 
 
 def _state(context):
-    return context.window_manager.ppf_cross_link_preset_library
+    return context.window_manager.s1_cross_link_preset_library
 
 
 def _arm(context):
@@ -81,7 +81,7 @@ class PPF_UL_CrossLinkUserPresets(bpy.types.UIList):
 
 
 class PPF_OT_CrossLinkPresetRefresh(bpy.types.Operator):
-    bl_idname = 'ppf.cross_link_preset_refresh'
+    bl_idname = 's1_ppf.cross_link_preset_refresh'
     bl_label = '刷新用户预设'
     def execute(self, context):
         try:
@@ -92,7 +92,7 @@ class PPF_OT_CrossLinkPresetRefresh(bpy.types.Operator):
 
 
 class PPF_OT_CrossLinkPresetSave(bpy.types.Operator):
-    bl_idname = 'ppf.cross_link_preset_save'
+    bl_idname = 's1_ppf.cross_link_preset_save'
     bl_label = '保存链间弹簧预设'
     def execute(self, context):
         try:
@@ -105,7 +105,7 @@ class PPF_OT_CrossLinkPresetSave(bpy.types.Operator):
 
 
 class PPF_OT_CrossLinkPresetManage(bpy.types.Operator):
-    bl_idname = 'ppf.cross_link_preset_manage'
+    bl_idname = 's1_ppf.cross_link_preset_manage'
     bl_label = '管理链间弹簧预设'
     action: EnumProperty(items=(('OVERWRITE', '覆盖', ''), ('RENAME', '重命名', ''), ('DELETE', '删除', '')))
     target_preset_id: StringProperty(options={'HIDDEN'})
@@ -143,7 +143,7 @@ class PPF_OT_CrossLinkPresetManage(bpy.types.Operator):
 
 
 class PPF_OT_CrossLinkPresetApply(bpy.types.Operator):
-    bl_idname = 'ppf.cross_link_preset_apply'
+    bl_idname = 's1_ppf.cross_link_preset_apply'
     bl_label = '应用链间弹簧预设'
     bl_options = {'REGISTER', 'UNDO'}
     def execute(self, context):
@@ -162,7 +162,7 @@ class PPF_MT_CrossLinkPresetManage(bpy.types.Menu):
     bl_label = '管理我的预设'
     def draw(self, context):
         for action, label in (('OVERWRITE', '覆盖'), ('RENAME', '重命名'), ('DELETE', '删除')):
-            operator = self.layout.operator('ppf.cross_link_preset_manage', text=label)
+            operator = self.layout.operator('s1_ppf.cross_link_preset_manage', text=label)
             operator.action = action
 
 
@@ -172,14 +172,14 @@ def draw_presets(layout, context, arm):
     box = layout.box()
     box.label(text='链间弹簧预设 · 我的预设', icon='PRESET')
     row = box.row(align=True)
-    row.template_list('PPF_UL_CrossLinkUserPresets', '', state, 'entries', state, 'active_index', rows=2, maxrows=2)
+    row.template_list('SHOWER1_PPF_UL_CrossLinkUserPresets', '', state, 'entries', state, 'active_index', rows=2, maxrows=2)
     buttons = row.column(align=True)
-    buttons.operator('ppf.cross_link_preset_refresh', text='', icon='FILE_REFRESH')
-    buttons.menu('PPF_MT_CrossLinkPresetManage', text='', icon='DOWNARROW_HLT')
+    buttons.operator('s1_ppf.cross_link_preset_refresh', text='', icon='FILE_REFRESH')
+    buttons.menu('SHOWER1_PPF_MT_CrossLinkPresetManage', text='', icon='DOWNARROW_HLT')
     row = box.row(align=True)
     row.prop(state, 'source', text='')
     row.prop(state, 'preset_name', text='')
-    row.operator('ppf.cross_link_preset_save', text='保存')
+    row.operator('s1_ppf.cross_link_preset_save', text='保存')
     row = box.row(align=True)
     for group in library.GROUPS:
         row.prop(state, 'apply_' + group)
@@ -187,7 +187,7 @@ def draw_presets(layout, context, arm):
     row.prop(state, 'target', text='')
     apply = row.row(align=True)
     apply.enabled = item is not None and item.valid
-    apply.operator('ppf.cross_link_preset_apply', text='应用预设')
+    apply.operator('s1_ppf.cross_link_preset_apply', text='应用预设')
     box.label(text=state.status, icon='INFO', translate=False)
     if item is not None and not item.valid:
         box.label(text=item.error, icon='ERROR', translate=False)
@@ -201,10 +201,13 @@ classes = (PPF_CrossLinkPresetEntry, PPF_CrossLinkPresetLibraryState, PPF_UL_Cro
 def register():
     for cls in classes:
         _ppf_i18n.register_class(cls)
-    bpy.types.WindowManager.ppf_cross_link_preset_library = PointerProperty(type=PPF_CrossLinkPresetLibraryState)
+    bpy.types.WindowManager.s1_cross_link_preset_library = PointerProperty(type=PPF_CrossLinkPresetLibraryState)
 
 
 def unregister():
-    del bpy.types.WindowManager.ppf_cross_link_preset_library
+    del bpy.types.WindowManager.s1_cross_link_preset_library
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

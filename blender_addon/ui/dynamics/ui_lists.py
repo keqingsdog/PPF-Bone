@@ -21,7 +21,7 @@ _selection_anchors = {}
 
 class OBJECT_OT_SelectAssignedMember(bpy.types.Operator):
     """Select this group member in the current view layer."""
-    bl_idname = "object.ppf_select_assigned_member"
+    bl_idname = "s1_object.ppf_select_assigned_member"
     bl_label = "Select Group Member"
     group_uuid: bpy.props.StringProperty(options={"HIDDEN"})
     index: bpy.props.IntProperty(options={"HIDDEN"})
@@ -96,7 +96,7 @@ class OBJECT_UL_AssignedObjectsList(UIList):
             except UUIDOwnershipError:
                 row = layout.row()
                 row.alert = True
-                row.label(text=f"{item.name} (Ambiguous UUID)", icon="ERROR")
+                row.label(text=iface_("{name} (Ambiguous UUID)").format(name=item.name), icon="ERROR")
                 return
             if obj:
                 row = layout.row()
@@ -104,7 +104,7 @@ class OBJECT_UL_AssignedObjectsList(UIList):
                 if group.sync_viewport_selection:
                     row.operator_context = 'INVOKE_DEFAULT'
                     selected = obj.select_get(view_layer=context.view_layer) if context.view_layer.objects.get(obj.name) == obj else False
-                    op = row.operator("object.ppf_select_assigned_member", text=obj.name, icon=object_icon, depress=selected)
+                    op = row.operator("s1_object.ppf_select_assigned_member", text=obj.name, icon=object_icon, depress=selected)
                     op.group_uuid = group.uuid
                     op.index = index
                 else:
@@ -165,15 +165,9 @@ class OBJECT_UL_PinVertexGroupsList(UIList):
         self, context, layout, data, item, icon, active_data, active_property, index
     ):
         if self.layout_type in {"DEFAULT", "COMPACT"}:
-            from ...core.uuid_registry import resolve_pin, get_object_by_uuid
-            # Resolve object + VG renames before drawing
-            try:
-                resolve_pin(item)
-            except PinReferenceError:
-                layout.label(text=item.name, translate=False, icon="ERROR")
-                return
+            from ...core.uuid_registry import resolve_pin_readonly
             _, vg_name = decode_stored_pin_identifier(item.name)
-            obj = get_object_by_uuid(item.object_uuid) if item.object_uuid else None
+            obj = resolve_pin_readonly(item)
             row = layout.row(align=True)
             if obj and vg_name:
                 has_pin = False
@@ -181,6 +175,9 @@ class OBJECT_UL_PinVertexGroupsList(UIList):
                     has_pin = True
                 elif obj.type == "CURVE" and obj.get(f"_pin_{vg_name}"):
                     has_pin = True
+                elif obj.type == "CURVES":
+                    from ...core.hair_curves import pin_exists
+                    has_pin = pin_exists(obj, vg_name)
                 if has_pin:
                     row.label(text=f"[{obj.name}][{vg_name}]", icon="GROUP_VERTEX")
                 else:
@@ -302,7 +299,7 @@ class OBJECT_UL_MaterialMapSamplesList(UIList):
     ):
         if self.layout_type in {"DEFAULT", "COMPACT"}:
             row = layout.row(align=True)
-            row.label(text=f"Frame {item.frame}")
+            row.label(text=iface_("Frame {frame}").format(frame=item.frame))
             src = row.row(align=True)
             src.alert = not item.source_name
             src.prop(item, "source_name", text="", icon="GROUP_VERTEX")
@@ -513,4 +510,7 @@ def register():
 def unregister():
     _selection_anchors.clear()
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -23,6 +23,8 @@ const PLASTIC_MARKER: &[u8] = b"PPF_PLASTIC_BOUND_V1";
 const PLASTIC_MAGIC: &[u8] = b"PPFPLS01";
 const DRIVE_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_OBJECT_DRIVE_V1";
 const DRIVE_MAGIC: &[u8; 8] = b"PPFDRV01";
+const CAPS_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_SHELL_PRESSURE_CAPS_V1";
+const CAPS_MAGIC: &[u8;8]=b"PPFCAP01";
 const SPRING_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_OBJECT_SPRING_V1";
 const SPRING_MAGIC: &[u8; 8] = b"PPFSPR01";
 const MESH_FRICTION_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_MESH_FRICTION_V1";
@@ -57,6 +59,7 @@ pub struct DecodedState {
     pub(crate) spring: Option<Vec<u8>>,
     pub(crate) mesh_friction: Option<Vec<u8>>,
     pub(crate) plastic_binding: Option<Option<(u64,String)>>,
+    pub(crate) shell_pressure_caps_binding:Option<String>,
 }
 
 /// Full gzip validation includes header, payload, CRC and length; never inspect
@@ -66,19 +69,20 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedState,String> {
     decode_bounded(bytes,u64::MAX-1)
 }
 pub fn decode_bounded(bytes:&[u8],limit:u64)->Result<DecodedState,String>{
-    decode_member(bytes, limit, true, true, true, true)
+    decode_member(bytes, limit, true, true, true, true,true)
 }
 
-fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:bool,allow_mesh_friction:bool,allow_drive:bool)->Result<DecodedState,String>{
+fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:bool,allow_mesh_friction:bool,allow_drive:bool,allow_caps:bool)->Result<DecodedState,String>{
     let mut decoder=GzDecoder::new(bytes);
     let comment=decoder.header().and_then(|h|h.comment()).map(|b|b.to_vec());
     let bound=comment.as_deref()==Some(PLASTIC_MARKER);
     let drive = comment.as_deref() == Some(DRIVE_MARKER);
+    let caps = comment.as_deref() == Some(CAPS_MARKER);
     let spring=comment.as_deref()==Some(SPRING_MARKER);
     let mesh_friction=comment.as_deref()==Some(MESH_FRICTION_MARKER);
     let global_pcg = matches!(comment.as_deref(), Some(c) if c == GLOBAL_STATE_MARKER || c == GLOBAL_HISTORY_MARKER || c == GLOBAL_SAND_MARKER || c == GLOBAL_PLANE_MARKER);
     let (requirement, native_pcg)=match comment.as_deref(){
-        Some(c) if c==SPRING_MARKER || c==MESH_FRICTION_MARKER || c==DRIVE_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, false),
+        Some(c) if c==SPRING_MARKER || c==MESH_FRICTION_MARKER || c==DRIVE_MARKER || c==CAPS_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, false),
         Some(c) if c==GLOBAL_STATE_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, true),
         Some(c) if c==GLOBAL_HISTORY_MARKER => (HistoryRequirement::RequiredV1, true),
         Some(c) if c==GLOBAL_SAND_MARKER => (HistoryRequirement::RequiredSandV1, true),
@@ -103,6 +107,20 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         .map_err(|e|format!("CHECKPOINT_STATE_INVALID: gzip decode: {e}"))?;
     if payload.len() as u64 > limit {return Err("CHECKPOINT_STATE_INVALID: expanded state oversized".into());}
     if !decoder.into_inner().is_empty(){return Err("CHECKPOINT_STATE_INVALID: trailing or concatenated gzip bytes".into());}
+    if caps {
+        if !allow_caps{return Err("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: nested cap envelope".into());}
+        let (state,signed)=split_extension(&payload,CAPS_MAGIC).ok_or("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: invalid State envelope")?;
+        if signed.len()!=96{return Err("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: malformed binding".into());}
+        let (check,digest)=signed.split_at(32);
+        let digest_str=std::str::from_utf8(digest).map_err(|_|"CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: non-UTF8 binding")?;
+        if !digest.iter().all(|v|v.is_ascii_hexdigit())||check!=caps_state_binding(state,digest){
+            return Err("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: State binding mismatch".into());
+        }
+        let mut inner=decode_member(state,limit,true,true,true,true,false)?;
+        inner.shell_pressure_caps_binding=Some(digest_str.to_owned());
+        return Ok(inner);
+    }
+    if payload.starts_with(CAPS_MAGIC){return Err("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: missing provenance marker".into());}
     if drive {
         if !allow_drive { return Err("PDRD_OBJECT_DRIVE_RESUME: nested envelope".into()); }
         if bytes.get(3) != Some(&0x10) {
@@ -117,7 +135,7 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         if check != drive_binding(state, rows) {
             return Err("PDRD_OBJECT_DRIVE_RESUME: drive history belongs to another state".into());
         }
-        let mut inner = decode_member(state, limit, true, true, true, false)?;
+        let mut inner = decode_member(state, limit, true, true, true, false,false)?;
         if inner.requirement == HistoryRequirement::LegacyUnmarkedAmbiguous {
             return Err("PDRD_OBJECT_DRIVE_RESUME: runtime history is not sealed".into());
         }
@@ -131,7 +149,7 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         if !allow_mesh_friction { return Err("CHECKPOINT_MESH_FRICTION_INVALID: nested envelope".into()); }
         let (state, rows) = split_extension(&payload, MESH_FRICTION_MAGIC)
             .ok_or("CHECKPOINT_MESH_FRICTION_INVALID: missing accepted history")?;
-        let mut inner = decode_member(state, limit, true, true, false, false)?;
+        let mut inner = decode_member(state, limit, true, true, false, false,false)?;
         if inner.sand.is_some() || inner.plane.is_some() {
             return Err("CHECKPOINT_MESH_FRICTION_INVALID: conflicts with specialized history".into());
         }
@@ -145,7 +163,7 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         if !allow_spring { return Err("CHECKPOINT_SPRING_INVALID: nested envelope".into()); }
         let (state, rows) = split_extension(&payload, SPRING_MAGIC)
             .ok_or("CHECKPOINT_SPRING_INVALID: missing spring state")?;
-        let mut inner = decode_member(state, limit, true, false, false, false)?;
+        let mut inner = decode_member(state, limit, true, false, false, false,false)?;
         inner.spring = Some(rows.to_vec());
         return Ok(inner);
     }
@@ -160,7 +178,7 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         if len==0 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("CHECKPOINT_PLASTIC_INVALID: digest or sidecar length".into());
         }
-        let mut inner=decode_member(&payload[80..],limit,false,false,false,false)?;
+        let mut inner=decode_member(&payload[80..],limit,false,false,false,false,false)?;
         inner.plastic_binding=Some(Some((len,hash.to_owned())));
         return Ok(inner);
     }
@@ -180,13 +198,28 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool,allow_spring:b
         } else {
             (None, Some(history.to_vec()))
         };
-        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, drive:None, spring:None, mesh_friction:None, plastic_binding:None });
+        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, drive:None, spring:None, mesh_friction:None, plastic_binding:None,shell_pressure_caps_binding:None });
     }
     if payload.starts_with(crate::checkpoint_sand::MAGIC) {return Err("CHECKPOINT_SAND_INVALID: missing sand marker".into());}
     if payload.starts_with(crate::checkpoint_plane_friction::MAGIC) {return Err("CHECKPOINT_PLANE_FRICTION_INVALID: missing plane marker".into());}
-    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,drive:None,spring:None,mesh_friction:None,plastic_binding:None})
+    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,drive:None,spring:None,mesh_friction:None,plastic_binding:None,shell_pressure_caps_binding:None})
 }
 
+fn caps_state_binding(state:&[u8],digest:&[u8])->[u8;32]{
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();hash.update(CAPS_MAGIC);hash.update((state.len() as u64).to_le_bytes());hash.update(state);hash.update(digest);hash.finalize().into()
+}
+pub(crate) fn bind_shell_pressure_caps(state:Vec<u8>,binding:Option<&str>)->Result<Vec<u8>,String>{
+    let Some(binding)=binding else{return Ok(state);};
+    let digest=binding.as_bytes();
+    if digest.len()!=64||!digest.iter().all(|v|v.is_ascii_hexdigit()){return Err("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: invalid digest".into());}
+    let check=caps_state_binding(&state,digest);
+    let mut encoder=GzBuilder::new().comment(CAPS_MARKER).write(Vec::new(),Compression::default());
+    for part in [CAPS_MAGIC.as_slice(),&(state.len()as u64).to_le_bytes(),&96u64.to_le_bytes(),&state,&check,digest]{
+        encoder.write_all(part).map_err(|e|e.to_string())?;
+    }
+    encoder.finish().map_err(|e|e.to_string())
+}
 fn drive_binding(state: &[u8], rows: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -357,6 +390,7 @@ pub fn select_immutable_bytes<'a>(existing:Option<&'a [u8]>,candidate:&'a [u8])-
         None=>Ok(Cow::Borrowed(candidate)),
         Some(old_bytes)=>{
             let old=decode(old_bytes)?;
+            if old.shell_pressure_caps_binding!=new.shell_pressure_caps_binding{return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: pressure cap binding differs".into());}
             let binding_ok=old.plastic_binding==new.plastic_binding || (old.plastic_binding.is_none() && new.plastic_binding==Some(None));
             if old.native_pcg != new.native_pcg || old.global_pcg != new.global_pcg
                 || old.requirement.uses_recursive_mesh() != new.requirement.uses_recursive_mesh()
@@ -387,6 +421,26 @@ mod tests {
  #[derive(Debug,PartialEq,serde::Serialize,serde::Deserialize)]
  struct MiniState{frame:i32,time:f64,previous_dt:f32,positions:Vec<[f32;3]>}
  fn state()->MiniState{MiniState{frame:22,time:0.224752152338624,previous_dt:0.005,positions:vec![[0.,1.,2.],[3.,4.,5.]]}}
+ #[test] fn cap_binding_stays_inside_immutable_checkpoint() {
+    let legacy=encode_state(&state(),false).unwrap();
+    assert_eq!(bind_shell_pressure_caps(legacy.clone(),None).unwrap(),legacy);
+    let digest="a".repeat(64);
+    let cap=bind_shell_pressure_caps(legacy.clone(),Some(&digest)).unwrap();
+    let decoded=decode(&cap).unwrap();
+    assert_eq!(decoded.shell_pressure_caps_binding.as_deref(),Some(digest.as_str()));
+    assert_eq!(decoded.payload,decode(&legacy).unwrap().payload);
+    // Removing both auxiliary files cannot alter the retained State.
+    // A new unbound candidate cannot replace the accepted same frame.
+    assert!(select_immutable_bytes(Some(&cap),&legacy).is_err());
+    assert!(select_immutable_bytes(Some(&legacy),&cap).is_err());
+    let changed=bind_shell_pressure_caps(legacy.clone(),Some(&"b".repeat(64))).unwrap();
+    assert!(select_immutable_bytes(Some(&cap),&changed).is_err());
+    let nested=bind_shell_pressure_caps(cap.clone(),Some(&digest)).unwrap();
+    assert!(decode(&nested).is_err());
+    let mut envelope=cap.clone();envelope.pop();
+    assert!(decode(&envelope).is_err());
+ }
+
  #[test]
  fn keyed_drive_envelope_preserves_and_binds_all_inner_layers() {
      let raw = encode_state(&state(), true).unwrap();

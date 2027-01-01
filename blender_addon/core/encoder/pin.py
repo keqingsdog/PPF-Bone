@@ -46,6 +46,8 @@ def _get_point_co(obj, idx):
     """Get control point position by flat index (works for MESH and CURVE)."""
     if obj.type == "MESH":
         return obj.data.vertices[idx].co
+    elif obj.type == "CURVES":
+        return Vector(obj.data.points[idx].position)
     elif obj.type == "CURVE":
         i = 0
         for s in obj.data.splines:
@@ -67,6 +69,9 @@ def _get_pin_indices(obj, vg_name):
     if obj.type == "CURVE":
         raw = obj.get(f"_pin_{vg_name}")
         return json.loads(raw) if raw else []
+    if obj.type == "CURVES":
+        from ..hair_curves import pin_indices
+        return pin_indices(obj, vg_name)
     vg = obj.vertex_groups.get(vg_name)
     if vg:
         return get_vertices_in_group(obj, vg)
@@ -108,6 +113,13 @@ def pin_vertex_indices(obj, vg_name, pin_label, group_name):
         present = raw is not None
         indices = json.loads(raw) if raw else []
         held = "control points"
+    elif obj.type == "CURVES":
+        from ..hair_curves import pin_exists, pin_indices, pin_weights
+        present = pin_exists(obj, vg_name)
+        if present:
+            pin_weights(obj, vg_name)
+        indices = pin_indices(obj, vg_name) if present else []
+        held = "points"
     else:
         vg = obj.vertex_groups.get(vg_name) if vg_name else None
         present = vg is not None
@@ -155,24 +167,31 @@ def _max_towards_center(obj, vg_name, state, direction, frame=None, eps=1e-3):
             "it a direction"
         )
     d = d / d_norm
-    saved_frame = bpy.context.scene.frame_current
-    if frame is not None:
-        bpy.context.scene.frame_set(frame)
-    # Select vertices in Blender world space (direction is Blender space)
-    blender_mat = obj.matrix_world
-    positions = np.array([list(blender_mat @ _get_point_co(obj, i)) for i in pin_indices])
-    projections = positions @ d
-    max_val = projections.max()
-    mask = projections > max_val - eps
-    selected_indices = [pin_indices[i] for i in range(len(pin_indices)) if mask[i]]
-    # Compute centroid in solver space without translation (solver adds
-    # displacement separately, so positions must be in untranslated space).
-    solver_mat = _solver_rot_matrix(obj)
-    solver_positions = np.array([list(solver_mat @ _get_point_co(obj, i)) for i in selected_indices])
-    centroid = solver_positions.mean(axis=0)
-    if frame is not None:
-        bpy.context.scene.frame_set(saved_frame)
-    return centroid.tolist()
+    scene = bpy.context.scene
+    saved_frame = scene.frame_current
+    saved_subframe = scene.frame_subframe
+    try:
+        if frame is not None:
+            scene.frame_set(frame)
+        # Select vertices in Blender world space (direction is Blender space)
+        blender_mat = obj.matrix_world
+        positions = np.array([list(blender_mat @ _get_point_co(obj, i)) for i in pin_indices])
+        projections = positions @ d
+        max_val = projections.max()
+        mask = projections > max_val - eps
+        selected_indices = [pin_indices[i] for i in range(len(pin_indices)) if mask[i]]
+        # Compute centroid in solver space without translation (solver adds
+        # displacement separately, so positions must be in untranslated space).
+        solver_mat = _solver_rot_matrix(obj)
+        solver_positions = np.array([list(solver_mat @ _get_point_co(obj, i)) for i in selected_indices])
+        centroid = solver_positions.mean(axis=0)
+        return centroid.tolist()
+    finally:
+        if frame is not None and (
+            scene.frame_current != saved_frame
+            or scene.frame_subframe != saved_subframe
+        ):
+            scene.frame_set(saved_frame, subframe=saved_subframe)
 
 
 _PIN_VERTEX_CO_RGX = None  # lazy-initialized in the collector below
@@ -281,17 +300,25 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
                     and not getattr(pin_item, "allow_intersection", False))
             # Capture owns its track independently of the operations marker.
             # Keep ordinary plain pins (including old unflagged caches) cheap.
+            # Roots is an exact pin and later rows override earlier weighted ones.
             if plain_pin:
-                if (not getattr(pin_item, "has_captured_anim", False)
-                        and pin_item.object_uuid not in captured_pin_owners):
-                    continue
                 from ..uuid_registry import plan_pin_reference
                 capture_plan = plan_pin_reference(pin_item)
-                if capture_plan is None or capture_plan[0].type != "MESH":
+                if capture_plan is None:
+                    continue
+                plain_obj, _, plain_name, _ = capture_plan
+                if (not getattr(pin_item, "has_captured_anim", False)
+                        and pin_item.object_uuid not in captured_pin_owners):
+                    if plain_obj.type == "CURVES":
+                        earlier = pin_config.get(pin_item.object_uuid, {})
+                        for idx in _get_pin_indices(plain_obj, plain_name):
+                            earlier.pop(idx, None)
+                    continue
+                if plain_obj.type not in ("MESH", "CURVES"):
                     continue
             from ..uuid_registry import resolve_pin, get_or_create_object_uuid
             obj = resolve_pin(pin_item)
-            if not obj or obj.type not in ("MESH", "CURVE"):
+            if not obj or obj.type not in ("MESH", "CURVE", "CURVES"):
                 continue
             # Re-read after resolve_pin (handles object + VG renames)
             obj_name, vg_name = decode_stored_pin_identifier(pin_item.name)
@@ -310,7 +337,7 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
             has_embedded_move = any(
                 op.op_type == "EMBEDDED_MOVE" for op in pin_item.operations
             )
-            if has_embedded_move and obj.type != "MESH":
+            if has_embedded_move and obj.type not in ("MESH", "CURVES"):
                 raise ValueError(
                     f"Pin '{vg_name}' on '{obj_name}': keyframed pin "
                     "animation is only supported for mesh objects"
@@ -587,9 +614,9 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
             pin_cache = (
                 load_for_export(context.scene, obj, "PIN", vg_name,
                                 required=bool(getattr(pin_item, "has_captured_anim", False)))
-                if obj.type == "MESH" else None
+                if obj.type in ("MESH", "CURVES") else None
             )
-            if (obj.type == "MESH"
+            if (obj.type in ("MESH", "CURVES")
                     and getattr(pin_item, "has_captured_anim", False)
                     and pin_cache is None):
                 raise ValueError(
@@ -639,6 +666,8 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
                 cfg["embedded_move_index"] = 0
                 # Skip the fcurve scan entirely; PC2 owns the track.
                 fcurve_frames, fcurve_lookup = [], {}
+            elif obj.type == "CURVES" and embedded_move_count == 1:
+                raise ValueError(f"Hair Pin {vg_name!r}: capture cache missing; recapture deformation.")
             else:
                 has_embedded_move_fcurves = (
                     embedded_move_count == 1 and obj.type == "MESH"
@@ -731,8 +760,27 @@ def _encode_pin_config(context, groups, state, fps=None, start_frame=None):
             if weighted and any(0. < w < 1. for w in weights.values()):
                 if not np.isfinite(strength) or strength <= 0.:
                     raise ValueError(f"{obj.name}: 局部软体 Pin 回拉强度须为正数")
+            hair_weights = None
+            if obj.type == "CURVES" and pin_item.use_pull:
+                from ..hair_curves import pin_weights
+                weight_array = pin_weights(obj, vg_name)
+                if weight_array is not None:
+                    hair_weights = dict(zip(config_indices, weight_array.tolist(), strict=True))
             for vi in config_indices:
                 point_cfg = cfg
+                if hair_weights is not None:
+                    # Existing wire scalar supports per-point pulls, preserving
+                    # compatibility with the R7 native backend.
+                    k = float(np.float32(strength * float(hair_weights[vi])))
+                    if not np.isfinite(k) or k <= 0:
+                        raise ValueError(f"Hair Pin {vg_name!r}: nonpositive or nonfinite weighted pull")
+                    # Legacy decoders group one strength per pin_group_id.
+                    # Give identical scalars identical groups so old R7 is
+                    # exact without a native rebuild or a new wire field.
+                    if any(op.op_type == "TORQUE" for op in pin_item.operations):
+                        raise ValueError("Weighted Hair Curves pull cannot combine with torque")
+                    point_cfg = {**cfg, "pull_strength": k,
+                                 "pin_group_id": cfg["pin_group_id"] + ":hair_weight:" + k.hex()}
                 if weighted:
                     w = weights[vi]
                     if w >= 1.:

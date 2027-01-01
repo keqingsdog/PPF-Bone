@@ -1904,6 +1904,27 @@ impl<T: Pod + Default> ReadbackBuffer<T> {
             self.fresh = true;
             return Ok(());
         }
+        // Small f32 scalar windows use the backend's pinned staging copy on
+        // CUDA. Keep the threshold tiny: the pinned scratch in the library
+        // grows monotonically for the process lifetime, so large mirrors and
+        // buffers of other element types stay on the original `read` path.
+        if pinned_scalar_download_eligible::<T>(self.cells.len(), self.device.handle().size as usize)
+            && std::env::var_os("PPF_DISABLE_PINNED_SCALAR").is_none()
+        {
+            let handle = self.device.handle();
+            if handle.size as usize == self.cells.len() {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.cells.as_mut_slice().as_mut_ptr().cast::<f32>(),
+                        self.cells.len(),
+                    )
+                };
+                if device.read_scalars_f32(handle, 0, dst)? {
+                    self.fresh = true;
+                    return Ok(());
+                }
+            }
+        }
         {
             // DESTRUCTURED RATHER THAN `mem::take`d. The two fields are
             // disjoint, so borrowing them separately is what the compiler needs
@@ -2547,6 +2568,22 @@ pub trait Device {
 
     /// Device to host, same window rule.
     fn read(&mut self, handle: Handle, byte_offset: usize, dst: &mut [u8]) -> Result<(), Fault>;
+
+    /// Optional small f32 scalar readback through the backend's pinned
+    /// staging buffer. Returns `Ok(false)` when this target does not take the
+    /// path (or the window is refused), so the caller can fall back to `read`
+    /// with byte-for-byte identical error handling. A CUDA implementation
+    /// only accepts small windows; a large mirror must never grow the
+    /// process-lifetime pinned scratch allocation.
+    fn read_scalars_f32(
+        &mut self,
+        handle: Handle,
+        first: usize,
+        dst: &mut [f32],
+    ) -> Result<bool, Fault> {
+        let _ = (handle, first, dst);
+        Ok(false)
+    }
 
     /// Copy `bytes` from one allocation to another WITHOUT touching the host.
     ///
@@ -3537,5 +3574,33 @@ mod handle_validation_tests {
         let mut bad = ok(4);
         bad.size = 99;
         assert!(validate_handles(&Bare { a: bad }).is_ok());
+    }
+}
+
+const PINNED_SCALAR_MAX: usize = 64;
+
+fn pinned_scalar_download_eligible<T: 'static>(cells_len: usize, handle_size: usize) -> bool {
+    cells_len > 0
+        && cells_len <= PINNED_SCALAR_MAX
+        && cells_len == handle_size
+        && std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>()
+}
+
+#[cfg(test)]
+mod pinned_scalar_download_tests {
+    use super::pinned_scalar_download_eligible;
+
+    #[test]
+    fn pinned_scalar_length_guard_only_accepts_small_exact_f32_windows() {
+        assert!(pinned_scalar_download_eligible::<f32>(1, 1));
+        assert!(pinned_scalar_download_eligible::<f32>(13, 13));
+        assert!(pinned_scalar_download_eligible::<f32>(64, 64));
+        // Empty buffers, oversized windows, mismatched handles and other types
+        // all stay on the original `buffer.read` path.
+        assert!(!pinned_scalar_download_eligible::<f32>(0, 0));
+        assert!(!pinned_scalar_download_eligible::<f32>(65, 65));
+        assert!(!pinned_scalar_download_eligible::<f32>(13, 14));
+        assert!(!pinned_scalar_download_eligible::<u32>(13, 13));
+        assert!(!pinned_scalar_download_eligible::<f64>(8, 8));
     }
 }

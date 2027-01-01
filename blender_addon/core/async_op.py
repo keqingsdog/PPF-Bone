@@ -10,7 +10,7 @@ from bpy.types import Operator  # pyright: ignore
 from ..i18n import pgettext_iface as iface_, pgettext_tip as tip_
 
 from . import encode_progress
-from .utils import get_timer_wait_time, redraw_all_areas
+from .utils import get_timer_wait_time, redraw_all_areas, redraw_progress_ui
 
 
 _INVALID_CONNECTION_ORIGIN = object()
@@ -267,7 +267,7 @@ class AsyncOperator(Operator):
         if self._origin_changed(context):
             return _cancel_origin(self, context)
         if pending is STAGE_PENDING:
-            redraw_all_areas(context)
+            redraw_progress_ui(context)
             return {"PASS_THROUGH"}
         self._stage_index += 1
         if self._stage_index >= len(self._stages):
@@ -307,7 +307,7 @@ class AsyncOperator(Operator):
         bl_idname = getattr(self.__class__, "bl_idname", "")
         if not bl_idname:
             return False
-        # bl_idname like "ssh.run_command" → bpy.types.SSH_OT_run_command
+        # bl_idname like "s1_ssh.run_command" → bpy.types.SSH_OT_run_command
         try:
             area, name = bl_idname.split(".", 1)
         except ValueError:
@@ -331,7 +331,7 @@ class AsyncOperator(Operator):
         if self._origin_changed(context):
             return _cancel_origin(self, context)
         if self.auto_redraw:
-            redraw_all_areas(context)
+            redraw_progress_ui(context)
         if self.is_cancelled():
             self._end_stages()
             self.cleanup_modal(context)

@@ -145,8 +145,12 @@ if not exist "%KERNEL_DIR%\zz_device_tree_factor\body_factor.cuda.cuh" (
 )
 set ENTRY_LIST=%OUT_DIR%\entry-cu-list.txt
 "%PYTHON_EXE%" "%BUILD_WIN%\scripts\gen_cuda.py" --kernel-root "%KERNEL_DIR%" --kernelgen "%KERNELGEN%" --gen-dir "%KERNELGEN_DIR%" > "%ENTRY_LIST%"
-if errorlevel 1 (
+if not "!errorlevel!"=="0" (
     echo ERROR: transcompiler generation failed
+    exit /b 1
+)
+for %%G in ("%ENTRY_LIST%") do if %%~zG EQU 0 (
+    echo ERROR: no generated CUDA entry points
     exit /b 1
 )
 

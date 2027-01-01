@@ -111,7 +111,7 @@ def _assign_issue(obj, mesh, state, kind, selected, allowed):
 
 def _inspect(context, state, slot, mesh):
     obj = context.active_object
-    cfg = obj.ppfmix_settings
+    cfg = obj.s1mix_settings
     kind = slot.kind
     domain = state.domain = data.DOMAIN[kind]
     mask = data.tags(obj, mesh, kind)
@@ -180,7 +180,7 @@ def inspect(context):
             state.message = "请选择可编辑的独立原网格"
         return state
     obj = context.active_object
-    cfg = obj.ppfmix_settings
+    cfg = obj.s1mix_settings
     state.can_edit = state.can_add = True
     try:
         data.validate_registry(cfg)
@@ -270,7 +270,7 @@ def _selection(obj, domain, index, select):
 
 
 class PPFMIX_OT_slot_add(bpy.types.Operator):
-    bl_idname = "ppf_mix.slot_add"
+    bl_idname = "s1_mix.slot_add"
     bl_label = "添加物理材质槽"
     bl_description = "新增物理材质；可在尚未指定时更改类型"
     bl_options = {"UNDO"}
@@ -283,7 +283,7 @@ class PPFMIX_OT_slot_add(bpy.types.Operator):
 
     def execute(self, context):
         obj = context.active_object
-        cfg = obj.ppfmix_settings
+        cfg = obj.s1mix_settings
         try:
             data.validate_registry(cfg)
             data.hydrate(obj)
@@ -299,7 +299,7 @@ class PPFMIX_OT_slot_add(bpy.types.Operator):
 
 
 class PPFMIX_OT_slot_copy(bpy.types.Operator):
-    bl_idname = "ppf_mix.slot_copy"
+    bl_idname = "s1_mix.slot_copy"
     bl_label = "复制物理材质"
     bl_description = "复制参数到独立材质，不移动已指定的元素；仅限 Shell、Rod 和 Solid"
     bl_options = {"UNDO"}
@@ -309,7 +309,7 @@ class PPFMIX_OT_slot_copy(bpy.types.Operator):
         return _editable(context)
 
     def execute(self, context):
-        cfg = context.active_object.ppfmix_settings
+        cfg = context.active_object.s1mix_settings
         slot = data.active(cfg)
         if not slot or not inspect(context).can_copy:
             self.report({"ERROR"}, "只能复制 Shell、Rod 和 Solid 材质")
@@ -319,7 +319,7 @@ class PPFMIX_OT_slot_copy(bpy.types.Operator):
 
 
 class PPFMIX_OT_slot_remove(bpy.types.Operator):
-    bl_idname = "ppf_mix.slot_remove"
+    bl_idname = "s1_mix.slot_remove"
     bl_label = "删除空材质槽"
     bl_description = "仅删除未使用的槽；已指定的元素需先明确改派或清除"
     bl_options = {"UNDO"}
@@ -329,7 +329,7 @@ class PPFMIX_OT_slot_remove(bpy.types.Operator):
         return _editable(context)
 
     def execute(self, context):
-        cfg = context.active_object.ppfmix_settings
+        cfg = context.active_object.s1mix_settings
         if not inspect(context).can_remove:
             self.report({"ERROR"}, "当前槽不可删除，请先改派或清除已指定元素")
             return {"CANCELLED"}
@@ -340,7 +340,7 @@ class PPFMIX_OT_slot_remove(bpy.types.Operator):
 
 
 class PPFMIX_OT_slot_action(bpy.types.Operator):
-    bl_idname = "ppf_mix.slot_action"
+    bl_idname = "s1_mix.slot_action"
     bl_label = "编辑物理材质指派"
     bl_options = {"UNDO"}
     action: bpy.props.EnumProperty(items=_ACTIONS)
@@ -363,7 +363,7 @@ class PPFMIX_OT_slot_action(bpy.types.Operator):
             obj = context.active_object
             indices = indices.tolist()
             if self.action in {"ASSIGN", "CLEAR"}:
-                _assign(context, data.active(obj.ppfmix_settings), state, indices, self.action == "CLEAR")
+                _assign(context, data.active(obj.s1mix_settings), state, indices, self.action == "CLEAR")
             else:
                 _selection(obj, state.domain, indices, self.action == "SELECT")
         except (ValueError, RuntimeError, IndexError) as exc:
@@ -373,7 +373,7 @@ class PPFMIX_OT_slot_action(bpy.types.Operator):
 
 
 class PPFMIX_OT_select_unassigned_faces(bpy.types.Operator):
-    bl_idname = "ppf_mix.select_unassigned_faces"
+    bl_idname = "s1_mix.select_unassigned_faces"
     bl_label = "选择未分配材质的面"
     bl_description = "切到面选择，只选当前编辑网格中可见且未指定随心配物理材质的面，不修改材质"
     bl_options = {"UNDO"}
@@ -439,14 +439,14 @@ def _button(layout, enabled, operator, **kw):
 
 def draw(layout, context, cfg, group):
     if cfg is None:
-        cfg = context.window_manager.ppfmix_empty_settings
+        cfg = context.window_manager.s1mix_empty_settings
         state = State(message="请添加并选中本组的网格")
     else:
         state = inspect(context)
     slot = data.active(cfg)
     line = layout.row()
     line.enabled = state.can_edit
-    line.template_list("PPFMIX_UL_material_slots", group.uuid, cfg, "material_slots",
+    line.template_list("SHOWER1_PPFMIX_UL_material_slots", group.uuid, cfg, "material_slots",
                        cfg, "active_material_index", rows=3, maxrows=3)
     col = line.column(align=True)
     for name, icon, enabled in (("slot_add", "ADD", state.can_add),

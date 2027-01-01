@@ -546,7 +546,7 @@ def transition(state: AppState, event: Event) -> tuple[AppState, list[Effect]]:
         # ── Terminate / Save-and-quit ──────────────────────
         case TerminateRequested():
             return (
-                replace(state, activity=Activity.ABORTING),
+                replace(state, activity=Activity.ABORTING if state.phase == Phase.ONLINE else Activity.IDLE),
                 [DoSetInterrupt(), DoClearAnimation(), DoTerminate()],
             )
 
@@ -560,7 +560,7 @@ def transition(state: AppState, event: Event) -> tuple[AppState, list[Effect]]:
 
         case AbortRequested():
             return (
-                replace(state, activity=Activity.ABORTING, pending_build=False),
+                replace(state, activity=Activity.ABORTING if state.phase == Phase.ONLINE else Activity.IDLE, pending_build=False),
                 [DoSetInterrupt(), DoClearAnimation()],
             )
 
@@ -607,6 +607,7 @@ def transition(state: AppState, event: Event) -> tuple[AppState, list[Effect]]:
                     activity=Activity.SENDING,
                     pending_build=True,
                     pending_build_preserve_output=po,
+                    pipeline_upload_id=None,
                     error="",
                     progress=0.0,
                     traffic="",
@@ -646,7 +647,7 @@ def transition(state: AppState, event: Event) -> tuple[AppState, list[Effect]]:
                 ],
             )
 
-        case UploadPipelineComplete(expected_connection_ticket=ct) if state.activity == Activity.SENDING:
+        case UploadPipelineComplete(expected_connection_ticket=ct, upload_id=upload) if state.activity == Activity.SENDING:
             # Upload finished. If the upload was part of a pipeline
             # (BuildPipelineRequested), kick off the build now. Otherwise
             # the caller just wanted to ship files — return to IDLE.
@@ -659,7 +660,8 @@ def transition(state: AppState, event: Event) -> tuple[AppState, list[Effect]]:
                         state,
                         activity=Activity.BUILDING,
                         solver=Solver.BUILDING,
-                        active_upload_id="",
+                        active_upload_id=upload,
+                        pipeline_upload_id=upload or None,
                         pending_build=False,
                         pending_build_preserve_output=False,
                         error="",

@@ -362,7 +362,9 @@ pub fn fixed_scene_assemble_with_mesh_collision_filter(input: AssembleInput<'_>,
     // so an intra-rigid-body self-intersection is tolerated while rigid-vs-
     // anything-else is still reported. An empty `tri_body_id` (no PDRD
     // bodies in the scene) collapses to all-zeros = the old behavior.
-    if n_tris > 0 || ((collision_filter.is_some() || static_collision_filter.is_some()) && n_rods>0 && n_static_verts>0) {
+    // A rod can intersect a static triangle even when no dynamic triangle
+    // or collision-filter mask is present.
+    if n_tris > 0 || (n_rods > 0 && n_static_verts > 0) {
         let dyn_body_id: Vec<i32> = if input.tri_body_id.is_empty() {
             vec![0; n_tris]
         } else {

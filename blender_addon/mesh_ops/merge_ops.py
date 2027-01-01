@@ -142,7 +142,7 @@ def pair_has_stitch(pair) -> bool:
 class OBJECT_OT_RemoveMergePair(Operator):
     """Remove the selected merge pair"""
 
-    bl_idname = "object.remove_merge_pair"
+    bl_idname = "s1_object.remove_merge_pair"
     bl_label = "Remove"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -186,4 +186,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

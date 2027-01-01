@@ -78,7 +78,7 @@ def add_invisible_sphere(
 def list_invisible_colliders():
     """Return a list of all invisible colliders currently in the scene."""
     out = []
-    for item in bpy.context.scene.zozo_contact_solver.state.invisible_colliders:
+    for item in bpy.context.scene.shower1_contact_solver.state.invisible_colliders:
         entry = {
             "index": len(out),
             "type": item.collider_type,
@@ -251,14 +251,14 @@ def bake_all_animation():
     # Call via bpy.ops so the operator's modal/confirm flow runs in the
     # correct context; the operator itself skips the confirm dialog when
     # invoked programmatically ('EXEC_DEFAULT').
-    bpy.ops.solver.bake_all_animation("EXEC_DEFAULT")
+    bpy.ops.s1_solver.bake_all_animation("EXEC_DEFAULT")
     return "Bake-all initiated"
 
 
 @mcp_handler
 def bake_all_single_frame():
     """Bake the current frame as frame 1 for every dynamic group."""
-    bpy.ops.solver.bake_all_single_frame("EXEC_DEFAULT")
+    bpy.ops.s1_solver.bake_all_single_frame("EXEC_DEFAULT")
     return "Bake-all-single-frame initiated"
 
 
@@ -282,6 +282,12 @@ def _geometry_counts(obj) -> dict:
                 len(spline.points) or len(spline.bezier_points)
                 for spline in data.splines
             ),
+        }
+    if obj.type == "CURVES" and data is not None:
+        # Hair Curves: each point is a rod vertex once it is in a ROD group.
+        return {
+            "curve_count": len(data.curves),
+            "point_count": len(data.points),
         }
     return {}
 

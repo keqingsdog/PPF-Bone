@@ -6,6 +6,18 @@ CPU 和 CUDA 共用此源码树。Windows 原生启动选项、各后端的默�
 
 本文针对本分支新增的骨骼/关节功能。上游各平台的完整运行环境打包说明保留在 `build-*-native/README.md`。无需下载历史开发机的目标文件，也不应从旧运行包复制自有 `.obj` / `.lib` 以使构建通过。
 
+## 1.1.0 发布分支
+
+在仓库根目录运行下列命令。先安装下文所列依赖，确保 Python、Cargo、C++ 工具链和目标版本的 Blender 可用。将 `blender` 换成本机可执行文件路径。插件打包工具会下载 cbor2 6.0.1 的官方 wheel，在临时目录组装扩展，并调用 Blender 构建和验证 ZIP。不要直接将源码目录作为安装包。
+
+```powershell
+python blender_addon/wheels/build_package.py --abi universal --blender blender --output ppf-bone-1.1.0.zip
+python frontend/tests/test_finish_priority.py -v
+cargo test --locked --release --features cpu -p ppf-cts-solver --bin ppf-contact-solver -- escape fluid_sim shell_pressure pinch clock rod_static
+```
+
+这组测试覆盖部分接触脱困、流体和时间推进逻辑。完整构建另需下文的服务、Python 扩展和目标后端。Windows 原生 CUDA 打包脚本使用的 Eigen 3.4.0 下载源见 `build-win-native/scripts/downloads.txt`。自行调用该脚本时请先准备 `build-win-native/deps/eigen-3.4.0/Eigen/Core`。构建 CPU 后端无需安装 CUDA。
+
 ## 源码归档和 Git 执行权限
 
 可在仓库根目录用 `python tools/package_public_source.py --output /path/outside/source.zip` 创建源码归档；输出必须位于源码树外且尚不存在。归档将 `.sh` 文件写为 Unix 100755，普通文件写为 100644。Linux/macOS 可用支持 Unix 文件权限的解压工具解压，再用 `git add` 提交。

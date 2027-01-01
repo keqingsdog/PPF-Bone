@@ -29,9 +29,9 @@ def remember(context):
         _views.pop(_key(context), None)
         return
     _views[_key(context)] = (arm.name, arm.session_uid, arm.data.session_uid,
-        bone.name, bone.ppf_bone_physics.bone_uuid,
+        bone.name, bone.s1_bone_physics.bone_uuid,
         context.mode, tuple((a.name, a.session_uid, b.name,
-                             b.ppf_bone_physics.bone_uuid) for a,b in rows))
+                             b.s1_bone_physics.bone_uuid) for a,b in rows))
 
 def resolve(context):
     key = _key(context)
@@ -45,9 +45,9 @@ def resolve(context):
         _views.pop(key, None); return None
     def find(a, n, u):
         b = a.data.bones.get(n)
-        if b is None or b.ppf_bone_physics.bone_uuid != u:
+        if b is None or b.s1_bone_physics.bone_uuid != u:
             return None
-        if u and sum(x.ppf_bone_physics.bone_uuid == u for x in a.data.bones) != 1:
+        if u and sum(x.s1_bone_physics.bone_uuid == u for x in a.data.bones) != 1:
             return None
         return b
     bone = find(arm, bone_name, uuid)

@@ -50,6 +50,7 @@ struct RestVertSchedule {
 }
 
 pub struct Scene {
+    pub shell_pressure_caps: Option<crate::shell_pressure_caps::Caps>,
     pub joint_input: Option<crate::joint::ValidatedJointInput>,
     pub collision_input: Option<crate::collision_filter::Validated>,
     args: SimArgs,
@@ -397,6 +398,28 @@ enum PinOperation {
     },
 }
 
+impl PinOperation {
+    /// Next place this trajectory can change segment, and whether it is
+    /// currently moving. Single-key curves are constant.
+    fn motion_clock(&self, start: f64) -> (Option<f64>, bool) {
+        let interval = |begin: f64, end: f64| {
+            let next = earliest_future_discrete_event([begin, end].into_iter(), start);
+            (next, begin <= start && start < end)
+        };
+        match self {
+            Self::MoveBy { t_start, t_end, .. } | Self::MoveTo { t_start, t_end, .. }
+            | Self::Spin { t_start, t_end, .. } | Self::Scale { t_start, t_end, .. } => {
+                interval(*t_start, *t_end)
+            }
+            Self::TransformKeyframes { times, .. } if times.len() > 1 => {
+                let next = times.get(times.partition_point(|&time| time <= start)).copied();
+                (next, times[0] <= start && start < times[times.len() - 1])
+            }
+            Self::Torque { .. } | Self::TransformKeyframes { .. } => (None, false),
+        }
+    }
+}
+
 /// Positions written out for display only: the Blender vertices an exact
 /// SOLID pin holds, driven by that pin's operations from their own rest
 /// positions. They are not simulation vertices and take no part in the solve.
@@ -424,6 +447,9 @@ struct Pin {
     /// strengths. Absent for hard pins and scalar pull pins.
     pull_weights: Option<Vec<f32>>,
     additive_goal: bool,
+    // Only a pin-loki-v1 marker changes pull_weights units from N/m to kg.
+    // No device struct or device kernel interprets a mass directly.
+    loki_mass: bool,
     pin_group_id: String,
     /// This pin allows the elements it fully covers to intersect: they get no
     /// contact, no CCD filter and no report. Carried onto every FixPair and
@@ -433,7 +459,28 @@ struct Pin {
     allow_intersection: bool,
 }
 
+/// Quasistatic kinematic guidance, Weta supplement (3). Use the actual
+/// integration step, including retries and final shortened trials. The local
+/// solver uses FP32 weights, so a nonrepresentable k must reject the trial.
+fn loki_stiffness(mass: f32, dt: f32) -> f32 {
+    if !(dt.is_finite() && dt > 0.0 && mass.is_finite() && mass > 0.0) {
+        return f32::NAN;
+    }
+    (f64::from(mass) / f64::from(dt).powi(2)) as f32
+}
+
 impl Pin {
+    fn pull_weight(&self, index: usize) -> f32 {
+        self.pull_weights.as_ref().map_or(self.pull_w, |weights| weights[index])
+    }
+
+    fn has_animated_pull(&self) -> bool {
+        self.operations.iter().any(|op| !matches!(op, PinOperation::Torque { .. }))
+            && self.pull_weights.as_ref().map_or(self.pull_w > 0.0, |weights| {
+                weights.iter().any(|&weight| weight > 0.0)
+            })
+    }
+
     fn supports_affine_prefix(&self, start: f64, end: f64) -> bool {
         if self.unpin_time.is_some() {
             return false;
@@ -511,6 +558,25 @@ impl AffinePinPrefix<'_> {
 
     pub(crate) fn sample_fix(&self, start: f64, end: f64) -> Vec<FixPair> {
         self.0.make_pins(end, start, start).0
+    }
+}
+
+/// The authored pull trajectory and membership for one prepared host attempt.
+/// A shorter endpoint can be sampled without recreating the collision mesh or
+/// replacing the hard pin rows already updated on the device.
+pub(crate) struct SoftPullSampler<'a> {
+    scene: &'a Scene,
+    start: f64,
+    membership_time: f64,
+}
+
+impl SoftPullSampler<'_> {
+    pub(crate) fn sample(&self, end: f64, dt: f32) -> Option<Vec<PullPair>> {
+        if !end.is_finite() || end < self.start {
+            return None;
+        }
+        let rows=self.scene.make_pin_rows(end,self.start,self.membership_time,false,Some(dt)).1;
+        rows.iter().all(|r| r.weight.is_finite() && r.weight>0.0).then_some(rows)
     }
 }
 
@@ -937,8 +1003,37 @@ fn earliest_future_discrete_event(times: impl Iterator<Item = f64>, start: f64) 
 
 #[cfg(test)]
 mod discrete_input_clock_tests {
-    use super::earliest_future_discrete_event;
+    use super::{earliest_future_discrete_event, PinOperation};
     use crate::joint_root_motion_state::native_step_before_boundary;
+
+    #[test]
+    fn moving_pull_clock_splits_the_turn_before_the_output_frame() {
+        let turn = 2.75 / 48.0;
+        let frame = 3.0 / 48.0;
+        let next_turn = 3.3 / 48.0;
+        let op = PinOperation::TransformKeyframes {
+            local: super::Matrix3xX::zeros(1),
+            times: vec![0.0, turn, next_turn],
+            translations: vec![[0.0; 3]; 3],
+            quaternions: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            scales: vec![[1.0; 3]; 3],
+            interps: vec![0; 2],
+            handles: Vec::new(),
+            rest_t: [0.0; 3],
+        };
+        let start = 0.05364291416;
+        let (event, moving) = op.motion_clock(start);
+        assert!(moving);
+        let boundary = earliest_future_discrete_event(event.into_iter().chain([frame]), start);
+        let first = native_step_before_boundary(start, 0.016, boundary, true).unwrap();
+        assert_eq!(first.end_s, turn);
+        let (event, moving) = op.motion_clock(turn);
+        assert!(moving);
+        let boundary = earliest_future_discrete_event(event.into_iter().chain([frame]), turn);
+        let second = native_step_before_boundary(turn, 0.016, boundary, true).unwrap();
+        assert_eq!(second.end_s, frame);
+        assert_eq!(op.motion_clock(next_turn), (None, false));
+    }
 
     #[test]
     fn aligned_decimal_events_do_not_commit_float_residue_as_motion() {
@@ -1011,6 +1106,15 @@ impl Scene {
             .then_some(AffinePinPrefix(self))
     }
 
+    pub(crate) fn soft_pull_sampler(
+        &self, start: f64, prepared_end: f64, start_membership: bool,
+    ) -> Option<SoftPullSampler<'_>> {
+        let membership_time = if start_membership { start } else { prepared_end };
+        self.pin.iter().any(|pin| {
+            pin.unpin_time.is_none_or(|end| membership_time < end) && (pin.loki_mass || pin.has_animated_pull())
+        }).then_some(SoftPullSampler { scene: self, start, membership_time })
+    }
+
     fn has_time_sensitive_non_pin_inputs(&self) -> bool {
         self.wall.iter().any(|wall| wall.timing.len() > 1 || wall.active_duration >= 0.0)
             || self.sphere.iter().any(|sphere| sphere.timing.len() > 1 || sphere.active_duration >= 0.0)
@@ -1025,7 +1129,7 @@ impl Scene {
     /// Earliest discrete event strictly after the accepted step start.
     /// Pass the next event even beyond the nominal step: the native planner
     /// distributes f32-representation residue over its identical rounding cell.
-    pub(crate) fn next_discrete_input_event(&self, start: f64) -> Option<f64> {
+    pub(crate) fn next_discrete_input_event(&self, start: f64, next_frame: Option<f64>) -> Option<f64> {
         let authored_times = self.pin.iter().filter_map(|pin| pin.unpin_time)
             .chain(self.wall.iter().filter_map(|wall| (wall.active_duration >= 0.0).then_some(f64::from(wall.active_duration))))
             .chain(self.sphere.iter().filter_map(|sphere| (sphere.active_duration >= 0.0).then_some(f64::from(sphere.active_duration))))
@@ -1048,10 +1152,28 @@ impl Scene {
                 .filter(|(begin, end)| begin < end)
                 .flat_map(|(begin, end)| [begin, end])
         });
-        earliest_future_discrete_event(authored_times.chain(window_boundaries), start)
+        let mut moving_pull = false;
+        let mut next_pull_event = None;
+        for pin in self.pin.iter().filter(|pin| pin.has_animated_pull()
+            && pin.unpin_time.is_none_or(|end| start < end)) {
+            for op in &pin.operations {
+                let (next, moving) = op.motion_clock(start);
+                moving_pull |= moving;
+                next_pull_event = earliest_future_discrete_event(
+                    next_pull_event.into_iter().chain(next), start,
+                );
+            }
+        }
+        // Soft pulls publish the physically solved position. While the goal
+        // moves, stop at the output clock as well as at every authored turn.
+        // Exact hard pins sampled from the same track then share that clock.
+        let frame_boundary = next_frame.filter(|_| moving_pull);
+        earliest_future_discrete_event(authored_times.chain(window_boundaries)
+            .chain(next_pull_event).chain(frame_boundary), start)
     }
 
     pub fn new(args: &ProgramArgs) -> Self {
+        let shell_pressure_caps=crate::shell_pressure_caps::load(args).unwrap_or_else(|e|panic!("{e}"));
         let collision_input=crate::collision_filter::prepare(std::path::Path::new(&args.path),args.require_collision_filter_v1).unwrap_or_else(|e|panic!("collision preflight: {e}"));
         let joint_input=crate::joint::prepare_native_input(std::path::Path::new(&args.path)).unwrap_or_else(|e| panic!("joint preflight: {e}"));
         assert!(std::path::Path::new(&args.path).exists());
@@ -1532,8 +1654,17 @@ impl Scene {
                 v
             });
 
+            let loki_path = format!("{}/bin/{section}-loki-v1-{i}.bin", args.path);
+            let loki_mass = std::path::Path::new(&loki_path).exists();
+            if loki_mass {
+                assert!(section == "pin" && std::fs::read(&loki_path).expect("Missing compliant pin marker") == [1u8]
+                    && pull_weights.as_ref().is_some_and(|weights| !weights.is_empty()
+                        && weights.iter().all(|&w|w.is_finite() && w>0.0)),
+                    "LOKI_STATIC: invalid marker or effective masses");
+            }
             let goal_path = format!("{}/bin/{section}-goal-v1-{i}.bin", args.path);
             let additive_goal = if std::path::Path::new(&goal_path).exists() {
+                assert!(!loki_mass, "LOKI_STATIC: additive goal is incompatible with quasistatic guidance");
                 assert_eq!(std::fs::read(goal_path).unwrap(), [1u8], "Invalid goal mode");
                 assert!(section == "pin" && pull_weights.as_ref().is_some_and(|weights|
                     weights.iter().all(|&w| w.is_finite() && w > 0.0)),
@@ -1732,6 +1863,7 @@ impl Scene {
                 pull_w,
                 pull_weights,
                 additive_goal,
+                loki_mass,
                 pin_group_id,
                 allow_intersection,
             }
@@ -2099,7 +2231,8 @@ impl Scene {
         };
 
         if let Some(input)=collision_input.as_ref(){input.verify_unchanged(std::path::Path::new(&args.path)).expect("sealed collision inputs unchanged after decode");}
-        Self {
+        let result = Self {
+            shell_pressure_caps,
             args: config.param,
             dyn_args,
             displacement: displacement_mat,
@@ -2150,7 +2283,12 @@ impl Scene {
             pdrd_vert_index,
             pdrd_vert_list,
             pdrd_rest_centered,
+        };
+        if let Some(caps)=&result.shell_pressure_caps {
+            caps.validate(&result.displaced_vert(), &result.tri, result.shell_count)
+                .unwrap_or_else(|e|panic!("{e}"));
         }
+        result
     }
 
     pub fn export_param_summary(
@@ -2966,6 +3104,12 @@ impl Scene {
     fn make_pins(
         &self, time: f64, prev_time: f64, membership_time: f64,
     ) -> (Vec<FixPair>, Vec<PullPair>) {
+        self.make_pin_rows(time, prev_time, membership_time, true, None)
+    }
+
+    fn make_pin_rows(
+        &self, time: f64, prev_time: f64, membership_time: f64, include_fix: bool, step_dt: Option<f32>,
+    ) -> (Vec<FixPair>, Vec<PullPair>) {
         let mut fix = Vec::new();
         let mut pull = Vec::new();
 
@@ -2989,6 +3133,12 @@ impl Scene {
             }
 
             for (i, &ind) in pin.index.iter().enumerate() {
+                // A per-vertex weight overrides the scalar. The decoder
+                // drops negligible entries before creating weighted pins.
+                let w = pin.pull_weight(i);
+                if !include_fix && !(w > 0.0) {
+                    continue;
+                }
                 let dx = self.displacement.column(self.vert_dmap[ind] as usize);
 
                 let mut kinematic = false;
@@ -3011,7 +3161,7 @@ impl Scene {
                 // never either position itself: two nearby coordinates far from
                 // the origin cancel their leading digits, so a delta recovered
                 // downstream from an absolute pose would keep only round-off.
-                let step_delta = if kinematic {
+                let step_delta = if kinematic && (!(w > 0.0) || pin.additive_goal) {
                     let mut start: Vector3<f32> = self.vert.column(ind).into();
                     for op in pin.operations.iter() {
                         let (new_pos, _) = apply_pin_op(op, start, i, prev_time);
@@ -3024,22 +3174,13 @@ impl Scene {
                     Vec3f::zeros()
                 };
 
-                // Per-vertex pull weight overrides the scalar when present.
-                // The decoder drops weight-~0 verts from `index`, so every
-                // member of a per-vertex-weighted holder has w > 0 and takes
-                // the pull branch (a zero weight here would otherwise route a
-                // vertex to the hard `fix` branch and lock it).
-                let w = pin
-                    .pull_weights
-                    .as_ref()
-                    .map(|v| v[i])
-                    .unwrap_or(pin.pull_w);
-
                 if w > 0.0 {
                     pull.push(PullPair {
                         position: position + dx,
                         index: ind as u32,
-                        weight: w,
+                        // Initial host rows only establish membership. The sampler
+                        // re-stages all physical pins before each momentum solve.
+                        weight: if pin.loki_mass {step_dt.map_or(w,|h|loki_stiffness(w,h))} else {w},
                         additive_goal: pin.additive_goal,
                         goal_step_delta: if pin.additive_goal { step_delta } else { Vec3f::zeros() },
                         allow_intersection: pin.allow_intersection,
@@ -4121,6 +4262,17 @@ mod pin_op_tests {
     }
 
     #[test]
+    fn compliant_kinematic_mass_uses_actual_integration_step() {
+        let a=loki_stiffness(0.125,0.03125);
+        let b=loki_stiffness(0.125,0.015625);
+        assert_eq!((a,b),(128.0,512.0));
+        assert_eq!(loki_stiffness(0.25,0.03125),2.0*a);
+        assert!(!loki_stiffness(1.0,0.0).is_finite());
+        assert!(!loki_stiffness(0.0,0.1).is_finite());
+        assert!(!loki_stiffness(f32::MAX,0.01).is_finite());
+    }
+
+    #[test]
     fn affine_pin_prefix_requires_one_hard_linear_piece() {
         let linear_move = || PinOperation::MoveBy {
             delta: Matrix3xX::zeros(1),
@@ -4132,6 +4284,7 @@ mod pin_op_tests {
         let mut pin = Pin {
             index: vec![0],
             operations: vec![linear_move()],
+            loki_mass: false,
             unpin_time: None,
             pull_w: 0.0,
             pull_weights: None,
@@ -4176,6 +4329,7 @@ mod pin_op_tests {
         let mut pin = Pin {
             index: vec![0],
             operations: vec![mv(1.0, 2.0, "linear"), mv(3.0, 4.0, "linear")],
+            loki_mass: false,
             unpin_time: None,
             pull_w: 0.0,
             pull_weights: None,

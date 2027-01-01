@@ -79,7 +79,7 @@ class MESH_OT_RemoveIsolatedVertices(bpy.types.Operator):
     collider meshes, so the scene can be transferred. Only vertices in no
     triangle are deleted (with their loose edges); faces are untouched."""
 
-    bl_idname = "ssh.remove_isolated_vertices"
+    bl_idname = "s1_ssh.remove_isolated_vertices"
     bl_label = "Remove Isolated Vertices"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -155,7 +155,7 @@ class MESH_OT_TriangulateDegenerateFaces(bpy.types.Operator):
     its shape: Blender splits a quad along the diagonal that puts three nearly
     collinear vertices in one triangle, and the other diagonal is sound."""
 
-    bl_idname = "ssh.triangulate_degenerate_faces"
+    bl_idname = "s1_ssh.triangulate_degenerate_faces"
     bl_label = "Triangulate Faces"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -262,7 +262,7 @@ class SOLVER_OT_DegenerateTessellationDialog(bpy.types.Operator):
     """Report, in a dialog, that an object tessellates into triangles the
     solver has no usable rest shape for, and offer the repair."""
 
-    bl_idname = "ssh.degenerate_tessellation_dialog"
+    bl_idname = "s1_ssh.degenerate_tessellation_dialog"
     bl_label = "Cannot Transfer This Mesh"
     # INTERNAL keeps it out of the operator search: it is only ever opened by
     # the failing Transfer, and it carries the message as a property, so an
@@ -327,7 +327,7 @@ def popup_transfer_error(exc) -> bool:
 
     def _open():
         try:
-            bpy.ops.ssh.degenerate_tessellation_dialog(
+            bpy.ops.s1_ssh.degenerate_tessellation_dialog(
                 "INVOKE_DEFAULT", message=message, repairable=repairable,
             )
         except RuntimeError:

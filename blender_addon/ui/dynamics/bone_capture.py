@@ -14,7 +14,7 @@ from . import capture_frame_batch as guard
 
 def has_bones(context):
     return any(o.type == 'ARMATURE' and any(
-        b.ppf_bone_physics.enabled for b in o.data.bones
+        b.s1_bone_physics.enabled for b in o.data.bones
     ) for o in context.scene.objects)
 
 
@@ -72,12 +72,19 @@ class BoneSampling:
             raise ValueError(iface_("Bone capture requires at least one solver frame"))
         self.solver_next = self.start
         self.solver_plan = None
+        self._static_roots = set()
+        self._static_anchors = set()
+        self._all_static = False
+        self._sample_scales = ()
         self.actor_sources = tuple((o, o.data, o.as_pointer()) for o in context.scene.objects
                                    if o.type == 'ARMATURE')
         self.processed = 0
         self.total = self.count
         self.document = None
         self.proof = None
+        self.start_proxy_frames = None
+        self.start_bone_frames = None
+        self.rest_cache = {} if bones._known_scale_validation_handlers(context.scene) else None
 
     @property
     def pending(self):
@@ -105,13 +112,44 @@ class BoneSampling:
             from ...core.encoder.transfer_bone_stage import _signature
             self.proof = _signature(self.solver_plan, state, include_scale_sources=False)
             self._has_track = bones.has_sampled_bone_motion(self.solver_plan[3], self.solver_plan[4])
-            self.total = self.count if self._has_track else 1
+            scale_static = bones._scale_sources_scale_static_proof(self.solver_plan[2])
+            self._sample_scales = () if scale_static else self.solver_plan[2]
+            if self._has_track:
+                _, _, scale_sources, anchors, roots = self.solver_plan
+                self._static_roots, self._static_anchors = bones._plan_sampling_static_sets(self.solver_plan)
+                all_roots = {id(root) for _arm, _bone, _row, root, _mode in roots}
+                all_anchors = {id(request) for request in anchors.values()}
+                self._all_static = (all_roots <= self._static_roots
+                                    and all_anchors <= self._static_anchors
+                                    and (scale_static
+                                         or bones._scale_sources_worlds_static_proof(scale_sources)))
+            self.total = 1 if (not self._has_track or self._all_static) else self.count
         _, _, scale_sources, anchors, roots = self.solver_plan
+        anchor_list = list(anchors.values())
+        offset = f - self.start
         if self._has_track or roots:
-            bones.sample_transport_bone_frame(
-                scale_sources, anchors.values(), roots, f - self.start, self.fps, f)
-        self.solver_next = f + 1 if self._has_track and f + 1 < self.start + self.count else None
+            if offset == 0 or not self._has_track:
+                bones.sample_transport_bone_frame(
+                    self._sample_scales, anchor_list, roots, offset, self.fps, f, rest_cache=self.rest_cache)
+            else:
+                dynamic_anchors = [a for a in anchor_list if id(a) not in self._static_anchors]
+                dynamic_roots = [r for r in roots if id(r[3]) not in self._static_roots]
+                bones.sample_transport_bone_frame(
+                    self._sample_scales, dynamic_anchors, dynamic_roots, offset, self.fps, f, rest_cache=self.rest_cache)
+        if f == self.start:
+            from ...core.encoder import proxy_start
+            self.start_proxy_frames = proxy_start.capture_start_proxy_frames(context.scene)
+            self.start_bone_frames = proxy_start.capture_start_bone_frames(context.scene)
+        if self._all_static:
+            self.solver_next = None
+        else:
+            self.solver_next = f + 1 if self._has_track and f + 1 < self.start + self.count else None
         if self.solver_next is None:
+            if self._has_track:
+                bones._fill_constant_keys(
+                    self.solver_plan, self.count, self.fps,
+                    only_roots=self._static_roots if not self._all_static else None,
+                    only_anchors=self._static_anchors if not self._all_static else None)
             self.document = bones.finish_transport_bones(self.solver_plan)
         self.processed += 1
         self.require_valid(context)
@@ -152,32 +190,38 @@ class StandaloneBoneCapture:
                                        or context.scene.frame_subframe):
             raise RuntimeError(iface_("Timeline changed during bone capture"))
 
-    def tick(self, context, *, budget_ms=35):
+    def tick(self, context, *, budget_ms=100):
         try:
             deadline = time.perf_counter() + budget_ms / 1000
             self.watch.require_current()
             from ...core.encoder.captured_bone_motion import evaluating
+            from ...core.encoder.sampling_scope import sampling_fast_scope
             with evaluating(self.watch):
-                return self._tick_evaluated(context, deadline)
+                with sampling_fast_scope(context, isolate_display=True):
+                    result = self._tick_evaluated(context, deadline)
+                context.view_layer.update()
+                return result
         except BaseException:
             self.close()
             raise
 
     def _tick_evaluated(self, context, deadline):
         self._require(context)
-        while (frame := self.bones.pending) is not None:
-            self.scene.frame_set(frame)
-            self.frame_sets += 1
-            self.seeded = frame
-            context.view_layer.update()
-            if (self.pose_channels and frame == self.bones.start
-                    and frame == self.bones.job['saved_frame']
-                    and not self.bones.job['saved_subframe']):
-                restore_sampled_author_pose(context, self.scene, self.pose_channels)
-            self._require(context)
-            self.bones.sample(context, frame)
-            if time.perf_counter() >= deadline:
-                break
+        with origin.timeline_batch():
+            while (frame := self.bones.pending) is not None:
+                self.scene.frame_set(frame)
+                self.frame_sets += 1
+                self.seeded = frame
+                # frame_set already evaluates the depsgraph; only restore changes
+                # (when channels differ) issues its own view_layer.update().
+                if (self.pose_channels and frame == self.bones.start
+                        and frame == self.bones.job['saved_frame']
+                        and not self.bones.job['saved_subframe']):
+                    restore_sampled_author_pose(context, self.scene, self.pose_channels)
+                self._require(context)
+                self.bones.sample(context, frame)
+                if time.perf_counter() >= deadline:
+                    break
         return self.bones.pending is not None
 
     def close(self, *, restore=True):
@@ -188,6 +232,8 @@ class StandaloneBoneCapture:
         if restore:
             origin.restore_frame(self.bones.job)
             restore_sampled_author_pose(self.context, self.scene, self.pose_channels)
+        from ...core.utils import redraw_all_windows
+        redraw_all_windows('VIEW_3D')
 
 
 _active = None
@@ -226,7 +272,7 @@ def cancel_active(*, restore=True):
 
 class SOLVER_OT_CaptureBoneMotion(bpy.types.Operator):
     """Capture bone motion for Transfer in the current Blender session."""
-    bl_idname = "solver.capture_bone_motion"
+    bl_idname = "s1_solver.capture_bone_motion"
     bl_label = "Capture Bone Motion"
 
     @classmethod
@@ -281,13 +327,16 @@ class SOLVER_OT_CaptureBoneMotion(bpy.types.Operator):
         try:
             job = self._job
             if job.tick(context):
-                from ..solver import redraw_all_areas
-                redraw_all_areas(context)
+                from ...core.utils import redraw_progress_ui
+                redraw_progress_ui(context)
                 return {'RUNNING_MODAL'}
             job.close()
             context.view_layer.update()
             from ...core.encoder import captured_bone_motion
-            captured_bone_motion.publish(context, job.bones.proof, job.bones.document)
+            captured_bone_motion.publish(
+                context, job.bones.proof, job.bones.document,
+                start_proxy_frames=job.bones.start_proxy_frames,
+            start_bone_frames=job.bones.start_bone_frames)
             self.report({'INFO'}, iface_("Bone capture complete: {bindings} bindings, {frames} frame evaluations, {seconds:.2f} s").format(
                 bindings=len(job.bones.document['bindings']),
                 frames=job.frame_sets,
@@ -300,7 +349,7 @@ class SOLVER_OT_CaptureBoneMotion(bpy.types.Operator):
 
 
 class SOLVER_OT_AbortBoneCapture(bpy.types.Operator):
-    bl_idname = "solver.abort_bone_capture"
+    bl_idname = "s1_solver.abort_bone_capture"
     bl_label = "Abort Bone Capture"
 
     def execute(self, context):
@@ -309,7 +358,7 @@ class SOLVER_OT_AbortBoneCapture(bpy.types.Operator):
 
 
 class SOLVER_OT_ClearBoneCapture(bpy.types.Operator):
-    bl_idname = "solver.clear_bone_capture"
+    bl_idname = "s1_solver.clear_bone_capture"
     bl_label = "Clear Bone Capture"
 
     @classmethod

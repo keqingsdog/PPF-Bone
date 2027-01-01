@@ -6,7 +6,7 @@ from pathlib import Path
 from . import pc2, bone_bake, rigid_pose
 from ..models.groups import get_addon_data, iterate_active_object_groups
 
-KEY = 'ppf_single_bake_restore_v1'
+KEY = 's1_single_bake_restore_v1'
 
 
 def frozen_proxy(scene, proxy):
@@ -54,7 +54,7 @@ def _proxy_snapshot(bone):
     for arm_row in bone.get('arms', []):
         arm=arm_row['arm']
         for name in arm_row['names']:
-            settings=arm.data.bones[name].ppf_bone_physics
+            settings=arm.data.bones[name].s1_bone_physics
             proxy=settings.proxy
             row={'arm':arm,'bone_name':name,'has_proxy':proxy is not None}
             if proxy is not None:
@@ -75,7 +75,7 @@ def _validate_proxy_snapshot(rows):
     for row in rows:
         arm=row['arm'];name=row['bone_name']
         if not arm or name not in arm.data.bones:raise ValueError('物理代理的骨骼已改变；未修改场景。')
-        proxy=arm.data.bones[name].ppf_bone_physics.proxy
+        proxy=arm.data.bones[name].s1_bone_physics.proxy
         if bool(proxy is not None)!=bool(row['has_proxy']):raise ValueError('物理代理绑定已改变；未修改场景。')
         if proxy is None:continue
         if proxy!=row.get('proxy') or proxy.type!='MESH' or proxy.data!=row.get('data'):
@@ -511,7 +511,7 @@ def begin(scene, captured, *, object_only=False):
             runner_fetched=list(runner._fetched)
         from . import recovery_anim_graph
         _recheck_source_owners(owners,proofs,graph)
-        return dict(working_action_signature_schema=2, source_action_proof_schema=2, source_action_proofs=proofs, source_graph_proof_schema=2, source_graph_proofs=[graph], items=items, fetched=get_addon_data(scene).state.convert_fetched_frames_to_list(), runner_fetched=runner_fetched, frame=scene.frame_current, subframe=scene.frame_subframe, prior_stale=bool(scene.get('ppf_single_bake_session_stale')))
+        return dict(working_action_signature_schema=2, source_action_proof_schema=2, source_action_proofs=proofs, source_graph_proof_schema=2, source_graph_proofs=[graph], items=items, fetched=get_addon_data(scene).state.convert_fetched_frames_to_list(), runner_fetched=runner_fetched, frame=scene.frame_current, subframe=scene.frame_subframe, prior_stale=bool(scene.get('s1_single_bake_session_stale')))
     except BaseException:
         discard_uncommitted({'items':items})
         raise
@@ -525,7 +525,7 @@ def _bone_row(entry, *, compact=False):
     if entry is None:return {}
     result={'key':entry['key'],'frame':entry['entry_time'][0],'subframe':entry['entry_time'][1],'arms':[]}
     for snap in entry['snapshots']:
-        row={'arm':snap['arm'],'names':list(snap['names']),'basis':{n:[float(v) for r in snap['basis'][n] for v in r] for n in snap['names']},'bone_ids':{n:snap['arm'].data.bones[n].ppf_bone_physics.bone_uuid for n in snap['names']}}
+        row={'arm':snap['arm'],'names':list(snap['names']),'basis':{n:[float(v) for r in snap['basis'][n] for v in r] for n in snap['names']},'bone_ids':{n:snap['arm'].data.bones[n].s1_bone_physics.bone_uuid for n in snap['names']}}
         if snap['action']:
             row['action']=snap['action']
             row['source_fake_promoted']=snap['action'] in entry.get('retained_source_actions',[])
@@ -665,7 +665,7 @@ def _validate_restore_ownership(scene, tx):
         for other_scene in bpy.data.scenes:
             if other_scene == scene:
                 continue
-            for key in ('ppf_single_bake_restore_v1', 'ppf_full_bake_restore_v1'):
+            for key in ('s1_single_bake_restore_v1', 's1_full_bake_restore_v1'):
                 other_tx = other_scene.get(key)
                 if other_tx and (any(row.get('obj') == obj for row in other_tx.get('items', [])) or any(row.get('arm') == obj for row in other_tx.get('bone', {}).get('arms', []))):
                     raise ValueError('Recovery target is referenced by another Scene recovery record; records retained.')
@@ -691,7 +691,7 @@ def restore(scene):
     from .facade import runner
     state=get_addon_data(scene).state
     fetched=state.convert_fetched_frames_to_list();runner_fetched=list(runner._fetched)
-    prior_stale=scene.get('ppf_single_bake_session_stale')
+    prior_stale=scene.get('s1_single_bake_session_stale')
     bone_key=scene.get(rigid_pose.CACHE_KEY)
     snapshots=[];arms=[];flags=[]
     for row in tx['items']:
@@ -733,8 +733,8 @@ def restore(scene):
             for value,fake in flags:value.use_fake_user=fake
             if bone_key:scene[rigid_pose.CACHE_KEY]=bone_key
             elif rigid_pose.CACHE_KEY in scene:del scene[rigid_pose.CACHE_KEY]
-            if prior_stale is not None:scene['ppf_single_bake_session_stale']=prior_stale
-            elif 'ppf_single_bake_session_stale' in scene:del scene['ppf_single_bake_session_stale']
+            if prior_stale is not None:scene['s1_single_bake_session_stale']=prior_stale
+            elif 's1_single_bake_session_stale' in scene:del scene['s1_single_bake_session_stale']
             state.clear_fetched_frames();state.fetch_frames_from_list(fetched);runner.set_fetched_frames(runner_fetched)
             scene.frame_set(frame,subframe=subframe)
         except Exception as rollback_error:errors.append(str(rollback_error))
@@ -788,7 +788,7 @@ def _restore(scene):
             if not arm or not arm.animation_data or arm.animation_data.action!=row.get('baked_action'):raise ValueError('骨骼动画已改变；未覆盖作者动画。')
             if _action_signature(arm)!=row['baked_signature'] or not _valid_action_slot(row.get('action'),row):raise ValueError('骨骼动画已改变或原动画槽不可用；未修改场景。')
             for name,uid in row['bone_ids'].items():
-                if name not in arm.pose.bones or arm.data.bones[name].ppf_bone_physics.bone_uuid!=uid:raise ValueError('恢复目标骨骼已改变；未修改场景。')
+                if name not in arm.pose.bones or arm.data.bones[name].s1_bone_physics.bone_uuid!=uid:raise ValueError('恢复目标骨骼已改变；未修改场景。')
             _validate_static_scales(row)
     for row in tx['items']:
         obj=row['obj']
@@ -810,8 +810,8 @@ def _restore(scene):
     runner.set_fetched_frames(list(tx['runner_fetched']))
     frame,subframe=tx['frame'],tx['subframe']
     has_bone=bool(bone)
-    if tx.get('prior_stale'):scene['ppf_single_bake_session_stale']=True
-    elif 'ppf_single_bake_session_stale' in scene:del scene['ppf_single_bake_session_stale']
+    if tx.get('prior_stale'):scene['s1_single_bake_session_stale']=True
+    elif 's1_single_bake_session_stale' in scene:del scene['s1_single_bake_session_stale']
     del scene[KEY]
     _invalidate_overlay()
     scene.frame_set(frame,subframe=subframe)
@@ -860,7 +860,7 @@ def discard(scene):
         arm = row.get('arm'); proxy = row.get('proxy'); name = row['bone_name']
         if not arm or not proxy or proxy.as_pointer() not in items or name not in arm.data.bones:
             continue
-        bone = arm.data.bones[name]; settings = bone.ppf_bone_physics
+        bone = arm.data.bones[name]; settings = bone.s1_bone_physics
         if settings.proxy != proxy or settings.body_uuid != items[proxy.as_pointer()]['uid']:
             continue
         pose = arm.pose.bones.get(name)

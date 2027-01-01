@@ -94,8 +94,12 @@ def _envelope(raw, kind, version=1):
     return value["payload"]
 
 
+def uploaded_param_payload(param):
+    return _envelope(param, "Param", 2)
+
+
 def uploaded_contract(param):
-    return required_contract(_envelope(param, "Param", 2).get("collision_filter_v1"))
+    return required_contract(uploaded_param_payload(param).get("collision_filter_v1"))
 
 
 @dataclass(frozen=True)

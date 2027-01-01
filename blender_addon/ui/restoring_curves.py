@@ -22,12 +22,12 @@ def current_tier(owner):
     return owner.ui_tier
 
 def draw_mode(layout,context,*,stitch=False):
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     current_tier(owner)
     layout.prop(owner,'ui_tier',text='参数显示')
 
 def draw_editor(layout,context,*,stitch=False):
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     tier=current_tier(owner)
     if tier!='PRO':return
     advanced=True
@@ -50,17 +50,17 @@ def draw_editor(layout,context,*,stitch=False):
         elif applied:body.label(text='当前通道使用自定义单位；打开高级参数编辑',icon='INFO')
     if stitch:
         body.label(text='当前接缝：独立伸长曲线（不等同骨骼锚点）')
-        body.operator('ppf.restoring_edit_begin',text='载入当前接缝曲线').scope=scope
+        body.operator('s1_ppf.restoring_edit_begin',text='载入当前接缝曲线').scope=scope
     else:
         body.prop(owner,'joint_channel',text='独立通道')
-        body.operator('ppf.restoring_edit_begin',text='编辑当前通道参数').scope=scope
+        body.operator('s1_ppf.restoring_edit_begin',text='编辑当前通道参数').scope=scope
     if not owner.editor_target_json:
         body.label(text='先载入目标，再编辑并应用',icon='INFO');return
     body.label(text=draft_label(context),icon='FCURVE')
     if not draft_matches(context,scope):
         body.label(text=iface('Draft belongs to another target; load the current curve'),icon='INFO')
         row=body.row();row.enabled=False
-        row.operator('ppf.restoring_edit_apply',text='应用当前曲线').scope=scope
+        row.operator('s1_ppf.restoring_edit_apply',text='应用当前曲线').scope=scope
         return
     body.prop(owner,'enabled',text='启用此恢复曲线')
     if not advanced and owner.policy!='AUTO_FREQUENCY':
@@ -81,10 +81,10 @@ def draw_editor(layout,context,*,stitch=False):
         body.label(text='x 为 rad、f 为 N·m' if angular else 'x 为 m、f 为 N')
     if advanced:
         row=body.row(align=True);row.prop(owner,'domain',text='定义域');row.prop(owner,'tail',text='尾端')
-        body.template_list('PPF_UL_RestoringNodes','',owner,'nodes',owner,'node_index',rows=4)
+        body.template_list('SHOWER1_PPF_UL_RestoringNodes','',owner,'nodes',owner,'node_index',rows=4)
         row=body.row(align=True)
-        op=row.operator('ppf.restoring_node',text='加点',icon='ADD');op.action='ADD';op.scope=scope
-        op=row.operator('ppf.restoring_node',text='删点',icon='REMOVE');op.action='REMOVE';op.scope=scope
+        op=row.operator('s1_ppf.restoring_node',text='加点',icon='ADD');op.action='ADD';op.scope=scope
+        op=row.operator('s1_ppf.restoring_node',text='删点',icon='REMOVE');op.action='REMOVE';op.scope=scope
         body.prop(owner,'preview_coordinate',text='预览坐标 x')
         try:
             table=editor_table(owner)
@@ -105,8 +105,8 @@ def draw_editor(layout,context,*,stitch=False):
         except OSError:body.label(text='曲线图暂不可用；可继续使用节点和数值预览',icon='ERROR')
         body.label(text='f 是正能量梯度；恢复方向为 -f')
     row=body.row(align=True)
-    row.operator('ppf.restoring_edit_apply',text='应用当前曲线').scope=scope
-    row.operator('ppf.restoring_reset',text='恢复线性常用默认').scope=scope
+    row.operator('s1_ppf.restoring_edit_apply',text='应用当前曲线').scope=scope
+    row.operator('s1_ppf.restoring_reset',text='恢复线性常用默认').scope=scope
     body.label(text='应用后请重新传输、构建与运行',icon='INFO')
     if not advanced:return
     header,preset=body.panel('ppf_restoring_preset_'+('stitch' if stitch else 'bone'),default_closed=True)
@@ -114,10 +114,10 @@ def draw_editor(layout,context,*,stitch=False):
     if preset:
         preset.prop(owner,'preset_name',text='名称');preset.prop(owner,'preset_path',text='文件')
         row=preset.row(align=True)
-        op=row.operator('ppf.restoring_preset',text='载入 / 选择');op.action='LOAD';op.scope=scope
-        op=row.operator('ppf.restoring_preset',text='保存');op.action='SAVE';op.scope=scope
+        op=row.operator('s1_ppf.restoring_preset',text='载入 / 选择');op.action='LOAD';op.scope=scope
+        op=row.operator('s1_ppf.restoring_preset',text='保存');op.action='SAVE';op.scope=scope
         row=preset.row();row.enabled=bool(owner.preset_json)
-        op=row.operator('ppf.restoring_preset',text='应用所选预设到当前通道');op.action='APPLY';op.scope=scope
+        op=row.operator('s1_ppf.restoring_preset',text='应用所选预设到当前通道');op.action='APPLY';op.scope=scope
         preset.label(text='载入只选择；应用才改变当前目标',icon='INFO')
     if not stitch:
         header,chain=body.panel('ppf_restoring_chain_preset',default_closed=True)
@@ -129,12 +129,15 @@ def draw_editor(layout,context,*,stitch=False):
             chain.label(text='未包含通道保留目标设置')
             row=chain.row(align=True)
             row.prop(owner,'bone_chain_scope',text='范围')
-            op=row.operator('ppf.restoring_chain_preset',text='保存');op.action='SAVE'
-            op=row.operator('ppf.restoring_chain_preset',text='载入');op.action='LOAD'
-            op=row.operator('ppf.restoring_chain_preset',text='应用');op.action='APPLY'
+            op=row.operator('s1_ppf.restoring_chain_preset',text='保存');op.action='SAVE'
+            op=row.operator('s1_ppf.restoring_chain_preset',text='载入');op.action='LOAD'
+            op=row.operator('s1_ppf.restoring_chain_preset',text='应用');op.action='APPLY'
             chain.label(text='载入只选择；应用按当前范围重映射到关节 UUID',icon='INFO')
 
 def register():_ppf_i18n.register_class(PPF_UL_RestoringNodes)
 def unregister():
     restoring_curve_preview.clear()
-    bpy.utils.unregister_class(PPF_UL_RestoringNodes)
+    try:
+        bpy.utils.unregister_class(PPF_UL_RestoringNodes)
+    except RuntimeError:
+        pass

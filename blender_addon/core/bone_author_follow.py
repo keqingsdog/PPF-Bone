@@ -19,21 +19,41 @@ _rest_seen = {}
 _author_signatures = {}  # Primitive author inputs, independent of evaluated pose.
 _frame_object_observations = {}
 _motion_dirty_scenes = set()
+_time_driven_cache = {}
 _EPS = 2e-6
+
+
+def _any_window_playing():
+    screen = getattr(bpy.context, 'screen', None)
+    if screen is not None and getattr(screen, 'is_animation_playing', False):
+        return True
+    wm = getattr(bpy.context, 'window_manager', None)
+    if wm is not None:
+        for win in getattr(wm, 'windows', ()):
+            if getattr(getattr(win, 'screen', None), 'is_animation_playing', False):
+                return True
+    return False
 _initialized = False
 _active = False
 _identity_rebuilding = False
 _baseline_generation = 0
 _pose_preview = {}  # Primitive row keys -> frozen local author-offset matrices.
+_preview_cache = {}  # Bounded per-scene interactive preview row cache.
 _edit_metadata = {}  # UUID tuple -> primitive-only binding display metadata.
 _unproven = set()  # Legacy baselines lack an authoritative persisted offset.
 _transfer_deferred = None  # None outside an encoder transaction; bool inside.
-_AUTHOR_RECORD = 'ppf_bone_author_follow_v1'
-_TIMER_KEY = 'ppf_bone_author_follow_initial_snapshot'
+_AUTHOR_RECORD = 's1_bone_author_follow_v1'
+_TIMER_KEY = 's1_bone_author_follow_initial_snapshot'
 
 
 def _close(a, b):
-    return max(abs(float(a[i][j])-float(b[i][j])) for i in range(4) for j in range(4)) <= _EPS
+    for i in range(4):
+        ra = a[i]
+        rb = b[i]
+        if (abs(ra[0] - rb[0]) > _EPS or abs(ra[1] - rb[1]) > _EPS
+                or abs(ra[2] - rb[2]) > _EPS or abs(ra[3] - rb[3]) > _EPS):
+            return False
+    return True
 
 
 def _assigned_close(actual, target):
@@ -52,9 +72,19 @@ def _assigned_close(actual, target):
 
 
 def _finite_invertible(matrix):
-    return (all(math.isfinite(float(v)) for row in matrix for v in row)
-            and math.isfinite(float(matrix.determinant()))
-            and abs(float(matrix.determinant())) > 1e-12)
+    det = matrix.determinant()
+    return math.isfinite(det) and abs(det) > 1e-12
+
+
+def _any_proxy_visible_for_preview(scene):
+    """True when GPU proxy display is enabled or any owned proxy is unhidden."""
+    disp = getattr(scene, 's1_bone_display', None)
+    if disp is not None and bool(getattr(disp, 'enabled', False)) and bool(getattr(disp, 'proxy_enabled', True)):
+        return True
+    for obj in scene.objects:
+        if obj.get('s1_bone_proxy_owned') and not obj.hide_viewport and not obj.hide_get():
+            return True
+    return False
 
 
 def _author_scene(scene):
@@ -79,7 +109,22 @@ def _author_scene(scene):
 def time_driven_bones(arm):
     """Names whose evaluated pose may be driven by animation, including ancestors."""
     from .utils import get_id_fcurves
+    import time as _time
     ad = arm.animation_data
+    action = getattr(ad, 'action', None) if ad else None
+    nla_len = len(ad.nla_tracks) if (ad and ad.use_nla) else 0
+    drv_len = len(ad.drivers) if ad else 0
+    cache_key = (
+        arm.as_pointer(),
+        action.as_pointer() if action else 0,
+        nla_len,
+        drv_len,
+        len(arm.data.bones),
+    )
+    now = _time.monotonic()
+    cached = _time_driven_cache.get(cache_key)
+    if cached is not None and (now - cached[0]) < 0.5:
+        return cached[1]
     curves = list(get_id_fcurves(arm))
     if ad:
         curves.extend(ad.drivers)
@@ -111,7 +156,11 @@ def time_driven_bones(arm):
                     'rotation_axis_angle', 'scale', 'delta_location',
                     'delta_rotation_euler', 'delta_rotation_quaternion',
                     'delta_scale'} for path in paths):
-        return {bone.name for bone in arm.data.bones}
+        result = frozenset(bone.name for bone in arm.data.bones)
+        if len(_time_driven_cache) >= 16:
+            _time_driven_cache.clear()
+        _time_driven_cache[cache_key] = (now, result)
+        return result
     # Prefixes end in a literal separator. Checking each path once preserves
     # Blender's escaped bone-name paths without comparing every bone to every curve.
     direct = set()
@@ -127,10 +176,25 @@ def time_driven_bones(arm):
                     if name is not None:
                         direct.add(name)
     names = set(direct)
-    for bone in arm.data.bones:
-        if any(parent.name in direct for parent in bone.parent_recursive):
-            names.add(bone.name)
-    return names
+    if direct:
+        # Same rule as checking ``parent_recursive`` per bone, walked once
+        # down the hierarchy instead of O(depth) RNA lookups per bone.
+        children = {}
+        for bone in arm.data.bones:
+            if bone.parent is not None:
+                children.setdefault(bone.parent.name, []).append(bone.name)
+        stack = [child for name in direct for child in children.get(name, ())]
+        while stack:
+            name = stack.pop()
+            if name in names:
+                continue
+            names.add(name)
+            stack.extend(children.get(name, ()))
+    result = frozenset(names)
+    if len(_time_driven_cache) >= 16:
+        _time_driven_cache.clear()
+    _time_driven_cache[cache_key] = (now, result)
+    return result
 
 def _author_signature(arm, bone, proxy):
     def matrix(m):
@@ -139,9 +203,11 @@ def _author_signature(arm, bone, proxy):
             tuple(bone.head_local), tuple(bone.tail_local),
             bone.parent.name if bone.parent else None, matrix(proxy.matrix_basis))
 
-def _record_row_signature(scene, key, proxy):
-    arm = next((o for o in scene.objects if o.as_pointer() == key[1]), None)
-    bone = arm.data.bones.get(key[2]) if arm else None
+def _record_row_signature(scene, key, proxy, *, arm=None, bone=None):
+    if arm is None:
+        arm = next((o for o in scene.objects if o.as_pointer() == key[1]), None)
+    if bone is None and arm is not None:
+        bone = arm.data.bones.get(key[2])
     if bone is not None:
         _author_signatures[key] = _author_signature(arm, bone, proxy)
 
@@ -149,6 +215,9 @@ def _record_row_signature(scene, key, proxy):
 def _observe_frame_object_basis(scene, depsgraph=None):
     from ..ui.dynamics.group_ops import cleanup_identity_rebuilding
     if not _active or _identity_rebuilding or cleanup_identity_rebuilding():
+        return
+    from .capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
         return
     for arm in scene.objects:
         if arm.type == 'ARMATURE':
@@ -171,40 +240,51 @@ def _rows(scene, *, validate=True, skip_animated=False, preview_inventory=False)
     from ..models.groups import iterate_active_object_groups, iterate_object_groups
     from collections import Counter, defaultdict
     uuid_counts = {}
+    single_scene = len(bpy.data.scenes) == 1
+    if preview_inventory and not single_scene:
+        scene_users = Counter(obj.as_pointer() for sc in bpy.data.scenes for obj in sc.objects)
+    else:
+        scene_users = None
     if validate and preview_inventory:
         groups = {}
         for group in iterate_object_groups(scene):
             groups.setdefault(group.uuid, group)
-        scene_users = Counter(obj.as_pointer() for sc in bpy.data.scenes for obj in sc.objects)
         arms_by_uuid = defaultdict(list)
         for obj in bpy.data.objects:
             if obj.type == 'ARMATURE':
-                arms_by_uuid[obj.ppf_armature_uuid].append(obj)
+                arms_by_uuid[obj.s1_armature_uuid].append(obj)
     if validate:
         for group in iterate_active_object_groups(scene):
             uuid_counts[group.uuid] = uuid_counts.get(group.uuid, 0) + 1
+    scene_objs_by_name = {o.name: o for o in scene.objects}
     for arm in scene.objects:
         if arm.type != 'ARMATURE' or arm.mode == 'EDIT':
             continue
         driven = time_driven_bones(arm) if skip_animated else ()
         if validate and preview_inventory:
             proxy_refs = Counter(proxy.as_pointer() for bone in arm.data.bones
-                                 if (proxy := bone.ppf_bone_physics.proxy) is not None)
+                                 if (proxy := bone.s1_bone_physics.proxy) is not None)
+        arm_mw = arm.matrix_world
+        arm_mw_copy = arm_mw.copy()
+        arm_ptr = arm.as_pointer()
+        scene_ptr = scene.as_pointer()
+        arm_uuid = arm.s1_armature_uuid
+        pose_bones = arm.pose.bones
         for bone in arm.data.bones:
-            settings = bone.ppf_bone_physics
+            settings = bone.s1_bone_physics
             proxy = settings.proxy
             if bone.name in driven:
                 if proxy is None:
                     continue
-                key = (scene.as_pointer(), arm.as_pointer(), bone.name, proxy.as_pointer())
+                key = (scene_ptr, arm_ptr, bone.name, proxy.as_pointer())
                 previous_signature = _author_signatures.get(key)
                 if previous_signature is None or not _authored_signature_changed(scene, arm, previous_signature, _author_signature(arm, bone, proxy)):
                     continue
-            if (proxy is not None and scene.objects.get(proxy.name) == proxy
-                    and proxy.get('ppf_armature_uuid') == arm.ppf_armature_uuid
-                    and proxy.get('ppf_bone_uuid') == settings.bone_uuid
-                    and proxy.get('_solver_uuid') == settings.body_uuid):
-                _edit_metadata[(arm.ppf_armature_uuid, settings.bone_uuid, settings.body_uuid)] = {
+            if (proxy is not None and scene_objs_by_name.get(proxy.name) == proxy
+                    and proxy.get('s1_armature_uuid') == arm_uuid
+                    and proxy.get('s1_bone_uuid') == settings.bone_uuid
+                    and proxy.get('_s1_solver_uuid') == settings.body_uuid):
+                _edit_metadata[(arm_uuid, settings.bone_uuid, settings.body_uuid)] = {
                     'bone_name': bone.name,
                     'display': {'enabled': bool(settings.enabled), 'physical_model': settings.physical_model,
                                 'bone_uuid': settings.bone_uuid, 'body_uuid': settings.body_uuid,
@@ -213,12 +293,15 @@ def _rows(scene, *, validate=True, skip_animated=False, preview_inventory=False)
                                 'preview_color': tuple(settings.preview_color)}}
             if not settings.enabled or proxy is None or proxy.mode == 'EDIT':
                 continue
-            if (scene.objects.get(proxy.name) != proxy or
-                    (scene_users[proxy.as_pointer()] if validate and preview_inventory else len(proxy.users_scene)) != 1):
+            if scene_objs_by_name.get(proxy.name) != proxy:
+                continue
+            if not single_scene and (scene_users[proxy.as_pointer()] if scene_users is not None else len(proxy.users_scene)) != 1:
                 continue
             try:
                 if validate:
                     if preview_inventory:
+                        if scene_users is None:
+                            scene_users = Counter(obj.as_pointer() for sc in bpy.data.scenes for obj in sc.objects)
                         group = _owned_bone_material(scene, arm, bone, groups=groups,
                                                      data_owner_counts=data_owners, scene_user_counts=scene_users,
                                                      proxy_counts=proxy_refs, arms_by_uuid=arms_by_uuid)
@@ -227,18 +310,17 @@ def _rows(scene, *, validate=True, skip_animated=False, preview_inventory=False)
                         group = owned_bone_material(scene, arm, bone)
                     if group is None or uuid_counts.get(group.uuid) != 1:
                         continue
-                pose = arm.pose.bones.get(bone.name)
+                pose = pose_bones.get(bone.name)
                 if pose is None:
                     continue
-                bone_world = arm.matrix_world @ pose.matrix
+                bone_world = arm_mw @ pose.matrix
                 proxy_world = proxy.matrix_world.copy()
                 if not (_finite_invertible(bone_world) and _finite_invertible(proxy_world)):
                     continue
             except (AttributeError, RuntimeError, TypeError, ValueError):
                 continue
-            key = (scene.as_pointer(), arm.as_pointer(), bone.name, proxy.as_pointer())
-            rest = (arm.matrix_world.copy(), arm.matrix_world @ bone.head_local,
-                    arm.matrix_world @ bone.tail_local)
+            key = (scene_ptr, arm_ptr, bone.name, proxy.as_pointer())
+            rest = (arm_mw_copy, arm_mw @ bone.head_local, arm_mw @ bone.tail_local)
             yield key, settings, proxy, bone_world, proxy_world, rest
 
 
@@ -262,7 +344,7 @@ def _save_author_record(settings, proxy, bone_world, proxy_world, rest, bone_nam
         return [float(v) for row in matrix for v in row]
     value = json.dumps({
         'bone_name': bone_name, 'display': {'enabled': bool(settings.enabled), 'physical_model': settings.physical_model, 'bone_uuid': settings.bone_uuid, 'body_uuid': settings.body_uuid, 'group_uuid': settings.group_uuid, 'preview_color_custom': bool(settings.preview_color_custom), 'preview_color': list(settings.preview_color)},
-        'version': 1, 'armature_uuid': proxy.get('ppf_armature_uuid', ''),
+        'version': 1, 'armature_uuid': proxy.get('s1_armature_uuid', ''),
         'bone_uuid': settings.bone_uuid, 'body_uuid': settings.body_uuid,
         'bone_world': rows(bone_world), 'proxy_world': rows(proxy_world),
         'offset': rows(bone_world.inverted() @ proxy_world if offset is None else offset),
@@ -274,7 +356,7 @@ def _save_author_record(settings, proxy, bone_world, proxy_world, rest, bone_nam
 
 def _load_author_record(settings, proxy):
     try:
-        return _decode_author_record(proxy.get(_AUTHOR_RECORD, ''), proxy.get('ppf_armature_uuid'),
+        return _decode_author_record(proxy.get(_AUTHOR_RECORD, ''), proxy.get('s1_armature_uuid'),
                                      settings.bone_uuid, settings.body_uuid)
     except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
         return None
@@ -314,7 +396,7 @@ def _cached_display_offset(raw, armature_uuid, bone_uuid, body_uuid):
 
 
 def display_author_offset(settings, proxy, raw):
-    armature_uuid = proxy.get('ppf_armature_uuid')
+    armature_uuid = proxy.get('s1_armature_uuid')
     if isinstance(raw, str) and len(raw) <= 8192 and isinstance(armature_uuid, str):
         from mathutils import Matrix
         offset = _cached_display_offset(raw, armature_uuid, settings.bone_uuid, settings.body_uuid)
@@ -336,7 +418,7 @@ def read_author_offset(scene, arm, bone, *, owner_snapshot=None):
     try:
         from ..models.bone_bindings import validate_proxy_owner
         validate_proxy_owner(arm, bone, **(owner_snapshot or {}))
-        settings = bone.ppf_bone_physics
+        settings = bone.s1_bone_physics
         proxy = settings.proxy
         if proxy is None or scene.objects.get(proxy.name) != proxy:
             return None, 'unavailable'
@@ -371,7 +453,7 @@ def read_author_reference_length(scene, arm, bone):
     try:
         from ..models.bone_bindings import validate_proxy_owner
         validate_proxy_owner(arm, bone)
-        settings = bone.ppf_bone_physics
+        settings = bone.s1_bone_physics
         proxy = settings.proxy
         if proxy is None or scene.objects.get(proxy.name) != proxy:
             return None, 'unavailable'
@@ -425,9 +507,11 @@ def _snapshot_all():
     if layer is not None:
         layer.update()
     staged_seen, staged_rest, staged_unproven = {}, {}, set()
+    staged_signatures = {}
     for scene in scenes:
+        arms_by_ptr = {o.as_pointer(): o for o in scene.objects if o.type == 'ARMATURE'}
         try:
-            for key, settings, proxy, bone_world, proxy_world, rest in _rows(scene):
+            for key, settings, proxy, bone_world, proxy_world, rest in _rows(scene, preview_inventory=True):
                 durable = _load_author_record(settings, proxy)
                 if key in _seen and key not in _unproven:
                     staged_seen[key], staged_rest[key] = _seen[key], _rest_seen[key]
@@ -442,16 +526,21 @@ def _snapshot_all():
                     staged_seen[key] = (bone_world.copy(), proxy_world.copy(), bone_world.inverted() @ proxy_world)
                     staged_rest[key] = rest
                     staged_unproven.add(key)
+                # Record the author signature in this same pass; the previous
+                # second validate=False enumeration over every bone/proxy is
+                # avoided. Rows failing validation simply keep no signature,
+                # which the admission gate treats conservatively as changed.
+                arm = arms_by_ptr.get(key[1])
+                bone = arm.data.bones.get(key[2]) if arm is not None else None
+                if bone is not None:
+                    staged_signatures[key] = _author_signature(arm, bone, proxy)
         except (AttributeError, RuntimeError, TypeError, ValueError):
             continue
     _seen.clear(); _seen.update(staged_seen)
     _rest_seen.clear(); _rest_seen.update(staged_rest)
     _unproven.clear(); _unproven.update(staged_unproven)
-    _author_signatures.clear()
-    for scene in scenes:
-        for key, _settings, proxy, *_ in _rows(scene, validate=False):
-            _record_row_signature(scene, key, proxy)
-    _pose_preview.clear()
+    _author_signatures.clear(); _author_signatures.update(staged_signatures)
+    _pose_preview.clear(); _preview_cache.clear()
     _motion_dirty_scenes.clear()
     _motion_dirty_scenes.update(scene.session_uid for scene in scenes)
     _initialized = True
@@ -478,6 +567,9 @@ def _initialize_baseline(generation=None):
     if not _active or generation is not None and generation != _baseline_generation:
         return None
     try:
+        from .capture_origin import is_timeline_batch_active
+        if is_timeline_batch_active():
+            return .1
         _snapshot_all()
         _seed_current_frame_observations()
     except (AttributeError, RuntimeError, TypeError):
@@ -502,28 +594,56 @@ def _cancel_initial_snapshot():
 
 @persistent
 def _mark_author_motion(scene, depsgraph):
-    if not _initialized or _identity_rebuilding:
+    if not _initialized or _identity_rebuilding or _any_window_playing():
         return
+    from .capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
+        return
+    # While an interactive viewport transform (Pose R/G/S) is modal the
+    # depsgraph still fires for the dragged bones. This callback only records
+    # the in-memory dirty marker; it never touches proxy matrices or data.
+    # The marker is deliberately retained through the modal so the first
+    # settled tick after confirm/cancel performs exactly one follow sync.
     for update in depsgraph.updates:
+        # Cheap reject before touching .original / object mode on unrelated updates.
+        if not (update.is_updated_geometry or update.is_updated_transform):
+            continue
+        if not isinstance(update.id, (bpy.types.Object, bpy.types.Armature)):
+            continue
         item = update.id.original
         if (isinstance(item, bpy.types.Object) and item.mode == 'EDIT'
-                and item.get('ppf_bone_proxy_visibility_editing')):
+                and item.get('s1_bone_proxy_visibility_editing')):
             continue
         if (isinstance(item, bpy.types.Armature) and update.is_updated_geometry) or (
             isinstance(item, bpy.types.Object)
             and (update.is_updated_transform or update.is_updated_geometry)
-            and (item.type == 'ARMATURE' or item.get('ppf_bone_proxy_owned'))
+            and (item.type == 'ARMATURE' or item.get('s1_bone_proxy_owned'))
         ):
             _motion_dirty_scenes.add(scene.session_uid)
+            if not _transform_active(scene):
+                try:
+                    from . import facade
+                    facade._wake_engine()
+                except Exception:
+                    pass
             return
 
 
 def has_pending():
     """Read-only poll for modal work; no object or PropertyGroup writes."""
-    if not _initialized or _identity_rebuilding:
+    from . import encode_progress
+    if not _initialized or _identity_rebuilding or encode_progress.is_active() or _any_window_playing():
+        return False
+    from .capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
         return False
     scene = bpy.context.scene
     if scene is None:
+        return False
+    # Confirm-only policy: never drive live proxy transforms during an
+    # interactive viewport transform (Pose R/G/S drag). Keep the motion dirty
+    # flag so the next timer tick after confirm/cancel syncs once.
+    if _transform_active(scene):
         return False
     if any(key[0] == scene.as_pointer() for key in _pose_preview):
         return True
@@ -533,22 +653,55 @@ def has_pending():
         try:
             if not _author_scene(scene):
                 continue
-            changed = set()
+            changed = []
             # Poll only motion. Ownership/material admission remains mandatory
             # in _sync before any preview, author matrix or mesh is written.
-            for key, _settings, _proxy, bone_world, proxy_world, _rest in _rows(scene, validate=False, skip_animated=True):
+            for key, _settings, _proxy, bone_world, proxy_world, _rest in _rows(scene, validate=False, skip_animated=True, preview_inventory=True):
                 previous = _seen.get(key)
                 if previous is None or not _close(bone_world, previous[0]) or not _close(proxy_world, previous[1]):
-                    changed.add(key)
+                    changed.append((key, _settings, _proxy))
                     continue
                 old_rest = _rest_seen.get(key)
                 if old_rest is not None and abs(_reference_length(_rest) / _reference_length(old_rest) - 1.) > _EPS:
-                    changed.add(key)
-            # A changed row is work only if ownership and the enabled group
-            # still admit it. Rebindings/disabled groups cannot keep a modal
-            # alive or authorize writes. The idle path never enters this scan.
-            if changed and any(row[0] in changed for row in _rows(scene, skip_animated=True)):
-                return True
+                    changed.append((key, _settings, _proxy))
+            if changed:
+                # Validate only changed rows instead of re-validating every unchanged bone.
+                from ..models.bone_bindings import armature_data_owner_counts
+                from ..ops.bone_proxy import _owned_bone_material
+                from ..models.groups import iterate_active_object_groups, iterate_object_groups
+                from collections import Counter, defaultdict
+                data_owners = armature_data_owner_counts()
+                scene_users = Counter(obj.as_pointer() for sc in bpy.data.scenes for obj in sc.objects)
+                groups = {}
+                for g in iterate_object_groups(scene):
+                    groups.setdefault(g.uuid, g)
+                uuid_counts = Counter(g.uuid for g in iterate_active_object_groups(scene))
+                arms_by_ptr = {o.as_pointer(): o for o in scene.objects if o.type == 'ARMATURE'}
+                arms_by_uuid = defaultdict(list)
+                for obj in bpy.data.objects:
+                    if obj.type == 'ARMATURE':
+                        arms_by_uuid[obj.s1_armature_uuid].append(obj)
+                proxy_refs_by_arm = {}
+                for key, _s, _p in changed:
+                    arm = arms_by_ptr.get(key[1])
+                    if arm is None:
+                        continue
+                    bone = arm.data.bones.get(key[2])
+                    if bone is None:
+                        continue
+                    prefs = proxy_refs_by_arm.get(key[1])
+                    if prefs is None:
+                        prefs = Counter(pr.as_pointer() for b in arm.data.bones if (pr := b.s1_bone_physics.proxy) is not None)
+                        proxy_refs_by_arm[key[1]] = prefs
+                    try:
+                        grp = _owned_bone_material(
+                            scene, arm, bone, groups=groups, data_owner_counts=data_owners,
+                            scene_user_counts=scene_users, proxy_counts=prefs, arms_by_uuid=arms_by_uuid,
+                        )
+                        if grp is not None and uuid_counts.get(grp.uuid) == 1:
+                            return True
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        continue
             _motion_dirty_scenes.discard(scene.session_uid)
         except (AttributeError, RuntimeError, TypeError, ValueError):
             continue
@@ -590,10 +743,13 @@ def _rigid_scale(matrix):
 
 
 def _rigid_frame(matrix):
+    # Match models.bone_bindings.rigid_matrix (1e-5): Blender evaluates deep
+    # pose chains (10-16 MMD bones) in float32, accumulating ~1e-6..3e-6
+    # orthogonality drift even when every bone has exact unit scale (1,1,1).
     columns = [matrix.to_3x3().col[i] for i in range(3)]
     return (_finite_invertible(matrix)
-            and abs(matrix.to_3x3().determinant()-1.) <= 1e-6
-            and all(abs(columns[i].dot(columns[j])-(1. if i == j else 0.)) <= 1e-6
+            and abs(matrix.to_3x3().determinant()-1.) <= 1e-5
+            and all(abs(columns[i].dot(columns[j])-(1. if i == j else 0.)) <= 1e-5
                     for i in range(3) for j in range(i+1)))
 
 
@@ -613,15 +769,20 @@ def _restore_representation(proxy, state):
 
 
 def _assign_follow_targets(context, entries, message):
-    """Assign all targets; retry a rigid managed proxy using quaternion channels."""
+    """Assign all targets; retry a rigid managed proxy using quaternion channels.
+
+    Reading ``proxy.matrix_world`` back is synchronous for ordinary unparented
+    or container-parented proxies, so no view-layer dependency-graph update is
+    needed to verify the assignment.  On a large MMD rig a forced
+    ``view_layer.update()`` alone costs ~0.83 s; the 420 assignments take ~2 ms.
+    """
     for proxy, target in entries:
         proxy.matrix_world = target
-    context.view_layer.update()
     for proxy, target in entries:
         if _assigned_close(proxy.matrix_world, target):
             continue
-        eligible = (proxy.get('ppf_armature_uuid') and proxy.get('ppf_bone_uuid')
-                    and proxy.get('_solver_uuid') and not proxy.library and not proxy.override_library
+        eligible = (proxy.get('s1_armature_uuid') and proxy.get('s1_bone_uuid')
+                    and proxy.get('_s1_solver_uuid') and not proxy.library and not proxy.override_library
                     and not proxy.animation_data and not proxy.constraints
                     and all(abs(float(v)) < 1e-12 for v in proxy.delta_location)
                     and all(abs(float(v)) < 1e-12 for v in proxy.delta_rotation_euler)
@@ -633,7 +794,6 @@ def _assign_follow_targets(context, entries, message):
             raise ValueError(message)
         proxy.rotation_mode = 'QUATERNION'
         proxy.matrix_world = target
-        context.view_layer.update()
         if not _assigned_close(proxy.matrix_world, target):
             raise ValueError(message)
     if any(not _assigned_close(proxy.matrix_world, target) for proxy, target in entries):
@@ -643,34 +803,82 @@ def _assign_follow_targets(context, entries, message):
 def _preview_pose(context):
     """Derived display only: freeze author offsets and never bake preview mesh."""
     scene = context.scene
-    pose_arms = {obj.as_pointer() for obj in scene.objects
-                 if obj.type == 'ARMATURE' and obj.mode == 'POSE'}
-    rows = list(_rows(scene, preview_inventory=True))  # One shared, fresh proof per tick.
-    valid = {key for key, *_rest in rows}
-    for key in list(_pose_preview):
-        if key[0] == scene.as_pointer() and key not in valid:
-            _pose_preview.pop(key, None)
+    # A modal transform owns the pose until confirm/cancel. Even if this preview
+    # is re-entered during the modal, it must never write a proxy matrix: the
+    # one-shot post-confirm follow sync is the only proxy-writing path in that
+    # window. The retained dirty marker is enough for that later sync.
+    if _transform_active(scene):
+        return 0
+    if not _any_proxy_visible_for_preview(scene):
+        return 0
+    arms_now = tuple((obj.as_pointer(), obj.data.as_pointer(), len(obj.data.bones),
+                      obj.s1_armature_uuid, obj.mode)
+                     for obj in scene.objects if obj.type == 'ARMATURE')
+    pose_arms = {row[0] for row in arms_now if row[4] == 'POSE'}
+    if not pose_arms:
+        return 0
+    scene_ptr = scene.as_pointer()
+    stamp = (scene.session_uid, len(scene.objects), arms_now)
+    cached = _preview_cache.get(scene_ptr)
+    if cached is None or cached[0] != stamp:
+        bars = {obj.as_pointer(): obj for obj in scene.objects
+                if obj.type == 'ARMATURE' and obj.as_pointer() in pose_arms}
+        # Build the motion inventory once per interactive transform.  Reading
+        # all proxy/ownership properties on every 30 Hz tick was ~29 ms even
+        # when the pose did not change.
+        rows = list(_rows(scene, validate=False, preview_inventory=True))
+        valid = {key for key, *_rest in rows}
+        for key in list(_pose_preview):
+            if key[0] == scene_ptr and key not in valid:
+                _pose_preview.pop(key, None)
+        entries = []
+        for key, _settings, proxy, _bone_world, _proxy_world, _rest in rows:
+            if key[1] not in pose_arms or proxy.animation_data or proxy.constraints:
+                continue
+            previous = _seen.get(key)
+            arm = bars.get(key[1])
+            if previous is None or arm is None:
+                continue
+            pose_bone = arm.pose.bones.get(key[2])
+            if pose_bone is None:
+                continue
+            entries.append([key, arm, pose_bone, proxy, previous[0], previous[2], None])
+        _preview_cache.clear()
+        _preview_cache[scene_ptr] = (stamp, entries)
+        cached = _preview_cache[scene_ptr]
+    entries = cached[1]
     changes = []
-    for key, _settings, proxy, bone_world, proxy_world, _rest in rows:
-        if key[1] not in pose_arms or proxy.animation_data or proxy.constraints:
+    for entry in entries:
+        key, arm, pose_bone, proxy, previous_bone, previous_offset, last_bone = entry
+        bone_world = arm.matrix_world @ pose_bone.matrix
+        if last_bone is not None and _close(bone_world, last_bone):
             continue
-        previous = _seen.get(key)
-        if previous is None:
-            continue  # No proven author offset: never infer one from a preview.
-        offset = _pose_preview.setdefault(key, previous[2].copy())
+        offset = _pose_preview.get(key)
+        if offset is None and _close(bone_world, previous_bone):
+            entry[6] = bone_world
+            continue
+        if offset is None:
+            offset = previous_offset.copy()
+            _pose_preview[key] = offset
         target = bone_world @ offset
         if _rigid_scale(target) is None:
-            continue  # True shear/reflection is not repaired or baked.
-        if not _close(proxy_world, target):
-            changes.append((proxy, _representation_snapshot(proxy), target))
+            entry[6] = bone_world
+            continue
+        if not _close(proxy.matrix_world, target):
+            changes.append((proxy, _representation_snapshot(proxy), target, entry, bone_world))
+            continue
+        entry[6] = bone_world
+    if not changes:
+        return 0
     try:
-        _assign_follow_targets(context, [(proxy, target) for proxy, _old, target in changes],
+        _assign_follow_targets(context, [(proxy, target) for proxy, _old, target, _entry, _bw in changes],
                                'Bone proxy pose preview cannot represent its rigid author frame')
     except Exception:
-        for proxy, old, _target in changes:
+        for proxy, old, _target, _entry, _bw in changes:
             _restore_representation(proxy, old)
-        context.view_layer.update()
         raise
+    for _proxy, _old, _target, entry, bone_world in changes:
+        entry[6] = bone_world
     return len(changes)
 
 
@@ -710,13 +918,11 @@ def _sync_steps(context, *, transfer=False, scan_scale_frames=True):
     if _transform_active(context.scene):
         if transfer:
             raise ValueError('Finish or cancel the active transform before Transfer')
-        if (_initialized and getattr(context, 'mode', '') == 'POSE'
-                and _author_scene(context.scene)):
-            from .bone_geometry_edit import active
-            if not active():
-                context.view_layer.update()
-                return _preview_pose(context)
+        # Confirm-only: do not run _preview_pose during the modal transform.
         return 0
+    # Interactive preview is over; its short-lived wrapper cache must not
+    # survive an authoring edit, proxy toggle or undo.
+    _preview_cache.pop(context.scene.as_pointer(), None)
     # An armature property can change before its parented proxy's world matrix
     # is evaluated. Reading both without this flush invents a local offset.
     context.view_layer.update()
@@ -740,7 +946,8 @@ def _sync_steps(context, *, transfer=False, scan_scale_frames=True):
     if active():
         return 0
     from .facade import communicator
-    rows = list(_rows(scene, skip_animated=not transfer))
+    rows = list(_rows(scene, skip_animated=not transfer, preview_inventory=True))
+    arms_by_ptr = {o.as_pointer(): o for o in scene.objects if o.type == 'ARMATURE'}
     valid = {key for key, *_rest in rows}
     for key in list(_pose_preview):
         if key[0] == scene.as_pointer() and key not in valid:
@@ -795,7 +1002,7 @@ def _sync_steps(context, *, transfer=False, scan_scale_frames=True):
         if split is not None and bone_rigid and not _rigid_frame(target):
             if (proxy.library or proxy.override_library or proxy.parent is None
                     or not (proxy.parent.type == 'ARMATURE'
-                            or proxy.parent.get('ppf_bone_proxy_object_container') == proxy.get('ppf_armature_uuid')) or proxy.animation_data
+                            or proxy.parent.get('s1_bone_proxy_object_container') == proxy.get('s1_armature_uuid')) or proxy.animation_data
                     or proxy.constraints or proxy.modifiers or proxy.data.shape_keys):
                 if transfer:
                     return 0
@@ -820,7 +1027,7 @@ def _sync_steps(context, *, transfer=False, scan_scale_frames=True):
             offset = exact_offsets.get(key, bone_world.inverted() @ proxy_world)
             _seen[key] = (bone_world.copy(), proxy_world.copy(), offset)
             _rest_seen[key] = rest
-            _record_row_signature(scene, key, _proxy)
+            _record_row_signature(scene, key, _proxy, arm=arms_by_ptr.get(key[1]))
             _pose_preview.pop(key, None)
             if key not in _unproven:
                 _save_author_record(_settings, _proxy, bone_world, proxy_world, rest, key[2], offset=offset)
@@ -871,7 +1078,7 @@ def _sync_steps(context, *, transfer=False, scan_scale_frames=True):
         offset = exact_offsets.get(key, bone_world.inverted() @ actual)
         _seen[key] = (bone_world.copy(), actual, offset)
         _rest_seen[key] = rest
-        _record_row_signature(scene, key, proxy)
+        _record_row_signature(scene, key, proxy, arm=arms_by_ptr.get(key[1]))
         _pose_preview.pop(key, None)
         if key not in _unproven:
             _save_author_record(_settings, proxy, bone_world, actual, rest, key[2], offset=offset)
@@ -900,11 +1107,11 @@ def flush_author_before_update(context):
         # Current geometry cannot prove the historic dimensions of a legacy
         # proxy after a rest edit. Only durable authority permits this seed.
         if any(_load_author_record(settings, proxy) is None
-               for _key, settings, proxy, *_rest in _rows(scene)):
+               for _key, settings, proxy, *_rest in _rows(scene, preview_inventory=True)):
             raise ValueError('Author follow baseline unavailable; cannot safely update pending edits')
         _snapshot_all()
     changed = _sync(context)
-    for key, _settings, _proxy, _bone_world, _proxy_world, rest in _rows(scene):
+    for key, _settings, _proxy, _bone_world, _proxy_world, rest in _rows(scene, preview_inventory=True):
         previous = _rest_seen.get(key)
         if previous is None:
             raise ValueError('Author follow baseline unavailable; Update left the proxy unchanged')
@@ -918,6 +1125,12 @@ def flush_author_before_update(context):
 def apply_pending(context):
     """Apply from the FramePump modal TIMER, preserving authored world geometry."""
     if context is None or context.window is None:
+        return 0
+    # Confirm-only policy: while a viewport transform (Pose R/G/S) is modal the
+    # pump must not drive proxies. has_pending() and _sync_steps() check this
+    # too; this is the same barrier at the timer entry so a future caller cannot
+    # bypass it. The retained dirty marker lets the next settled tick sync once.
+    if _transform_active(context.scene):
         return 0
     if not has_pending():
         return 0
@@ -939,7 +1152,7 @@ def transfer_author_transaction(context):
     global _initialized, _transfer_deferred
     if _transfer_deferred is not None:
         raise RuntimeError('Nested author transfer transaction is unsupported')
-    rows = list(_rows(context.scene, validate=False))
+    rows = list(_rows(context.scene, validate=False, preview_inventory=True))
     saved = []
     meshes = {}
     # The cleanup scope starts before the first fake-user write.  If even a
@@ -984,7 +1197,7 @@ def transfer_author_transaction(context):
             context.view_layer.update()
             _seen.clear(); _seen.update(states[0])
             _rest_seen.clear(); _rest_seen.update(states[1])
-            _pose_preview.clear(); _pose_preview.update(states[2])
+            _pose_preview.clear(); _preview_cache.clear(); _pose_preview.update(states[2])
             _unproven.clear(); _unproven.update(states[3])
             _initialized = states[4]
             _author_signatures.clear(); _author_signatures.update(states[5])
@@ -1038,7 +1251,7 @@ def snapshot_preset_baselines(scene,arm,bones):
     prefixes={(scene.as_pointer(),arm.as_pointer(),bone.name) for bone in bones}
     records=[]
     for bone in bones:
-        proxy=bone.ppf_bone_physics.proxy
+        proxy=bone.s1_bone_physics.proxy
         if proxy is not None:
             records.append((proxy,_AUTHOR_RECORD in proxy,_copy_preset_record(proxy.get(_AUTHOR_RECORD))))
     caches=tuple({key:value for key,value in cache.items() if key[:3] in prefixes}
@@ -1062,7 +1275,7 @@ def restore_preset_baselines(snapshot):
 
 def baseline_proxy(scene, arm, bone):
     """Refresh the stored pose/offset after explicit Add / Update authoring."""
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     proxy = settings.proxy
     if proxy is None:
         return
@@ -1077,7 +1290,7 @@ def baseline_proxy(scene, arm, bone):
         _seen[key] = (bone_world.copy(), proxy_world.copy(), bone_world.inverted() @ proxy_world)
         _rest_seen[key] = (arm.matrix_world.copy(), arm.matrix_world @ bone.head_local,
                            arm.matrix_world @ bone.tail_local)
-        _record_row_signature(scene, key, proxy)
+        _record_row_signature(scene, key, proxy, arm=arm, bone=bone)
         _unproven.discard(key)
         _save_author_record(settings, proxy, bone_world, proxy_world, _rest_seen[key], bone.name)
 
@@ -1108,7 +1321,7 @@ def _author_before_identity_rebuild(*_args):
     _unproven.clear()
     _rest_seen.clear()
     _author_signatures.clear()
-    _pose_preview.clear()
+    _pose_preview.clear(); _preview_cache.clear()
 
 
 def _reset_baseline(*, defer=False):
@@ -1121,7 +1334,7 @@ def _reset_baseline(*, defer=False):
     _seen.clear()
     _unproven.clear()
     _rest_seen.clear()
-    _pose_preview.clear()
+    _pose_preview.clear(); _preview_cache.clear()
     if defer:
         _schedule_initial_snapshot()
         return
@@ -1145,7 +1358,8 @@ def register():
     _motion_dirty_scenes.clear()
     _unproven.clear()
     _rest_seen.clear()
-    _pose_preview.clear()
+    _pose_preview.clear(); _preview_cache.clear()
+    from .handler_utils import register_handler
     for collection, fn in ((bpy.app.handlers.load_post, _reset_after_load),
                            (bpy.app.handlers.depsgraph_update_post, _mark_author_motion),
                            (bpy.app.handlers.frame_change_post, _observe_frame_object_basis),
@@ -1153,15 +1367,13 @@ def register():
                            (bpy.app.handlers.redo_pre, _author_before_identity_rebuild),
                            (bpy.app.handlers.undo_post, _reset_after_undo),
                            (bpy.app.handlers.redo_post, _reset_after_undo)):
-        for old in list(collection):
-            if old.__name__ == fn.__name__:
-                collection.remove(old)
-        collection.append(fn)
+        register_handler(collection, fn)
     _schedule_initial_snapshot()
 
 
 def unregister():
     global _active, _initialized
+    from .handler_utils import unregister_handler
     _active = False
     _initialized = False
     _cancel_initial_snapshot()
@@ -1169,17 +1381,16 @@ def unregister():
                        bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.undo_pre,
                        bpy.app.handlers.redo_pre, bpy.app.handlers.undo_post,
                        bpy.app.handlers.redo_post):
-        for fn in list(collection):
-            if fn.__name__ in ('_reset_after_load', '_reset_after_undo', '_author_before_identity_rebuild',
-                               '_observe_frame_object_basis', '_mark_author_motion'):
-                collection.remove(fn)
+        for name in ('_reset_after_load', '_reset_after_undo', '_author_before_identity_rebuild',
+                     '_observe_frame_object_basis', '_mark_author_motion'):
+            unregister_handler(collection, name)
     _seen.clear()
     _unproven.clear()
     _rest_seen.clear()
     _author_signatures.clear()
     _frame_object_observations.clear()
     _motion_dirty_scenes.clear()
-    _pose_preview.clear()
+    _pose_preview.clear(); _preview_cache.clear()
 
 
 

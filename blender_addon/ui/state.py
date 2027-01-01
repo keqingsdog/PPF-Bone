@@ -26,6 +26,7 @@ from ..i18n import pgettext_iface as iface_, pgettext_tip as tip_  # pyright: ig
 
 from ..models.defaults import DEFAULT_MCP_PORT, DEFAULT_RELOAD_PORT, DEFAULT_SERVER_PORT
 from ..models.enum_props import EnumProperty, dynamic_enum_items
+from .escape_settings import EscapePair
 # `decode_vertex_group_identifier`, `assign_display_indices`,
 # `find_available_group_slot` are imported here because ui.dynamics
 # submodules import them via ``from ..state import ...``.
@@ -60,7 +61,18 @@ from .state_types import (
     VelocityKeyframe,
     CollisionWindowEntry,
 )
+from ..models.fluid_sim import FluidEmitterItem, FluidSimItem
 from .object_group import ObjectGroup
+
+
+def _on_fluid_overlay_changed(self, context):
+    from ..core.utils import redraw_all_areas
+    try:
+        from .dynamics import fluid_view_overlay
+        fluid_view_overlay.invalidate_fluid_overlay()
+    except Exception:
+        pass
+    redraw_all_areas(context)
 
 
 def _sync_scene_timeline_to_sim(self, context):
@@ -523,6 +535,30 @@ class SSHState(PropertyGroup):
     )  # pyright: ignore
 
 
+# Reuse the same primitive enum rows only within one UI draw or poll. The
+# normal dynamic-enum retention cell still owns the returned strings for RNA.
+# No scene/object wrapper or inventory result survives the callback scope.
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_snap_items_scope_state = ContextVar("s1_snap_items_scope", default=None)
+
+
+@contextmanager
+def snap_items_scope(context):
+    scene = getattr(context, "scene", None)
+    key = scene.as_pointer() if scene is not None else None
+    prior = _snap_items_scope_state.get()
+    if prior is not None and prior[0] == key:
+        yield
+        return
+    token = _snap_items_scope_state.set([key, None])
+    try:
+        yield
+    finally:
+        _snap_items_scope_state.reset(token)
+
+
 @dynamic_enum_items
 def get_snap_objects(self=None, context=None):
     """Get all objects supported by the snap tool.
@@ -534,6 +570,11 @@ def get_snap_objects(self=None, context=None):
     """
     from ..core.uuid_registry import get_object_uuid
 
+    scope = _snap_items_scope_state.get()
+    scene = getattr(context, "scene", None)
+    key = scene.as_pointer() if scene is not None else None
+    if scope is not None and scope[0] == key and scope[1] is not None:
+        return scope[1]
     items = [("NONE", iface_("None"), tip_("No object selected"))]
     rod_curve_uuids = set()
     if context is not None:
@@ -551,6 +592,8 @@ def get_snap_objects(self=None, context=None):
             items.append((uid, obj.name, tip_("Mesh object: {name}").format(name=obj.name)))
         elif obj.type == "CURVE" and uid in rod_curve_uuids:
             items.append((uid, obj.name, tip_("Curve object: {name}").format(name=obj.name)))
+    if scope is not None and scope[0] == key:
+        scope[1] = items
     return items
 
 
@@ -600,6 +643,12 @@ def _on_hide_overlay_colors_changed(self, context):
     from .dynamics.overlay import apply_object_overlays
 
     apply_object_overlays()
+
+
+def _collision_groups_scope_changed(self, context):
+    from ..models import bone_collision
+
+    bone_collision.collision_settings_changed(self, context)
 
 
 class State(PropertyGroup):
@@ -1097,6 +1146,38 @@ class State(PropertyGroup):
         description="Disable mesh contact detection; analytic walls remain active",
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
+    allow_local_penetration: BoolProperty(  # pyright: ignore
+        name="允许穿透",
+        default=False,
+        description=("全场景自动处理卡住的接触，分离后恢复碰撞。可能留下穿插。"
+                     "更改后请重新传输并从头运行，不支持续算"),
+        options=NOT_ANIMATABLE,
+    )
+    # Read only explicit exclusions saved in early trial files. No scope or
+    # additional authoring controls are offered by the scene switch.
+    escape_protect_pairs: CollectionProperty(type=EscapePair, options={"HIDDEN"})
+    mmd_mode_enabled: BoolProperty(  # pyright: ignore
+        name="MMD 模式",
+        default=False,
+        description="显示骨骼物理面板中的 MMD 物理导入与一键套用功能；非 MMD 用户可保持关闭",
+        options=NOT_ANIMATABLE,
+    )
+    mmd_exempt_initial_overlap: BoolProperty(  # pyright: ignore
+        name="传输时自动豁免 MMD 初始重叠对",
+        default=True,
+        description="传输到求解器时，在碰撞组与相邻/弹簧排除之后作为最后一层覆盖，自动检测并单独豁免起始帧已重叠或过近的同骨架 MMD 代理体对（不修改原 16 层碰撞组）",
+        options=NOT_ANIMATABLE,
+    )
+    collision_groups_per_armature: BoolProperty(  # pyright: ignore
+        name="碰撞组仅在各自骨架内生效",
+        description=(
+            "多人场景推荐勾选：每个骨架的 16 层碰撞组屏蔽规则仅在该骨架内部生效，"
+            "跨骨架之间不因相同组号互相屏蔽；优先级低于相邻骨排除、链间弹簧排除、"
+            "初始重叠豁免与永久运动学互撞豁免"
+        ),
+        default=False,
+        update=_collision_groups_scope_changed,
+    )
     auto_save: BoolProperty(  # pyright: ignore
         name="Auto Save",
         default=False,
@@ -1412,6 +1493,214 @@ class State(PropertyGroup):
     )  # pyright: ignore
     overlay_version: IntProperty(default=0, options={"HIDDEN"})  # pyright: ignore
 
+    # Two-Way Fluid Simulator & Flow View settings (clean-room Apache-2.0)
+    fluid_sims: CollectionProperty(
+        type=FluidSimItem,
+        name="流体模拟器",
+        description="场景中的流体双向耦合模拟器列表",
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    fluid_sims_index: IntProperty(
+        name="选中的流体模拟器",
+        default=-1,
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    show_fluid_grid_expert: BoolProperty(
+        name="高级网格选项",
+        default=False,
+        description="展开边界层数、八叉树层数、粗糙比例和内存上限等高级网格参数",
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    show_fluid_pressure: BoolProperty(
+        name="压力求解",
+        default=False,
+        description="展开流体不可压缩压力投影的容差、步数上限与最小步数",
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    show_fluid_work: BoolProperty(
+        name="上次运行统计",
+        default=False,
+        description="展开已下载帧的流体网格统计与压力迭代统计",
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    fluid_grid_show: BoolProperty(
+        name="显示网格切片",
+        default=False,
+        description="在运行前预览活动流体模拟器的自适应网格切片",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    fluid_grid_axis: EnumProperty(
+        name="网格切片轴",
+        items=[
+            ("X", "X", "沿 X 轴垂直切片", 0),
+            ("Y", "Y", "沿 Y 轴垂直切片", 1),
+            ("Z", "Z", "沿 Z 轴垂直切片", 2),
+        ],
+        default="Z",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    fluid_grid_position: FloatProperty(
+        name="切片位置",
+        default=0.5,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="网格预览切片在流体包围盒中的相对位置",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_show: BoolProperty(
+        name="显示流场",
+        default=False,
+        description="在 3D 视口中叠加渲染已下载帧的流场结果",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_kind: EnumProperty(
+        name="显示模式",
+        items=[
+            ("STREAMLINES", "流线", "沿切片播种并双向 RK2 追踪流线", 0),
+            ("ARROWS", "箭头", "在切片上按速度平方根绘制箭头", 1),
+            ("COLORS", "着色切片", "在切片上绘制速度/压力/涡量热力图及物体剖面", 2),
+            ("CELLS", "网格单元", "显示求解器实际输出的自适应八叉树层级边框", 3),
+            ("TRACERS", "示踪粒子", "随时间推进的 3D RK3 示踪粒子与拖尾", 4),
+        ],
+        default="STREAMLINES",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_quantity: EnumProperty(
+        name="物理量",
+        items=[
+            ("SPEED", "速度", "流体速度大小 (m/s)", 0),
+            ("PRESSURE", "压力", "相对压力场 (对称红蓝发散色阶)", 1),
+            ("VORTICITY", "涡量", "旋度模长 |curl(u)| (1/s)", 2),
+        ],
+        default="SPEED",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_axis: EnumProperty(
+        name="切片轴",
+        items=[
+            ("X", "X", "沿 X 轴垂直切片", 0),
+            ("Y", "Y", "沿 Y 轴垂直切片", 1),
+            ("Z", "Z", "沿 Z 轴垂直切片", 2),
+        ],
+        default="Z",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_position: FloatProperty(
+        name="切片位置",
+        default=0.5,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="流场切片在网格包围盒中的相对位置",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_density: FloatProperty(
+        name="采样密度",
+        default=1.0,
+        min=0.1,
+        max=4.0,
+        description="流线或箭头的采样密度倍率",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_opacity: FloatProperty(
+        name="不透明度",
+        default=0.85,
+        min=0.05,
+        max=1.0,
+        subtype="FACTOR",
+        description="流场叠加层的不透明度",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_auto_range: BoolProperty(
+        name="自动色标上限",
+        default=True,
+        description="根据已加载帧的 98% 分位数自动设定色标上限",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_view_top: FloatProperty(
+        name="色标上限",
+        default=1.0,
+        min=1e-4,
+        soft_max=50.0,
+        description="关闭自动色标时手动指定的色标最大值",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_release: EnumProperty(
+        name="释放区域",
+        items=[
+            ("AROUND_OBJECTS", "围绕物体", "在流场主体内部随机释放示踪粒子", 0),
+            ("SLICE", "切片平面", "沿当前切片平面释放示踪粒子", 1),
+            ("OBJECT_BOX", "指定物体包围盒", "在指定物体的世界包围盒内释放示踪粒子", 2),
+        ],
+        default="AROUND_OBJECTS",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_object: PointerProperty(
+        type=bpy.types.Object,
+        name="释放物体",
+        description="当释放区域为“指定物体包围盒”时使用的参考物体",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_count: IntProperty(
+        name="粒子数",
+        default=2000,
+        min=50,
+        max=20000,
+        description="示踪粒子总数",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_life: IntProperty(
+        name="寿命 (帧)",
+        default=48,
+        min=1,
+        max=500,
+        description="单个示踪粒子重播/重生前的存活帧数",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_trail: IntProperty(
+        name="拖尾步数",
+        default=6,
+        min=1,
+        max=32,
+        description="每颗示踪粒子保留的尾迹长度",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_steady: BoolProperty(
+        name="定格单帧流场",
+        default=False,
+        description="固定使用某一帧的速度场推进示踪粒子",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    flow_tracer_frame: IntProperty(
+        name="定格帧号",
+        default=1,
+        min=0,
+        max=100000,
+        description="定格模式下使用的帧号",
+        update=_on_fluid_overlay_changed,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+
     # Last session id used by this .blend.  Written by the facade whenever
     # the engine's session_id changes; compared on reconnect to decide
     # whether a running remote sim belongs to this project or should be
@@ -1527,6 +1816,9 @@ classes = [
     DynParamItem,
     InvisibleColliderKeyframe,
     InvisibleColliderItem,
+    EscapePair,
+    FluidEmitterItem,
+    FluidSimItem,
     State,
     SSHState,
     SceneRoot,
@@ -1546,4 +1838,7 @@ def unregister():
 
     delattr(bpy.types.Scene, _ADDON_NAMESPACE)
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

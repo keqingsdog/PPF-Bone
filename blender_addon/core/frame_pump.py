@@ -27,15 +27,18 @@ import bpy  # pyright: ignore
 from bpy.types import Operator  # pyright: ignore
 
 _pump_stop_requested = False
+_active_pump = None
 
 _pump_error_reported: set[str] = set()
 
-# The modal TIMER fires every 0.1s. Run the (O(N)) mesh-cache self-heal
-# only every Nth tick (~once per second) so a large scene doesn't spend
-# the main thread re-scanning every object 10x/second. Starts at 0 so the
-# first tick heals immediately.
+# The modal TIMER polls every ~5ms while active work is pending so the live
+# apply step does not sit idle for an extra 33ms after the viewport finishes
+# painting.  It is still bounded by work_pending(): the modal lingers only
+# for _IDLE_LINGER_S after the queue drains.
 _heal_tick_counter = 0
-_HEAL_EVERY_N_TICKS = 10
+_HEAL_MIN_SWEEP_INTERVAL_S = 1.0
+_heal_last_start = 0.0
+_PUMP_TIMER_INTERVAL_S = 0.005
 
 # A heal pass owed to the scene: requested when the addon registers and
 # whenever a .blend is loaded, since Blender cancels every modal
@@ -70,6 +73,15 @@ def _clear_stop() -> None:
     _pump_stop_requested = False
 
 
+def _pump_registry_name() -> str:
+    area, name = PPF_OT_FramePump.bl_idname.split(".", 1)
+    return f"{area.upper()}_OT_{name}"
+
+
+def _pump_registered_class():
+    return getattr(bpy.types, _pump_registry_name(), None)
+
+
 def request_heal() -> None:
     """Ask for one MESH_CACHE heal pass, starting the pump if needed.
 
@@ -80,6 +92,11 @@ def request_heal() -> None:
     """
     global _heal_requested
     _heal_requested = True
+
+
+@bpy.app.handlers.persistent
+def _heal_after_history_change(_unused):
+    request_heal()
 
 
 def work_pending() -> bool:
@@ -124,7 +141,7 @@ class PPF_OT_FramePump(Operator):
     false for _IDLE_LINGER_S, so that an idle scene carries no modal
     handler and Blender can auto-save."""
 
-    bl_idname = "ppf.frame_pump"
+    bl_idname = "s1_ppf.frame_pump"
     bl_label = "PPF Frame Pump (internal)"
     bl_options = {"INTERNAL"}
 
@@ -135,22 +152,27 @@ class PPF_OT_FramePump(Operator):
         # Reset so the first tick after a (re)start always heals once,
         # catching a post-load/reload MESH_CACHE teardown even when the
         # engine is idle (periodic heal is otherwise skipped at rest).
-        global _heal_tick_counter
+        global _heal_tick_counter, _active_pump, _heal_last_start
         _heal_tick_counter = 0
+        _heal_last_start = 0.0
         self._idle_since = 0.0
         self._timer = context.window_manager.event_timer_add(
-            0.1, window=context.window
+            _PUMP_TIMER_INTERVAL_S, window=context.window
         )
+        _active_pump = self
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
     def _detach_timer(self, context):
+        global _active_pump
         if self._timer:
             try:
                 context.window_manager.event_timer_remove(self._timer)
             except Exception:
                 pass
             self._timer = None
+        if _active_pump is self:
+            _active_pump = None
 
     def cancel(self, context):
         """Called by Blender when the operator is being torn down, e.g.
@@ -166,7 +188,7 @@ class PPF_OT_FramePump(Operator):
         # If the addon was reloaded, our class is stale. Check whether
         # the registry still points at the class we're an instance of;
         # if not, bail out so we don't read from a freed operator type.
-        current = getattr(bpy.types, "PPF_OT_frame_pump", None)
+        current = _pump_registered_class()
         if current is None or current is not self.__class__:
             self._detach_timer(context)
             return {"CANCELLED"}
@@ -194,17 +216,22 @@ class PPF_OT_FramePump(Operator):
             # arriving) or once right after the modal (re)starts to catch a
             # post-load/reload teardown. On a fully idle scene it is
             # skipped entirely, so an at-rest scene costs ~0 here.
-            global _heal_tick_counter, _heal_requested
-            run_heal = _heal_tick_counter == 0
-            if not run_heal and _heal_tick_counter % _HEAL_EVERY_N_TICKS == 0:
+            global _heal_tick_counter, _heal_requested, _heal_last_start
+            run_heal = _heal_requested or _heal_tick_counter == 0
+            if not run_heal and time.monotonic() - _heal_last_start >= _HEAL_MIN_SWEEP_INTERVAL_S:
                 from .facade import _engine_is_idle
                 run_heal = not _engine_is_idle()
             if run_heal:
-                heal_mesh_caches_if_stale()
-                # Settled by the pass above. Cleared after the call
-                # rather than before so the debt cannot go missing
-                # between the request and the work it asks for.
-                _heal_requested = False
+                _heal_last_start = time.monotonic()
+                try:
+                    heal_mesh_caches_if_stale()
+                except Exception:
+                    _heal_tick_counter += 1
+                    raise
+                finally:
+                    # A failing repair must not leave the modal attached
+                    # indefinitely, which would prevent Blender auto-save.
+                    _heal_requested = False
             _heal_tick_counter += 1
             apply_animation(context)
             from .facade import runner
@@ -216,6 +243,19 @@ class PPF_OT_FramePump(Operator):
         except Exception as e:
             _log_pump_error(str(e))
         if self._idle_expired():
+            # Live streams carry total==0, so there is no AllFramesApplied
+            # batch flush; commit and release the live PC2 handles before the
+            # modal disappears after the queue has gone idle.
+            try:
+                from .client import _flush_pending_pc2_fsync
+                _flush_pending_pc2_fsync(background=True)
+            except Exception as e:
+                _log_pump_error(f"pc2 final flush failed: {e}")
+            try:
+                from .pc2 import close_live_pc2_writers
+                close_live_pc2_writers()
+            except Exception as e:
+                _log_pump_error(f"pc2 writer close failed: {e}")
             self._detach_timer(context)
             return {"FINISHED"}
         return {"PASS_THROUGH"}
@@ -236,6 +276,11 @@ class PPF_OT_FramePump(Operator):
             return False
         expired = now - self._idle_since >= _IDLE_LINGER_S
         if expired:
+            try:
+                from .rigid_pose import flush_dirty_indices
+                flush_dirty_indices(force=True)
+            except Exception:
+                pass
             from .live_timeline import is_paused, reset
             # Draining the cache must not silently hand the playhead back.
             # A replaced animation epoch or explicit Resume releases the pause.
@@ -261,18 +306,22 @@ def ensure_modal_running() -> str:
     whether a spawn happened is otherwise only visible through the event
     loop, which no synchronous caller can advance.
     """
-    import gc
+    global _active_pump
     if _pump_stop_requested:
         return "stopped"
-    if getattr(bpy.types, "PPF_OT_frame_pump", None) is None:
+    if _pump_registered_class() is None:
         return "unregistered"
     if not work_pending():
         return "no-work"
-    for obj in gc.get_objects():
-        if type(obj).__name__ == "PPF_OT_FramePump" and getattr(obj, "_timer", None) is not None:
-            return "already-running"
+    if _active_pump is not None:
+        try:
+            if getattr(_active_pump, "_timer", None) is not None:
+                return "already-running"
+        except ReferenceError:
+            pass
+        _active_pump = None
     try:
-        bpy.ops.ppf.frame_pump("INVOKE_DEFAULT")
+        bpy.ops.s1_ppf.frame_pump("INVOKE_DEFAULT")
     except Exception as e:
         print(f"frame pump ensure: {e}")
         return "error"
@@ -290,6 +339,9 @@ def _kickoff_modal():
 
 
 def register() -> None:
+    from .handler_utils import register_handler
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        register_handler(handlers, _heal_after_history_change)
     from . import live_timeline
     live_timeline.register()
     try:
@@ -310,6 +362,9 @@ def register() -> None:
 
 
 def unregister() -> None:
+    from .handler_utils import unregister_handler
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        unregister_handler(handlers, _heal_after_history_change)
     # Ask the running modal to stop on its next tick. Blender also
     # invokes our cancel() method when the class is unregistered, which
     # detaches the event timer. The modal additionally self-cancels if
@@ -317,7 +372,14 @@ def unregister() -> None:
     # any stale instance left over from an earlier reload will bail out
     # cleanly on its next modal invocation instead of reading a freed
     # operator type.
+    global _active_pump
     _request_stop()
+    _active_pump = None
+    try:
+        from .rigid_pose import flush_dirty_indices
+        flush_dirty_indices(force=True)
+    except Exception:
+        pass
     # Remove the deferred kickoff timer if it hasn't fired yet so it
     # can't re-invoke the modal after the class has been unregistered.
     if bpy.app.timers.is_registered(_kickoff_modal):

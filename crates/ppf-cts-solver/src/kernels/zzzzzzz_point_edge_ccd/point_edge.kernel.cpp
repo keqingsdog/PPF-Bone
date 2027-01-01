@@ -56,9 +56,18 @@ struct CcdStandalonePointEdgeVisitor {
         const Vec3f e00=x0[e[0]],e01=x0[e[1]],e10=x1[e[0]],e11=x1[e[1]];
         accd::OverlapInfo info;info.d2=0.0f;info.offset=0.0f;info.flagged=0u;
         const float result=accd::point_edge_ccd(p0,p1,e00,e01,e10,e11,
-                                               offset,ghat,max_t,ccd_eps,&info);
+                                               offset,ghat,max_t,toi,ccd_eps,&info);
         ccd_record_overlap(overlap,CCD_SWEEP_POINT_EDGE,vertex_index,index,info);
-        if(result<max_t){toi=fmath::min(toi,result);return true;}
+        if(result<max_t){
+            if(overlap.kind!=0u && info.cap_exit==0u) {
+                if(ccd_is_local(overlap.kind)) ccd_local_candidate(overlap,toi,result,max_t,
+                    CCD_LOCAL_PE,vertex_index,index);
+                else ccd_witness_candidate(overlap,toi,result,max_t,
+                    vp.pdrd_body_index,anchor.pdrd_body_index,
+                    vertex_prop[e[1]].pdrd_body_index==anchor.pdrd_body_index);
+            }
+            toi=ccd_toi_min(toi,result);return true;
+        }
         return false;
     }
 };
@@ -74,7 +83,7 @@ struct CcdStandalonePointEdgeVisitor {
     const unsigned *vertex_node,const unsigned *node,unsigned node_count,
     const AABB *aabb,unsigned root,const unsigned *active,unsigned has_active,
     float max_t,float ccd_eps,float *out_toi,CcdOverlapRecord *out_overlap,
-    unsigned query_count,DiagHandle diag,unsigned element) {
+    unsigned query_count,unsigned capture_rigid,DiagHandle diag,unsigned element) {
     const unsigned i=ccd_morton_remap(vertex_node,element,query_count,diag);
     DIAG_ASSERT4(diag,i<vertex_count,static_cast<float>(i),
                  static_cast<float>(vertex_count),static_cast<float>(element),0.0f);
@@ -88,6 +97,7 @@ struct CcdStandalonePointEdgeVisitor {
     op.vertex_index=i;op.vertex_count=vertex_count;op.edge_count=edge_count;
     op.max_t=max_t;op.ccd_eps=ccd_eps;op.toi=max_t;
     op.overlap=ccd_no_overlap();op.diag=diag;
+    op.overlap.kind=ccd_capture_kind(capture_rigid);
     const VertexParam vp=vertex_param[vertex_prop[i].param_index];
     const AABB box=ccd_point_box(x0,x1,vp,max_t,active,has_active,i);
     aabb_query(node,node_count,aabb,root,op,box,diag);

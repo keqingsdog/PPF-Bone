@@ -13,9 +13,9 @@ import numpy as np
 from mathutils import Vector  # pyright: ignore
 
 # Persistent ID references keep the author datablock alive across save/reopen.
-AUTHOR_CURVE = "_ppf_curve_key_author_v1"
-OUTPUT_CURVE = "_ppf_curve_key_output_v1"
-BAKED_AUTHOR_CURVE = "_ppf_curve_baked_key_author_v1"
+AUTHOR_CURVE = "_s1_curve_key_author_v1"
+OUTPUT_CURVE = "_s1_curve_key_output_v1"
+BAKED_AUTHOR_CURVE = "_s1_curve_baked_key_author_v1"
 
 
 def author_curve_data(obj):

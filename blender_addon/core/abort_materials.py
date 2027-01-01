@@ -9,7 +9,7 @@ import json
 import uuid
 import bpy
 
-KEY = 'ppf_abort_materials_v1'
+KEY = 's1_abort_materials_v1'
 PREFIX = 'PPF Bake Materials '
 SCHEMA = 1
 

@@ -67,7 +67,7 @@ pub(super) fn import<D:Device>(device:&mut D,state:&mut SolverState,s:&Snapshot,
     // accepted host mutation. A device write failure is fatal, never continued.
     if !s.running_rotation.is_empty(){state.rigid_running_rotation.write(device,0,&s.running_rotation)?;}
     if let Some(curves)=&s.restoring{state.joints.curves.import_checkpoint(device,curves,time)?;}
-    state.roots.transaction=root_candidate;state.fem_roots.runtime=fem_candidate;
+    state.roots.transaction=root_candidate;state.roots.clear_sticky_ceiling();state.fem_roots.runtime=fem_candidate;
     state.rigid_rotation_seeded=s.rotation_seeded;state.fem_roots.accepted_steps=s.fem_steps;
     state.restoring_commit_count=s.restoring_commit_count;state.restoring_commit_time=s.restoring_commit_time;
     if let Some((after,fix,pull))=membership {

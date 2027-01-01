@@ -25,14 +25,27 @@ def _group_from_slot(context, slot: int):
     A group's slot is not its `index`: the index numbers active groups
     consecutively for display, and the two diverge once any group is deleted.
     """
-    root = context.scene.zozo_contact_solver
+    root = context.scene.shower1_contact_solver
     return getattr(root, f"object_group_{slot}", None)
+
+
+def _holds_only_hair(group) -> bool:
+    """True when `group` holds objects and every one is a Hair Curves object."""
+    from ...core.hair_curves import is_hair_curves
+    from ...core.uuid_registry import get_object_by_uuid
+
+    objects = [
+        get_object_by_uuid(assigned.uuid)
+        for assigned in group.assigned_objects
+        if assigned.uuid
+    ]
+    return bool(objects) and all(is_hair_curves(obj) for obj in objects)
 
 
 class OBJECT_OT_AddMaterialMap(Operator):
     """Add a spatial material map to this group"""
 
-    bl_idname = "object.ppf_add_material_map"
+    bl_idname = "s1_object.ppf_add_material_map"
     bl_label = "Add Material Map"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -41,9 +54,11 @@ class OBJECT_OT_AddMaterialMap(Operator):
     def execute(self, context):
         group = _group_from_slot(context, self.slot)
         if group is None:
-            self.report({"ERROR"}, "No group in that slot")
+            self.report({"ERROR"}, iface_("No group in that slot"))
             return {"CANCELLED"}
-        group.material_maps.add()
+        item = group.material_maps.add()
+        if _holds_only_hair(group):
+            item.source_type = "ATTRIBUTE"
         group.material_maps_index = len(group.material_maps) - 1
         return {"FINISHED"}
 
@@ -51,7 +66,7 @@ class OBJECT_OT_AddMaterialMap(Operator):
 class OBJECT_OT_RemoveMaterialMap(Operator):
     """Remove the selected spatial material map"""
 
-    bl_idname = "object.ppf_remove_material_map"
+    bl_idname = "s1_object.ppf_remove_material_map"
     bl_label = "Remove Material Map"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -60,11 +75,11 @@ class OBJECT_OT_RemoveMaterialMap(Operator):
     def execute(self, context):
         group = _group_from_slot(context, self.slot)
         if group is None:
-            self.report({"ERROR"}, "No group in that slot")
+            self.report({"ERROR"}, iface_("No group in that slot"))
             return {"CANCELLED"}
         i = group.material_maps_index
         if not (0 <= i < len(group.material_maps)):
-            self.report({"ERROR"}, "No material map selected")
+            self.report({"ERROR"}, iface_("No material map selected"))
             return {"CANCELLED"}
         group.material_maps.remove(i)
         # Keep the selection on a real row rather than one past the end, and on
@@ -87,7 +102,7 @@ def _selected_map(context, slot: int):
 class OBJECT_OT_AddMaterialMapSample(Operator):
     """Add a later weight source to the selected material map"""
 
-    bl_idname = "object.ppf_add_material_map_sample"
+    bl_idname = "s1_object.ppf_add_material_map_sample"
     bl_label = "Add Map Sample"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -96,7 +111,7 @@ class OBJECT_OT_AddMaterialMapSample(Operator):
     def execute(self, context):
         entry = _selected_map(context, self.slot)
         if entry is None:
-            self.report({"ERROR"}, "No material map selected")
+            self.report({"ERROR"}, iface_("No material map selected"))
             return {"CANCELLED"}
         # A sample at or before the start frame is refused at encode: the map's
         # own source already IS the weights at the start frame. Seeding the
@@ -130,7 +145,7 @@ class OBJECT_OT_AddMaterialMapSample(Operator):
 class OBJECT_OT_RemoveMaterialMapSample(Operator):
     """Remove the selected weight source from the material map"""
 
-    bl_idname = "object.ppf_remove_material_map_sample"
+    bl_idname = "s1_object.ppf_remove_material_map_sample"
     bl_label = "Remove Map Sample"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -139,11 +154,11 @@ class OBJECT_OT_RemoveMaterialMapSample(Operator):
     def execute(self, context):
         entry = _selected_map(context, self.slot)
         if entry is None:
-            self.report({"ERROR"}, "No material map selected")
+            self.report({"ERROR"}, iface_("No material map selected"))
             return {"CANCELLED"}
         i = entry.samples_index
         if not (0 <= i < len(entry.samples)):
-            self.report({"ERROR"}, "No map sample selected")
+            self.report({"ERROR"}, iface_("No map sample selected"))
             return {"CANCELLED"}
         entry.samples.remove(i)
         entry.samples_index = safe_update_index(i, len(entry.samples))
@@ -165,4 +180,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

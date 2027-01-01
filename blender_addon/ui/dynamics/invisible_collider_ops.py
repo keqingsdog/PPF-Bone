@@ -39,7 +39,7 @@ def _next_collider_name(state, collider_type):
 class SCENE_OT_AddInvisibleCollider(Operator):
     """Add an invisible collider"""
 
-    bl_idname = "scene.add_invisible_collider"
+    bl_idname = "s1_scene.add_invisible_collider"
     bl_label = "Add Invisible Collider"
     bl_options = {"UNDO"}
 
@@ -62,7 +62,7 @@ class SCENE_OT_AddInvisibleCollider(Operator):
 class SCENE_OT_RemoveInvisibleCollider(Operator):
     """Remove the selected invisible collider"""
 
-    bl_idname = "scene.remove_invisible_collider"
+    bl_idname = "s1_scene.remove_invisible_collider"
     bl_label = "Remove Invisible Collider"
     bl_options = {"UNDO"}
 
@@ -81,7 +81,7 @@ class SCENE_OT_RemoveInvisibleCollider(Operator):
 class SCENE_OT_AddColliderKeyframe(Operator):
     """Add a keyframe to the selected invisible collider"""
 
-    bl_idname = "scene.add_collider_keyframe"
+    bl_idname = "s1_scene.add_collider_keyframe"
     bl_label = "Add Keyframe"
     bl_options = {"UNDO"}
 
@@ -112,7 +112,7 @@ class SCENE_OT_AddColliderKeyframe(Operator):
 class SCENE_OT_RemoveColliderKeyframe(Operator):
     """Remove the selected keyframe (cannot remove the initial keyframe)"""
 
-    bl_idname = "scene.remove_collider_keyframe"
+    bl_idname = "s1_scene.remove_collider_keyframe"
     bl_label = "Remove Keyframe"
     bl_options = {"UNDO"}
 
@@ -150,4 +150,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

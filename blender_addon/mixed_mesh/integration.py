@@ -11,17 +11,17 @@ TYPE_NAME = "随心配"
 
 
 def integrated():
-    return hasattr(bpy.types.Object, "ppfmix_settings")
+    return hasattr(bpy.types.Object, "s1mix_settings")
 
 
 def source_of(obj):
-    return getattr(obj, "ppfmix_source", None) or obj
+    return getattr(obj, "s1mix_source", None) or obj
 
 
 def settings(context):
     if not integrated():
         return context.scene
-    return source_of(context.active_object).ppfmix_settings
+    return source_of(context.active_object).s1mix_settings
 
 
 def active(scene):
@@ -73,7 +73,7 @@ def issue(context, *, generated=False):
             return "当前物体不是这个随心配组的网格或由它生成的解算表面"
     except (ValueError,RuntimeError):
         return "随心配组的物体标识冲突，请先解决重复编号"
-    if generated and source_of(obj)==obj and settings(context).ppfmix_cell_mesher!="EXTERNAL":
+    if generated and source_of(obj)==obj and settings(context).s1mix_cell_mesher!="EXTERNAL":
         return "请先传输分区网格，再选中生成的 Mixed Surface"
     return ""
 
@@ -103,7 +103,7 @@ def _transfer_source(context, cfg):
     import shutil
 
     source = context.active_object
-    cell_name, session_name = cfg.ppfmix_cells, cfg.ppfmix_destination
+    cell_name, session_name = cfg.s1mix_cells, cfg.s1mix_destination
     cells = Path(bpy.path.abspath(cell_name))
     destination = Path(bpy.path.abspath(session_name))
     if (cells.suffix.lower() != ".npz" or not cells.parent.is_dir() or
@@ -121,14 +121,14 @@ def _transfer_source(context, cfg):
              tempfile.TemporaryDirectory(dir=destination.parent, prefix=".ppfmix-") as b:
             stage = Path(a)/"cells.npz"
             session = Path(b)/"session"
-            cfg.ppfmix_cells = str(stage)
-            cfg.ppfmix_destination = str(session)
-            if bpy.ops.ppf_mix.build_cells() != {'FINISHED'}:
+            cfg.s1mix_cells = str(stage)
+            cfg.s1mix_destination = str(session)
+            if bpy.ops.s1_mix.build_cells() != {'FINISHED'}:
                 return {'CANCELLED'}
             surface = context.active_object
             if surface == source or source_of(surface) != source:
                 raise ValueError("未生成与原网格绑定的解算表面")
-            if bpy.ops.ppf_mix.export_native() != {'FINISHED'}:
+            if bpy.ops.s1_mix.export_native() != {'FINISHED'}:
                 return {'CANCELLED'}
             # No clobber, even if another application created the file
             # while Blender was sampling animation or meshing a volume.
@@ -137,12 +137,12 @@ def _transfer_source(context, cfg):
                 shutil.copyfileobj(saved, out)
             if destination.exists() or destination.is_symlink():
                 raise ValueError("解算目录已被占用，请换用新目录")
-            surface.ppfmix_session = str(destination)
+            surface.s1mix_session = str(destination)
             session.rename(destination)
             published = True
             return {'FINISHED'}
     finally:
-        cfg.ppfmix_cells, cfg.ppfmix_destination = cell_name, session_name
+        cfg.s1mix_cells, cfg.s1mix_destination = cell_name, session_name
         if not published:
             if surface is not None and surface != source and source_of(surface) == source:
                 data = surface.data
@@ -180,8 +180,8 @@ def dispatch(operator,context,op):
                     context.view_layer.objects.active=source
                     source.select_set(True)
                 with at_start(context), allocate(cfg):
-                    if cfg.ppfmix_cell_mesher=="EXTERNAL":
-                        result=bpy.ops.ppf_mix.export_native()
+                    if cfg.s1mix_cell_mesher=="EXTERNAL":
+                        result=bpy.ops.s1_mix.export_native()
                     else:
                         result=_transfer_source(context,cfg)
                     success=result=={"FINISHED"}
@@ -192,9 +192,9 @@ def dispatch(operator,context,op):
                     previous.select_set(True)
                     context.view_layer.objects.active=previous
         if op=="run":
-            return bpy.ops.ppf_mix.solve_native()
+            return bpy.ops.s1_mix.solve_native()
         if op=="fetch":
-            return bpy.ops.ppf_mix.import_native()
+            return bpy.ops.s1_mix.import_native()
         raise ValueError("随心配不支持该整物体命令")
     except (RuntimeError,ValueError,OSError,KeyError) as exc:
         operator.report({'ERROR'},str(exc).strip().removeprefix("Error: "))
@@ -206,9 +206,9 @@ def draw_actions(layout,context):
     if error:
         layout.label(text=error,icon='INFO')
     row=layout.row(align=True)
-    row.operator("solver.transfer", text="传输", icon="EXPORT")
-    row.operator("solver.run", text="运行", icon="PLAY")
-    row.operator("solver.fetch_remote_data", text="取回", icon="IMPORT")
+    row.operator("s1_solver.transfer", text="传输", icon="EXPORT")
+    row.operator("s1_solver.run", text="运行", icon="PLAY")
+    row.operator("s1_solver.fetch_remote_data", text="取回", icon="IMPORT")
     if not error:
         from . import _session_status
         from .jobs import session
@@ -240,7 +240,7 @@ _LEGACY = ("young", "solid_density", "shell_young", "shell_density", "shell_bend
 
 def legacy_values(scene):
     for name in _LEGACY:
-        key = "ppfmix_" + name
+        key = "s1mix_" + name
         if key not in scene:
             continue
         value = scene[key]
@@ -257,7 +257,7 @@ def legacy_values(scene):
 
 
 class PPFMIX_OT_legacy(bpy.types.Operator):
-    bl_idname = "ppf_mix.import_settings"
+    bl_idname = "s1_mix.import_settings"
     bl_label = "从旧版混合网格导入物理参数"
     bl_description = "只导入此前场景的分区参数和 Empty，不读取旧路径或解算器"
     bl_options = {"REGISTER", "UNDO"}
@@ -272,8 +272,8 @@ class PPFMIX_OT_legacy(bpy.types.Operator):
         old = dict(values)
         # Manual import is the user's explicit choice to transfer old settings;
         # resolve the historic zero once using that old scene, not a live link.
-        if old.get("ppfmix_shell_young") == 0:
-            values = [(k, old.get("ppfmix_young", 3200.) if k == "ppfmix_shell_young" else v)
+        if old.get("s1mix_shell_young") == 0:
+            values = [(k, old.get("s1mix_young", 3200.) if k == "s1mix_shell_young" else v)
                       for k, v in values]
         for key, value in values:
             setattr(cfg, key, value)

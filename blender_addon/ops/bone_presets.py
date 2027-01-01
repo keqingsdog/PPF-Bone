@@ -11,7 +11,7 @@ def _library():
 
 
 def _state(context):
-    return context.window_manager.ppf_bone_preset_library
+    return context.window_manager.s1_bone_preset_library
 
 
 def _selected(state):
@@ -92,7 +92,7 @@ class PPF_UL_BoneUserPresets(bpy.types.UIList):
 
 
 class PPF_OT_BonePresetRefresh(bpy.types.Operator):
-    bl_idname = 'ppf.bone_user_preset_refresh'
+    bl_idname = 's1_ppf.bone_user_preset_refresh'
     bl_label = '刷新用户预设'
     bl_description = '从 Blender 用户目录读取跨工程预设列表'
 
@@ -105,7 +105,7 @@ class PPF_OT_BonePresetRefresh(bpy.types.Operator):
 
 
 class PPF_OT_BonePresetSave(bpy.types.Operator):
-    bl_idname = 'ppf.bone_user_preset_save'
+    bl_idname = 's1_ppf.bone_user_preset_save'
     bl_label = '保存用户预设'
     bl_description = '将当前骨骼的完整物理设置及代理网格保存到用户目录；文件保存不参与撤销'
 
@@ -123,7 +123,7 @@ class PPF_OT_BonePresetSave(bpy.types.Operator):
 
 class PPF_OT_BonePresetOverwrite(bpy.types.Operator):
     target_preset_id: StringProperty(options={'HIDDEN'})
-    bl_idname = 'ppf.bone_user_preset_overwrite'
+    bl_idname = 's1_ppf.bone_user_preset_overwrite'
     bl_label = '覆盖所选用户预设'
     bl_description = '用当前骨骼覆盖列表中所选的用户预设文件；此文件操作不能撤销'
 
@@ -152,7 +152,7 @@ class PPF_OT_BonePresetOverwrite(bpy.types.Operator):
 
 
 class PPF_OT_BonePresetApply(bpy.types.Operator):
-    bl_idname = 'ppf.bone_user_preset_apply'
+    bl_idname = 's1_ppf.bone_user_preset_apply'
     bl_label = '应用用户预设'
     bl_description = '将所选用户预设应用到指定范围；场景更改支持撤销'
     bl_options = {'REGISTER', 'UNDO'}
@@ -181,7 +181,7 @@ class PPF_OT_BonePresetApply(bpy.types.Operator):
 
 class PPF_OT_BonePresetRename(bpy.types.Operator):
     target_preset_id: StringProperty(options={'HIDDEN'})
-    bl_idname = 'ppf.bone_user_preset_rename'
+    bl_idname = 's1_ppf.bone_user_preset_rename'
     bl_label = '重命名用户预设'
     bl_description = '重命名所选用户预设文件；此文件操作不能撤销'
     new_name: StringProperty(name='新名称', maxlen=80)
@@ -214,7 +214,7 @@ class PPF_OT_BonePresetRename(bpy.types.Operator):
 
 class PPF_OT_BonePresetDelete(bpy.types.Operator):
     target_preset_id: StringProperty(options={'HIDDEN'})
-    bl_idname = 'ppf.bone_user_preset_delete'
+    bl_idname = 's1_ppf.bone_user_preset_delete'
     bl_label = '删除用户预设'
     bl_description = '永久删除所选用户预设文件；此文件操作不能撤销'
 
@@ -237,12 +237,12 @@ class PPF_OT_BonePresetDelete(bpy.types.Operator):
 
 
 class PPF_MT_BoneUserPresetManage(bpy.types.Menu):
-    bl_idname = 'PPF_MT_BoneUserPresetManage'
+    bl_idname = 'S1_PPF_MT_BoneUserPresetManage'
     bl_label = '管理用户预设'
 
     def draw(self, context):
-        self.layout.operator('ppf.bone_user_preset_rename', icon='GREASEPENCIL')
-        self.layout.operator('ppf.bone_user_preset_delete', icon='TRASH')
+        self.layout.operator('s1_ppf.bone_user_preset_rename', icon='GREASEPENCIL')
+        self.layout.operator('s1_ppf.bone_user_preset_delete', icon='TRASH')
 
 
 def draw_user_presets(layout, context, embedded=False, controls=True):
@@ -256,15 +256,15 @@ def draw_user_presets(layout, context, embedded=False, controls=True):
             return
     state = _state(context)
     row = body.row(align=True)
-    row.template_list('PPF_UL_BoneUserPresets', '', state, 'entries', state, 'active_index', rows=2, maxrows=2)
+    row.template_list('SHOWER1_PPF_UL_BoneUserPresets', '', state, 'entries', state, 'active_index', rows=2, maxrows=2)
     buttons = row.column(align=True)
-    buttons.operator('ppf.bone_user_preset_refresh', text='', icon='FILE_REFRESH')
-    buttons.menu('PPF_MT_BoneUserPresetManage', text='', icon='DOWNARROW_HLT')
+    buttons.operator('s1_ppf.bone_user_preset_refresh', text='', icon='FILE_REFRESH')
+    buttons.menu('S1_PPF_MT_BoneUserPresetManage', text='', icon='DOWNARROW_HLT')
     row = body.row(align=True)
     row.prop(state, 'preset_name', text='')
-    row.operator('ppf.bone_user_preset_save', text='保存')
+    row.operator('s1_ppf.bone_user_preset_save', text='保存')
     overwrite = row.row(align=True); overwrite.enabled = bool(state.entries)
-    overwrite.operator('ppf.bone_user_preset_overwrite', text='覆盖')
+    overwrite.operator('s1_ppf.bone_user_preset_overwrite', text='覆盖')
     from .bone_proxy_editor import editor_active,editor_scope
     editing=editor_active(context)
     if controls:
@@ -272,7 +272,7 @@ def draw_user_presets(layout, context, embedded=False, controls=True):
         if not editing:row.prop(state, 'scope', text='')
         row.prop(state, 'size_mode', text='')
         apply = body.row(align=True); apply.enabled = bool(state.entries)
-        operator=apply.operator('ppf.bone_user_preset_apply', text='应用用户预设', icon='CHECKMARK')
+        operator=apply.operator('s1_ppf.bone_user_preset_apply', text='应用用户预设', icon='CHECKMARK')
         operator.scope_override=editor_scope(context) if editing else 'STATE'
     body.label(text=state.status, icon='INFO', translate=False)
     if 0 <= state.active_index < len(state.entries) and not state.entries[state.active_index].valid:
@@ -288,12 +288,15 @@ classes = (PPF_BonePresetEntry, PPF_BonePresetLibraryState, PPF_UL_BoneUserPrese
 def register():
     for cls in classes:
         _ppf_i18n.register_class(cls)
-    bpy.types.WindowManager.ppf_bone_preset_library = PointerProperty(type=PPF_BonePresetLibraryState)
+    bpy.types.WindowManager.s1_bone_preset_library = PointerProperty(type=PPF_BonePresetLibraryState)
 
 
 def unregister():
-    del bpy.types.WindowManager.ppf_bone_preset_library
+    del bpy.types.WindowManager.s1_bone_preset_library
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
 
 

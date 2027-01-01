@@ -594,6 +594,36 @@ class ForceFieldTarget(PropertyGroup):
 class AssignedObject(PropertyGroup):
     name: StringProperty()  # pyright: ignore
     uuid: StringProperty()  # pyright: ignore
+    static_soft_compliance_group: StringProperty(
+        name="Compliance Vertex Group",
+        description="零权重和组外顶点严格跟随动画。留空视为全体权重 1。"
+        "兼容模式使用组刚度，论文模式使用本物体的面密度",
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    static_soft_area_weighted: BoolProperty(
+        name="Relative Vertex Area",
+        description="Scale painted stiffness by each vertex's rest area relative to this mesh's "
+        "average vertex area. The Stiffness value is per average-area vertex",
+        default=False,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    static_soft_loki_mode: BoolProperty(
+        name="论文模式 · 面密度",
+        description="按初始世界表面积和柔顺度分配顶点质量，以实际步长换算目标刚度。"
+        "此模式使用本物体的面密度，兼容模式的组刚度和相对面积选项在该模式下不参与计算",
+        default=False,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    static_soft_surface_density: FloatProperty(
+        name="面密度 (kg/m²)",
+        description="论文模式中每平方米初始世界表面积的质量。数值越大，软顶点越难因接触退让",
+        default=1.0,
+        min=1e-9,
+        soft_min=0.001,
+        soft_max=100.0,
+        precision=5,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
 
     def update_included(self, context):
         """Update overlays when included state changes"""
@@ -1180,7 +1210,8 @@ class MaterialMapItem(PropertyGroup):
         description=(
             "Where the per-vertex weights come from. A vertex group is what "
             "weight paint writes; a float attribute is read off the evaluated "
-            "mesh, which is where Geometry Nodes writes one"
+            "mesh, which is where Geometry Nodes writes one. Hair Curves have "
+            "no vertex groups and read a point attribute"
         ),
         options=set(),
     )  # pyright: ignore
@@ -1266,7 +1297,11 @@ class PinVertexGroupItem(PropertyGroup):
         min=0.0,
         soft_max=1000.0,
         precision=2,
-        description="Pull force strength (0=no pull, 1=default)",
+        description=(
+            "Pull force strength (0=no pull, 1=default). A Hair Curves pin "
+            "stored as a float point attribute pulls each point with this "
+            "strength times the point's weight"
+        ),
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
     fix_weight_threshold: FloatProperty(

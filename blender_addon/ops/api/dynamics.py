@@ -185,7 +185,7 @@ class _SceneProxy:
     """Attribute proxy for scene and SSH/connection parameters.
 
     Accessed as :attr:`Solver.param`.  Supports both get and set via
-    attribute access.  Writes go through the ``zozo_contact_solver.set``
+    attribute access.  Writes go through the ``shower1_contact_solver.set``
     operator (with auto type coercion), reads fall through to the
     scene's addon state or SSH state.
 
@@ -228,7 +228,7 @@ class _SceneProxy:
             value = value.name
         elif value is None:
             value = ""
-        bpy.ops.zozo_contact_solver.set(key=str(key), value=str(value))
+        bpy.ops.shower1_contact_solver.set(key=str(key), value=str(value))
 
     def __getattr__(self, key):
         key = SCENE_PARAM_ALIASES.get(key, key)

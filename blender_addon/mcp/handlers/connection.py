@@ -39,7 +39,7 @@ def _press_connect():
     reason = connect_refusal(bpy.context)
     if reason is not None:
         raise MCPError(f"Cannot initiate connection: {reason}")
-    bpy.ops.ssh.run_command()
+    bpy.ops.s1_ssh.run_command()
 
 
 def _require_offline():
@@ -289,7 +289,7 @@ def start_remote_server():
     if not com.is_connected() or com.is_server_running() is not False or com.busy():
         raise MCPError("Cannot start remote server: operator conditions not met")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.ssh.start_server()
+    bpy.ops.s1_ssh.start_server()
     return "Remote server start initiated"
 
 
@@ -303,7 +303,7 @@ def stop_remote_server():
     ):
         raise MCPError("Cannot stop remote server: operator conditions not met")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.ssh.stop_server()
+    bpy.ops.s1_ssh.stop_server()
     return "Remote server stop initiated"
 
 

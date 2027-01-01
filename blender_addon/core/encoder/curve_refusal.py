@@ -34,10 +34,10 @@ from .scene_anim import SCENE_ANIM_KEYS
 
 # Every add-on property lives under this namespace on the scene
 # (`ui/state.py` registers it); no other ID carries add-on RNA.
-_ROOT = "zozo_contact_solver"
+_ROOT = "shower1_contact_solver"
 
-_STATE_PROP = re.compile(r"zozo_contact_solver\.state\.([A-Za-z_]\w*)$")
-_GROUP_PROP = re.compile(r"zozo_contact_solver\.object_group_\d+\.([A-Za-z_]\w*)$")
+_STATE_PROP = re.compile(r"shower1_contact_solver\.state\.([A-Za-z_]\w*)$")
+_GROUP_PROP = re.compile(r"shower1_contact_solver\.object_group_\d+\.([A-Za-z_]\w*)$")
 
 SAMPLED_STATE_PROPS = frozenset(
     prop for spec in SCENE_ANIM_KEYS.values() for prop in spec["props"]
@@ -47,7 +47,7 @@ SAMPLED_GROUP_PROPS = frozenset(ANIMATABLE_MATERIAL_PROPS)
 # Paths whose reason is more specific than "read once". Matched by substring.
 _SPECIFIC_REASONS = (
     (
-        "zozo_contact_solver.state.inactive_momentum_frames",
+        "shower1_contact_solver.state.inactive_momentum_frames",
         "Inactive Momentum Frames counts frames from the start of the solve "
         "and cannot change over it; delete its keyframes",
     ),
@@ -67,7 +67,7 @@ _READ_ONCE_REASON = (
 
 def is_sampled_path(data_path: str) -> bool:
     """Whether the encoder samples an active-action curve on *data_path*."""
-    if re.fullmatch(r"zozo_contact_solver\.object_group_\d+\.assigned_objects\[\d+\]\.pdrd_(force|torque)_vector", data_path):
+    if re.fullmatch(r"shower1_contact_solver\.object_group_\d+\.assigned_objects\[\d+\]\.pdrd_(force|torque)_vector", data_path):
         return True
     match = _STATE_PROP.match(data_path)
     if match is not None:

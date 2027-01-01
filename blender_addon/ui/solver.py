@@ -90,8 +90,8 @@ def _draw_export_buttons(box, capability=None):
     from ..core.capabilities import export_capability
     check = export_capability if capability is None else capability
     row = box.row()
-    for kind, operator in (("usd", "solver.export_usd"),
-                           ("alembic", "solver.export_alembic")):
+    for kind, operator in (("usd", "s1_solver.export_usd"),
+                           ("alembic", "s1_solver.export_alembic")):
         available, reason = check(kind)
         export_col = row.column()
         export_col.enabled = available
@@ -101,10 +101,26 @@ def _draw_export_buttons(box, capability=None):
                       icon="INFO")
 
 
+_ESCAPE_RESUME_BLOCKED = "允许穿透时不能续算。请重新传输后从头运行。"
+_escape_build_display = (None, False)
+
+
+def _escape_build_key(response):
+    return (com.session_id, response.get("root"), response.get("upload_id"))
+
+
+def _escape_resume_blocked(response, *, inspect_session=False):
+    if not inspect_session:
+        return _escape_build_display == (_escape_build_key(response), True)
+    from ..core.escape_capability import resume_blocked
+    from ..core.facade import runner
+    return resume_blocked(runner.backend, response)
+
+
 def _geometry_edit_blocks(cls):
     from ..core.bone_geometry_edit import active
     if (bone_capture_active() or active_joint_capture() is not None):
-        cls.poll_message_set("Bone capture is running")
+        cls.poll_message_set(iface_("Bone capture is running"))
         return True
     if not active():
         return False
@@ -207,6 +223,9 @@ def _find_missing_pc2_paths(context) -> list[str]:
         ``bpy.path.abspath`` — the file Blender plays back.
       * CURVE: the basename-derived ``get_pc2_path(key)`` — curves have no
         modifier, playback reads this path directly.
+      * Hair Curves with ``ContactSolverCache``: the same canonical path.
+        Its modifier is a Geometry Nodes group holding no path, and playback
+        reads the file by key as it does for a curve.
 
     The scope is load-bearing, and it is the same scope
     ``scene_has_solver_cache`` takes. A ``ContactSolverCache`` outlives its
@@ -247,6 +266,15 @@ def _find_missing_pc2_paths(context) -> list[str]:
     saw_modifier = False
     active_uuids = assigned_uuids_in_active_groups(context.scene)
     for obj in bpy.data.objects:
+        if obj.type == "CURVES":
+            if obj.modifiers.get(MODIFIER_NAME) is None:
+                continue
+            key = object_pc2_key_readonly(obj)
+            if key not in active_uuids:
+                continue
+            saw_modifier = True
+            candidates.append(get_pc2_path(key))
+            continue
         if obj.type != "MESH":
             continue
         mod = obj.modifiers.get(MODIFIER_NAME)
@@ -305,7 +333,43 @@ def _find_missing_pc2_paths(context) -> list[str]:
     return missing
 
 
-def _detect_pc2_basename_mismatch(context):
+_MISMATCH_SCAN_CACHE: dict[str, object] = {
+    "key": None,
+    "ts": 0.0,
+    "value": None,
+}
+# P5: the Solver panel calls this detector inside draw() whenever a missing
+# PC2 warning is on screen. A realpath() per modifier on Windows costs a
+# getfinalpathname/readlink/stat chain per proxy (571 x ~0.7 ms measured in a
+# 756-bone / 571-proxy scene), so the whole panel redraw took ~0.5 s and every
+# pose-drag frame hitched. The detector is now cached on the same cheap
+# scene/state key as the panel diagnostics and resolves paths lexically; the
+# short TTL only re-checks the filesystem so a folder copied in from outside
+# Blender still surfaces within one second.
+_MISMATCH_SCAN_TTL_S = 1.0
+
+
+def _mismatch_cache_key(context):
+    scene = getattr(context, "scene", None)
+    state = get_addon_data(scene).state if scene is not None and has_addon_data(scene) else None
+    return (
+        scene.as_pointer() if scene is not None else 0,
+        len(bpy.data.objects),
+        len(scene.objects) if scene is not None else 0,
+        int(getattr(state, "overlay_version", 0)) if state is not None else 0,
+        bpy.data.filepath,
+    )
+
+
+def invalidate_solver_panel_diagnostics():
+    """Drop the cached panel diagnostics/mismatch scan after a filesystem change."""
+    _SOLVER_PANEL_SCAN_CACHE["key"] = None
+    _MISMATCH_SCAN_CACHE["key"] = None
+    _MISMATCH_SCAN_CACHE["ts"] = 0.0
+    _MISMATCH_SCAN_CACHE["value"] = None
+
+
+def _detect_pc2_basename_mismatch(context, *, use_cache=True):
     """``(old_name, new_name)`` when every ``ContactSolverCache`` modifier
     points into a single ``data/<old_name>/`` folder that differs from
     the current .blend basename, else ``None``.
@@ -325,9 +389,28 @@ def _detect_pc2_basename_mismatch(context):
     """
     if not bpy.data.filepath:
         return None
+    key = None
+    if use_cache:
+        key = _mismatch_cache_key(context)
+        cached = _MISMATCH_SCAN_CACHE
+        if cached["key"] == key and (time.monotonic() - cached["ts"]) < _MISMATCH_SCAN_TTL_S:
+            return cached["value"]
+    value = _detect_pc2_basename_mismatch_uncached(context)
+    if use_cache:
+        _MISMATCH_SCAN_CACHE.update(key=key, ts=time.monotonic(), value=value)
+    return value
+
+
+def _detect_pc2_basename_mismatch_uncached(context):
     blend_dir = os.path.dirname(bpy.data.filepath)
     current = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
-    expected_root = os.path.realpath(os.path.join(blend_dir, "data"))
+    data_root = os.path.join(blend_dir, "shower1_data")
+    expected_root = os.path.realpath(data_root)
+    expected_root_lex = os.path.normcase(os.path.normpath(os.path.abspath(data_root)))
+    # Realpath only expands symlinks/short names when the blend directory
+    # itself is not already in plain absolute form. When it is plain, lexical
+    # normalisation is authoritative and avoids per-modifier syscalls.
+    root_is_plain = os.path.normcase(os.path.normpath(expected_root)) == expected_root_lex
     active_uuids = assigned_uuids_in_active_groups(context.scene)
 
     old_names: set[str] = set()
@@ -339,10 +422,16 @@ def _detect_pc2_basename_mismatch(context):
             continue
         if object_pc2_key_readonly(obj) not in active_uuids:
             continue
-        abs_path = os.path.realpath(bpy.path.abspath(mod.filepath, library=mod.id_data.library))
-        parent = os.path.dirname(abs_path)
-        if os.path.dirname(parent) != expected_root:
-            continue
+        abs_path = bpy.path.abspath(mod.filepath, library=mod.id_data.library)
+        if root_is_plain:
+            parent = os.path.dirname(os.path.normpath(abs_path))
+            if os.path.normcase(os.path.dirname(parent)) != expected_root_lex:
+                continue
+        else:
+            abs_path = os.path.realpath(abs_path)
+            parent = os.path.dirname(abs_path)
+            if os.path.dirname(parent) != expected_root:
+                continue
         name = os.path.basename(parent)
         if name:
             old_names.add(name)
@@ -352,7 +441,7 @@ def _detect_pc2_basename_mismatch(context):
     (old_name,) = old_names
     if old_name == current:
         return None
-    if not os.path.isdir(os.path.join(blend_dir, "data", old_name)):
+    if not os.path.isdir(os.path.join(blend_dir, "shower1_data", old_name)):
         return None
     return (old_name, current)
 
@@ -540,7 +629,7 @@ def _scene_has_enabled_bone_dynamics(scene):
 
 
 class SOLVER_OT_RecoverBoneConnections(Operator):
-    bl_idname = "ppf.recover_pending_connections"
+    bl_idname = "s1_ppf.recover_pending_connections"
     bl_label = "恢复骨骼连接"
     bl_description = "恢复失败的骨骼连接事务；如骨骼已被修改则不会覆盖"
 
@@ -563,6 +652,62 @@ class SOLVER_OT_RecoverBoneConnections(Operator):
         return {'FINISHED'}
 
 
+_SOLVER_PANEL_SCAN_CACHE: dict[str, object] = {
+    "key": None,
+    "has_dynamic": False,
+    "missing_pc2": (),
+    "orphan_names": (),
+    "pc2_mismatch": None,
+}
+
+
+def _solver_panel_scan_key(context, state=None):
+    scene = context.scene
+    if scene is None:
+        return None
+    if state is None and has_addon_data(scene):
+        state = get_addon_data(scene).state
+    return (
+        scene.as_pointer(),
+        len(bpy.data.objects),
+        len(scene.objects),
+        int(getattr(state, "overlay_version", 0)) if state is not None else 0,
+        bpy.data.filepath,
+        len(getattr(state, "fetched_frame", ())) if state is not None else 0,
+    )
+
+
+def _cached_solver_panel_diagnostics(context, state=None):
+    """Event-keyed diagnostics cache: no time-based rescan at all.
+
+    The cache is reused while the cheap state key is unchanged, so a panel
+    that is merely left open (idle) performs one scan, not a periodic one.
+    Every scene/group/overlay/fetched-frame change alters the key and forces
+    a fresh scan on the next draw."""
+    scene = context.scene
+    if scene is None:
+        return False, (), (), None
+    key = _solver_panel_scan_key(context, state)
+    if _SOLVER_PANEL_SCAN_CACHE["key"] == key:
+        return (
+            _SOLVER_PANEL_SCAN_CACHE["has_dynamic"],
+            _SOLVER_PANEL_SCAN_CACHE["missing_pc2"],
+            _SOLVER_PANEL_SCAN_CACHE["orphan_names"],
+            _SOLVER_PANEL_SCAN_CACHE["pc2_mismatch"],
+        )
+    has_dynamic = has_simulatable_dynamics(scene) or _scene_has_enabled_bone_dynamics(scene)
+    missing_pc2 = tuple(_find_missing_pc2_paths(context))
+    orphan_names = tuple(obj.name for obj in find_orphan_solver_caches(scene))
+    # P5: resolve the rename-migration hint in the same cached pass as the
+    # missing-file scan instead of re-walking all objects inside draw().
+    pc2_mismatch = _detect_pc2_basename_mismatch(context) if missing_pc2 else None
+    _SOLVER_PANEL_SCAN_CACHE.update(
+        key=key, has_dynamic=has_dynamic, missing_pc2=missing_pc2,
+        orphan_names=orphan_names, pc2_mismatch=pc2_mismatch,
+    )
+    return has_dynamic, missing_pc2, orphan_names, pc2_mismatch
+
+
 class SOLVER_PT_SolverPanel(Panel):
     @classmethod
     def poll(cls, context):
@@ -570,7 +715,7 @@ class SOLVER_PT_SolverPanel(Panel):
         return classic_visible(context) and cls.content_poll(context)
 
     bl_label = "Solver"
-    bl_idname = "SSH_PT_SolverPanel"
+    bl_idname = "S1_SSH_PT_SolverPanel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = get_category_name()
@@ -592,15 +737,15 @@ class SOLVER_PT_SolverPanel(Panel):
             box.label(text=", ".join(pending_names))
             box.label(text="选择原骨架并恢复；修改冲突不会被覆盖")
             if pending_active:
-                box.operator("ppf.recover_pending_connections", icon='LOOP_BACK')
-        warning = context.scene.get("ppf_bone_pose_save_warning")
+                box.operator("s1_ppf.recover_pending_connections", icon='LOOP_BACK')
+        warning = context.scene.get("s1_bone_pose_save_warning")
         if warning:
             box = layout.box()
             box.alert = True
             box.label(text="Bone cache was NOT migrated", icon='ERROR')
             box.label(text="Keep the old cache; Save As to a new filename.")
             box.label(text=str(warning))
-        has_dynamic = has_simulatable_dynamics(context.scene) or _scene_has_enabled_bone_dynamics(context.scene)
+        has_dynamic, missing_pc2, orphan_names, mismatch = _cached_solver_panel_diagnostics(context, state)
         box = layout.box()
         # Every button in this box encodes the scene with cbor2, so an install
         # whose bundled wheel never landed can do nothing here. Saying so on
@@ -616,23 +761,25 @@ class SOLVER_PT_SolverPanel(Panel):
         row = box.row()
         row.operator(SOLVER_OT_Transfer.bl_idname, icon="EXPORT")
         row.operator(SOLVER_OT_UpdateParams.bl_idname, icon="OPTIONS")
+        response = com.info.response
         row = box.row()
         row.operator(SOLVER_OT_Run.bl_idname, icon="PLAY")
         row.operator(SOLVER_OT_ResumeFrom.bl_idname, icon="PREV_KEYFRAME", text=iface_("续算 / 延长动画"))
-        if com.info.response.get("resume_block_reason") == "CHECKPOINTS_FROM_PREVIOUS_BUILD":
-            box.label(text=iface_("参数已更新，旧断点只保留供查看。请重新运行。"), icon="INFO")
-        elif com.info.response.get("resume_block_reason") == "PDRD_OBJECT_DRIVE_RESUME":
-            box.label(text=iface_("刚体关键帧或锚点的连续状态与当前断点不兼容，请从头运行。"), icon="INFO")
-        elif com.is_connected() and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE, RemoteStatus.SIMULATION_FAILED) and not any(f > 0 for f in com.saved_state_frames()):
-            box.label(text=iface_("无可续算状态：启用完成时保存状态后重新运行"), icon="INFO")
+        if not (state.allow_local_penetration or _escape_resume_blocked(response)):
+            if response.get("resume_block_reason") == "CHECKPOINTS_FROM_PREVIOUS_BUILD":
+                box.label(text=iface_("参数已更新，旧断点只保留供查看。请重新运行。"), icon="INFO")
+            elif com.info.response.get("resume_block_reason") == "PDRD_OBJECT_DRIVE_RESUME":
+                box.label(text=iface_("刚体关键帧或锚点的连续状态与当前断点不兼容，请从头运行。"), icon="INFO")
+            elif com.is_connected() and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE, RemoteStatus.SIMULATION_FAILED) and not any(f > 0 for f in com.saved_state_frames()):
+                box.label(text=iface_("无可续算状态：启用完成时保存状态后重新运行"), icon="INFO")
 
         row = box.row()
         row.operator(SOLVER_OT_FetchData.bl_idname, icon="IMPORT")
         row.operator(SOLVER_OT_DeleteRemoteData.bl_idname, icon="TRASH")
 
         row = box.row()
-        row.operator("solver.bake_all_animation", icon="ACTION")
-        row.operator("solver.bake_all_single_frame", icon="KEYFRAME")
+        row.operator("s1_solver.bake_all_animation", icon="ACTION")
+        row.operator("s1_solver.bake_all_single_frame", icon="KEYFRAME")
 
         row = box.row()
         row.operator(SOLVER_OT_ClearAnimation.bl_idname, icon="OBJECT_ORIGIN")
@@ -651,19 +798,17 @@ class SOLVER_PT_SolverPanel(Panel):
             row.label(text=iface_("自动取帧暂停，请重试" if fetch_paused
                                  else "已暂停实时跟随，可查看历史帧"), icon="PAUSE")
             row = box.row()
-            row.operator("ppf.resume_live_follow", icon="PLAY", text=iface_("恢复实时跟随"))
+            row.operator("s1_ppf.resume_live_follow", icon="PLAY", text=iface_("恢复实时跟随"))
 
         # Surface missing PC2 files so the user can copy data/<basename>/
         # into place after a rename/duplicate. File-level check (not dir)
         # because an empty data/ directory can still exist.
-        missing_pc2 = _find_missing_pc2_paths(context)
         if missing_pc2:
             row = box.row()
             row.label(
                 text=iface_("Data path: {path} does not exist.").format(path=missing_pc2[0]),
                 icon="ERROR",
             )
-            mismatch = _detect_pc2_basename_mismatch(context)
             if mismatch:
                 old_name, new_name = mismatch
                 row = box.row()
@@ -675,18 +820,21 @@ class SOLVER_PT_SolverPanel(Panel):
             list_box = box.box()
             list_box.label(text=iface_("Missing files ({count}):").format(count=len(missing_pc2)))
             col = list_box.column(align=True)
-            for path in missing_pc2:
-                col.label(text=path)
+            preview_limit = 3
+            for path in missing_pc2[:preview_limit]:
+                col.label(text=os.path.basename(path))
+            remaining = len(missing_pc2) - preview_limit
+            if remaining > 0:
+                col.label(text=iface_("... and {count} more").format(count=remaining))
 
         # A cache modifier on an object no group claims. Every gate above
         # ignores it on purpose, so name it here: otherwise it is an
         # addon-created modifier, usually with a filepath that resolves to
         # nothing, that the addon will neither act on nor admit exists.
-        orphans = find_orphan_solver_caches(context.scene)
-        if orphans:
-            names = ", ".join(repr(obj.name) for obj in orphans[:3])
-            if len(orphans) > 3:
-                names += iface_(", +{count} more").format(count=len(orphans) - 3)
+        if orphan_names:
+            names = ", ".join(repr(name) for name in orphan_names[:3])
+            if len(orphan_names) > 3:
+                names += iface_(", +{count} more").format(count=len(orphan_names) - 3)
             col = box.column(align=True)
             col.label(
                 text=iface_("Stale cache on {names}").format(names=names),
@@ -699,7 +847,7 @@ class SOLVER_PT_SolverPanel(Panel):
             done, total, status, _ = bake_progress_snapshot()
             _draw_progress(
                 box, done, total, status or "Baking...", "TIME",
-                None if bake_scene_locked() else "solver.bake_abort",
+                None if bake_scene_locked() else "s1_solver.bake_abort",
                 count_text=iface_("{done}/{total} work items").format(done=done, total=total),
             )
 
@@ -711,7 +859,7 @@ class SOLVER_PT_SolverPanel(Panel):
             title = (iface_("Preparing combined capture...") if frame is None else
                      iface_("Scene frame {frame} | shared pass").format(frame=frame))
             _draw_progress(box, joint["done"], joint["total"], title, "REC",
-                           "solver.capture_abort" if joint["st_total"] else "solver.pin_capture_abort",
+                           "s1_solver.capture_abort" if joint["st_total"] else "s1_solver.pin_capture_abort",
                            capture_samples=True)
             if joint["st_total"]:
                 box.label(text=iface_("Static samples: {done}/{total}").format(
@@ -735,7 +883,7 @@ class SOLVER_PT_SolverPanel(Panel):
                 total,
                 status or "Capturing...",
                 "REC",
-                "solver.capture_abort",
+                "s1_solver.capture_abort",
                 capture_samples=active,
             )
 
@@ -751,11 +899,11 @@ class SOLVER_PT_SolverPanel(Panel):
                 total,
                 status or "Capturing pin...",
                 "REC",
-                "solver.pin_capture_abort",
+                "s1_solver.pin_capture_abort",
                 capture_samples=active,
             )
             if pin_capture_stop_save_failed():
-                box.operator("solver.pin_capture_abort", text="丢弃未完成进度", icon="X").save_partial = False
+                box.operator("s1_solver.pin_capture_abort", text="丢弃未完成进度", icon="X").save_partial = False
 
         # Show missing frames warning (not during simulation)
         response = com.info.response
@@ -802,9 +950,9 @@ class SOLVER_PT_SolverPanel(Panel):
         box.label(text="Deformations", icon="MOD_SIMPLEDEFORM")
         batch_control = box.row(align=True)
         batch_control.enabled = not (is_capture_running() or is_pin_capture_running() or (bone_capture_active() or active_joint_capture() is not None))
-        batch_control.prop(context.window_manager, "ppf_capture_frame_batch")
+        batch_control.prop(context.window_manager, "s1_capture_frame_batch")
         if has_bones(context):
-            batch_control.prop(context.window_manager, "ppf_capture_bones_in_batch")
+            batch_control.prop(context.window_manager, "s1_capture_bones_in_batch")
         box.operator(
             SOLVER_OT_RecaptureAllDeformations.bl_idname, icon="FILE_REFRESH"
         )
@@ -831,12 +979,12 @@ class SOLVER_PT_SolverPanel(Panel):
             if not com.is_connected():
                 box.label(text="Connect to server to export/delete", icon="INFO")
             row = box.row(align=True)
-            row.operator("solver.jupyter_export", icon="EXPORT")
-            row.operator("solver.jupyter_open", icon="URL")
-            row.operator("solver.jupyter_delete", icon="TRASH")
+            row.operator("s1_solver.jupyter_export", icon="EXPORT")
+            row.operator("s1_solver.jupyter_open", icon="URL")
+            row.operator("s1_solver.jupyter_delete", icon="TRASH")
             row = box.row(align=True)
-            row.operator("debug.transfer_without_build", icon="ARROW_LEFTRIGHT", text="Transfer without Build")
-            row.operator("debug.build", icon="MOD_BUILD")
+            row.operator("s1_debug.transfer_without_build", icon="ARROW_LEFTRIGHT", text="Transfer without Build")
+            row.operator("s1_debug.build", icon="MOD_BUILD")
             row = box.row()
             row.prop(state, "jupyter_port", text="Port")
 
@@ -877,7 +1025,7 @@ class SOLVER_OT_Transfer(AsyncOperator):
     param.pickle without touching cached artifacts (tetrahedralization,
     BVH, mesh caches). Use ``Delete Remote Data`` to wipe everything."""
 
-    bl_idname = "solver.transfer"
+    bl_idname = "s1_solver.transfer"
     bl_label = "Transfer"
     bl_description = "Transfer the scene and parameters to the solver"
 
@@ -894,7 +1042,7 @@ class SOLVER_OT_Transfer(AsyncOperator):
         if _geometry_edit_blocks(cls):
             return False
         response = com.info.response
-        has_dynamic = has_simulatable_dynamics(context.scene) or _scene_has_enabled_bone_dynamics(context.scene)
+        has_dynamic, _missing_pc2, _orphan_names, _mismatch = _cached_solver_panel_diagnostics(context)
         # ``status.ready()`` is a protocol-version check only; it
         # returns True for every active operation (BUILDING, FETCHING,
         # STARTING_SOLVER, ...). ``status.in_progress()`` is the
@@ -920,6 +1068,25 @@ class SOLVER_OT_Transfer(AsyncOperator):
         if available(context.scene):
             self.report({"ERROR"}, "请先选择恢复单帧烘焙前的模拟，或保留单帧结果并结束恢复。")
             return {"CANCELLED"}
+        self._escape_requested = get_addon_data(context.scene).state.allow_local_penetration
+        if any(item.included and getattr(item, "static_soft_loki_mode", False)
+               for group in iterate_active_object_groups(context.scene)
+               if group.object_type == "STATIC" and group.enable_soft_constraint
+               for item in group.assigned_objects):
+            from ..core.escape_capability import unavailable_reason
+            from ..core.facade import runner
+            reason = unavailable_reason(runner.backend, com.info.response, loki=True)
+            if reason:
+                self.report({"ERROR"}, reason)
+                return {"CANCELLED"}
+        if self._escape_requested:
+            from ..core.escape_capability import unavailable_reason
+            from ..core.facade import runner
+            response = com.info.response
+            reason = unavailable_reason(runner.backend, response)
+            if reason:
+                self.report({"ERROR"}, reason)
+                return {"CANCELLED"}
         error = _check_project_name_sync(context)
         if error:
             self.report({"ERROR"}, error)
@@ -955,7 +1122,7 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._upload_capture_files = {}
         self._upload_mode = context.mode
         self._upload_layer = context.view_layer.as_pointer()
-        self._stage_timer_interval = 0.02
+        self._stage_timer_interval = 0.002
         self._stage_next_tick = 0.0
         stages = []
         if getattr(self, "sliced_bones", False):
@@ -975,8 +1142,11 @@ class SOLVER_OT_Transfer(AsyncOperator):
             self._bone_stage = SlicedBoneStage(context)
         stage = self._bone_stage
         if stage.tick(context):
-            label = iface_("Sampling bone motion: {done}/{total} frames")
-            encode_progress.update(0, label.format(done=stage.next, total=stage.count))
+            now = time.monotonic()
+            if now - getattr(self, '_last_bone_progress', 0.0) >= 0.15:
+                label = iface_("Sampling bone motion: {done}/{total} frames")
+                encode_progress.update(0, label.format(done=stage.next, total=stage.count))
+                self._last_bone_progress = now
             return STAGE_PENDING
 
     def modal(self, context, event):
@@ -1006,7 +1176,10 @@ class SOLVER_OT_Transfer(AsyncOperator):
     def _stage_encode_geometry(self, context):
         from ..core.async_op import STAGE_PENDING
         from ..core.encoder import _capture_binding_stamp, _require_capture_binding_stamp
+        from ..core.encoder import captured_bone_motion
         from ..core.capture_provenance import observe_transfer_capture_files
+        if get_addon_data(context.scene).state.allow_local_penetration != self._escape_requested:
+            raise StageAbort("脱困开关在传输期间发生变化，请重新传输", "WARNING")
         if self._upload_capture_stamp is None:
             self._upload_capture_stamp = _capture_binding_stamp(context.scene)
         try:
@@ -1016,10 +1189,19 @@ class SOLVER_OT_Transfer(AsyncOperator):
                         raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
                     with self._bone_stage.encoding(context):
                         prepared = prepare_upload(context, bone_motion=self._bone_stage)
+                        # Flush all Transfer-queued depsgraph tags while the
+                        # active capture is guarded, before publishing.
+                        with captured_bone_motion.evaluating(captured_bone_motion._captured):
+                            context.view_layer.update()
+                    self._bone_stage.publish_if_complete(context)
                 else:
                     prepared = self._advance_upload_steps(context)
                     if prepared is None:
                         return STAGE_PENDING
+                    pending_motion = self._captured_bone_motion
+                    if pending_motion is not None:
+                        with captured_bone_motion.evaluating(pending_motion):
+                            context.view_layer.update()
             _require_capture_binding_stamp(context.scene, self._upload_capture_stamp)
             motion = self._captured_bone_motion
             if motion is not None:
@@ -1049,7 +1231,6 @@ class SOLVER_OT_Transfer(AsyncOperator):
         if self._upload_steps is None:
             if frame != self._transfer_frame:
                 raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
-            context.view_layer.update()
             captured_pdrd_motion.discard_refresh()
             self._captured_pdrd_motion = captured_pdrd_motion.for_encode(context)
             if self._captured_pdrd_motion is not None:
@@ -1065,7 +1246,7 @@ class SOLVER_OT_Transfer(AsyncOperator):
                 or (self._upload_stamp is not None and current_stamp != self._upload_stamp)):
             raise ValueError(iface_("Transfer cancelled because the timeline, mode or handlers changed"))
 
-        deadline = time.monotonic() + 0.025
+        deadline = time.monotonic() + 0.11
         while True:
             try:
                 with (captured_bone_motion.evaluating(self._captured_bone_motion),
@@ -1076,8 +1257,11 @@ class SOLVER_OT_Transfer(AsyncOperator):
                 captured_pdrd_motion.commit_refresh(context)
                 cancel_upload_steps()
                 return finished.value
-            encode_progress.update(0, iface_(label).format(done=done, total=total))
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now - getattr(self, '_last_upload_progress', 0.0) >= 0.15:
+                encode_progress.update(0, iface_(label).format(done=done, total=total))
+                self._last_upload_progress = now
+            if now >= deadline:
                 frame = context.scene.frame_current, context.scene.frame_subframe
                 self._upload_stamp = frame, _callback_token()
                 return None
@@ -1116,6 +1300,8 @@ class SOLVER_OT_Transfer(AsyncOperator):
             stage.close()
             self._bone_stage = None
         state = get_addon_data(context.scene).state
+        if getattr(state, "allow_local_penetration", False) != getattr(self, "_escape_requested", False):
+            raise StageAbort("脱困开关在传输期间发生变化，请重新传输", "WARNING")
         state.commit_pending_mesh_hash()
         if self._origin_changed(context):
             raise StageAbort(_origin_cancel_message(self), 'WARNING')
@@ -1217,6 +1403,7 @@ class SOLVER_OT_Transfer(AsyncOperator):
         return com.is_aborting()
 
     def on_complete(self, context):
+        global _escape_build_display
         from ..models.console import console as _console
         _console.write(f"[Transfer] complete: {com.info.status.value}")
         upload_id = com._engine.state.server_upload_id
@@ -1225,19 +1412,34 @@ class SOLVER_OT_Transfer(AsyncOperator):
         if listener is not None:
             com._engine.remove_listener(listener)
             self._transfer_upload_listener = None
+        if (getattr(self, "_escape_requested", False)
+                and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE)):
+            from ..core.escape_capability import local_session_matches_switch
+            from ..core.facade import runner
+            if (not getattr(self, "_transfer_upload_acknowledged", False)
+                    or not upload_id or upload_id == previous
+                    or not local_session_matches_switch(runner.backend, com.info.response, True)):
+                self.report({"ERROR"}, "传输后未确认「允许穿透」已启用，请确认求解器版本后重试")
+                return
+            _console.write("本次求解已配置「允许穿透」，优先跑完。事件记录位于 session/output/ppf_escape_events.jsonl")
+        if (getattr(self, "_transfer_upload_acknowledged", False) and upload_id and upload_id != previous
+                and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE)):
+            from ..core.fetch_identity import remember_completed_upload
+            remember_completed_upload(context.scene, com.project_name, com._engine.state, previous)
+            _escape_build_display = (_escape_build_key(com.info.response), getattr(self, "_escape_requested", False))
         if (getattr(self, "_transfer_upload_acknowledged", False)
                 and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE)
                 and (not isinstance(previous, str) or not isinstance(upload_id, str)
                      or not upload_id or upload_id != previous)
-                and "ppf_single_bake_session_stale" in context.scene):
-            del context.scene["ppf_single_bake_session_stale"]
+                and "s1_single_bake_session_stale" in context.scene):
+            del context.scene["s1_single_bake_session_stale"]
         report_build_outcome(self)
 
 
 class SOLVER_OT_Run(AsyncOperator):
     """Run the solver."""
 
-    bl_idname = "solver.run"
+    bl_idname = "s1_solver.run"
     bl_label = "Run"
     bl_description = "Start a new simulation from the scene transferred to the solver."
 
@@ -1269,9 +1471,19 @@ class SOLVER_OT_Run(AsyncOperator):
             and not is_running(response)
             and not SOLVER_OT_ClearAnimation.poll(context)
         )
+        if base and _escape_build_display[0] == _escape_build_key(response):
+            if bool(get_addon_data(context.scene).state.allow_local_penetration) != _escape_build_display[1]:
+                cls.poll_message_set("「允许穿透」已更改，请先重新传输。")
+                return False
         return base
 
     def execute(self, context):
+        from ..core.escape_capability import local_session_matches_switch
+        from ..core.facade import runner
+        state = get_addon_data(context.scene).state
+        if not local_session_matches_switch(runner.backend, com.info.response, state.allow_local_penetration):
+            self.report({"ERROR"}, "当前求解的脱困设置与面板不一致，请重新传输")
+            return {"CANCELLED"}
         try:
             stop_for_edit(context)
         except TimelineBusyError as exc:
@@ -1281,11 +1493,15 @@ class SOLVER_OT_Run(AsyncOperator):
         if error:
             self.report({"ERROR"}, error)
             return {"CANCELLED"}
-        _warn_if_mesh_topology_stale(self, context)
-        # The click-time drift check re-encodes the scene (compute_data_hash),
-        # which is the same heavy main-thread work as Transfer, so stage it
-        # behind a labeled progress bar instead of freezing on the click. The
-        # final stage starts the solver; after it the modal waits on the sim.
+        # The click-time drift checks re-encode the scene. Each stage now
+        # drives a time-sliced generator against a tight modal timer so the
+        # window keeps repainting and the progress label advances instead of
+        # freezing the Blender process for the whole encode.
+        self._run_task_gen = None
+        self._run_task_key = None
+        self._run_task_cache = {}
+        self._run_task_frame = None
+        self._stage_timer_interval = 0.002
         self.start_stages(context, [
             ("Checking scene geometry...", self._stage_check_geometry),
             ("Checking parameters...", self._stage_check_params),
@@ -1293,28 +1509,104 @@ class SOLVER_OT_Run(AsyncOperator):
         ])
         return {"RUNNING_MODAL"}
 
+    def _close_run_task(self):
+        gen = getattr(self, "_run_task_gen", None)
+        self._run_task_gen = None
+        self._run_task_key = None
+        self._run_task_observed_frame = None
+        if gen is not None:
+            try:
+                gen.close()
+            except Exception:
+                pass
+
+    def _drive_run_task(self, context, key, steps, *, budget_s=0.11):
+        """Advance one hashing generator for a short slice; STAGE_PENDING if unfinished."""
+        from ..core.async_op import STAGE_PENDING
+        from ..models.bone_bindings import bone_frame_cache
+        if getattr(self, "_run_task_key", None) != key or getattr(self, "_run_task_gen", None) is None:
+            self._close_run_task()
+            self._run_task_gen = steps
+            self._run_task_key = key
+            self._run_task_cache = {}
+            self._run_task_frame = None
+            self._run_task_observed_frame = None
+        gen = self._run_task_gen
+        cache = self._run_task_cache
+        observed = getattr(self, "_run_task_observed_frame", None)
+        if observed is not None:
+            current = (context.scene.frame_current, context.scene.frame_subframe)
+            if current != observed:
+                self._close_run_task()
+                raise StageAbort(iface_(
+                    "Timeline changed while checking the scene; click Run again."), "WARNING")
+        deadline = time.perf_counter() + budget_s
+        while True:
+            frame = (context.scene.frame_current, context.scene.frame_subframe)
+            if frame != self._run_task_frame:
+                cache.clear()
+                self._run_task_frame = frame
+            try:
+                # Keep the cache active only while the generator runs inside
+                # next(); it is reset before control returns to Blender.
+                with bone_frame_cache(cache):
+                    step = next(gen)
+            except StopIteration as finished:
+                value = finished.value
+                self._close_run_task()
+                return value
+            except BaseException:
+                self._close_run_task()
+                raise
+            self._run_task_observed_frame = (
+                context.scene.frame_current, context.scene.frame_subframe)
+            now = time.monotonic()
+            if now - getattr(self, '_last_run_progress', 0.0) >= 0.15:
+                if isinstance(step, tuple) and len(step) == 3:
+                    template, done_n, total_n = step
+                    try:
+                        label = iface_(str(template)).format(done=done_n, total=total_n)
+                    except (KeyError, IndexError, ValueError):
+                        label = iface_(str(template))
+                    encode_progress.update(self._stage_index, label)
+                elif step:
+                    encode_progress.update(self._stage_index, iface_(str(step)))
+                self._last_run_progress = now
+            if time.perf_counter() >= deadline:
+                return STAGE_PENDING
+
     def _stage_check_geometry(self, context):
         try:
             stop_for_edit(context)
         except TimelineBusyError as exc:
             raise StageAbort(str(exc))
-        # Refuse the run when the live encoded data no longer matches what
-        # the server echoed on its last status response. ``poll`` deliberately
-        # ignores hashes so the button is always actionable; the user lands
-        # here when their geometry edits haven't been pushed yet.
-        try:
-            from ..core.encoder.captured_bone_motion import preserve_during_output
+        from ..core.async_op import STAGE_PENDING
+        from ..core.encoder.mesh import compute_data_hash_steps
+        from ..core.encoder.captured_bone_motion import preserve_during_output
+
+        def steps():
             with preserve_during_output(context):
-                local_data = compute_data_hash(context)
+                return (yield from compute_data_hash_steps(context, chunked=True))
+
+        try:
+            local_data = self._drive_run_task(context, "geometry", steps())
         except (Cbor2NotInstalledError, ValueError) as e:
             # The panel's repair branch reads `com.error`, so a dialog the
             # artist dismisses would otherwise take the repair with it.
             com.set_error(str(e))
             popup_transfer_error(e)
             raise StageAbort(str(e))
+        if local_data is STAGE_PENDING:
+            return STAGE_PENDING
+        # Same stale-topology warning as before, now after the slice.
+        _warn_if_mesh_topology_stale(self, context)
         from ..core.facade import engine
         server_data = engine.state.server_data_hash
         if server_data and local_data != server_data:
+            cyclic_message = _cyclic_geometry_drift_message(context)
+            if cyclic_message:
+                com.set_error(cyclic_message)
+                raise StageAbort(cyclic_message)
             raise StageAbort(
                 iface_(
                     "Geometry has changed since the last transfer. "
@@ -1327,25 +1619,70 @@ class SOLVER_OT_Run(AsyncOperator):
             stop_for_edit(context)
         except TimelineBusyError as exc:
             raise StageAbort(str(exc))
-        try:
-            from ..core.encoder.captured_bone_motion import preserve_during_output
+        from ..core.async_op import STAGE_PENDING
+        from ..core.encoder import captured_bone_motion
+        from ..core.encoder.params import compute_param_hash_steps, describe_param_drift
+        from ..core.encoder.captured_bone_motion import preserve_during_output
+
+        param_tree_out = {}
+
+        def steps():
+            # Reuse the Transfer-published bone capture when its signature still
+            # matches; consume() refuses a changed bone/scene input, so the
+            # encoder falls back to resampling instead of replaying stale keys.
+            motion = captured_bone_motion.for_transfer(context)
             with preserve_during_output(context):
-                local_param = compute_param_hash(context)
+                return (yield from compute_param_hash_steps(
+                    context, chunked=True, bone_motion=motion,
+                    tree_out=param_tree_out))
+
+        try:
+            local_param = self._drive_run_task(context, "params", steps())
         except (Cbor2NotInstalledError, ValueError) as e:
-            # Same treatment as the geometry check above: a refusal here is
-            # the artist's to act on, so it sets the panel error rather than
-            # reaching the generic encode-failure fallback.
             com.set_error(str(e))
+            popup_transfer_error(e)
             raise StageAbort(str(e))
+        if local_param is STAGE_PENDING:
+            return STAGE_PENDING
         from ..core.facade import engine
         server_param = engine.state.server_param_hash
         if server_param and local_param != server_param:
-            raise StageAbort(
-                iface_(
+            changed = describe_param_drift(server_param, param_tree_out.get("tree"))
+            if (any(entry.startswith("ppf_escape_v1 ->") for entry in changed)
+                    or (not changed and get_addon_data(context.scene).state.allow_local_penetration)):
+                raise StageAbort("脱困设置或求解参数已变化，请重新传输")
+            if changed:
+                print("[PPF param drift] changed sections: " + "; ".join(changed), flush=True)
+                labels = []
+                for entry in changed:
+                    label = entry.split(" -> ", 1)[-1]
+                    labels.append(label)
+                message = iface_(
+                    "Parameters have changed since the last transfer. "
+                    "Click \"Update Params\" before running."
+                ) + "（变动项：" + "、".join(labels) + "）"
+            else:
+                message = iface_(
                     "Parameters have changed since the last transfer. "
                     "Click \"Update Params\" before running."
                 )
-            )
+            raise StageAbort(message)
+
+    def _restore_poll_timer(self, context):
+        if getattr(self, "_stage_timer_interval", None) is not None:
+            from ..core.utils import get_timer_wait_time
+            try:
+                timer = context.window_manager.event_timer_add(
+                    get_timer_wait_time(), window=context.window)
+            except RuntimeError:
+                timer = None
+            if timer is not None:
+                try:
+                    context.window_manager.event_timer_remove(self._timer)
+                except (RuntimeError, ReferenceError):
+                    pass
+                self._timer = timer
+            self._stage_timer_interval = None
 
     def _stage_start_run(self, context):
         try:
@@ -1355,6 +1692,12 @@ class SOLVER_OT_Run(AsyncOperator):
         prepare_animation_targets(context, clear_existing=True)
         com.run(context)
         self.mark_remote_requested()
+        self._restore_poll_timer(context)
+
+    def cleanup_modal(self, context):
+        self._close_run_task()
+        self._stage_timer_interval = None
+        super().cleanup_modal(context)
 
     def is_complete(self) -> bool:
         status = com.info.status
@@ -1362,6 +1705,45 @@ class SOLVER_OT_Run(AsyncOperator):
             RemoteStatus.SIMULATION_IN_PROGRESS,
             RemoteStatus.STARTING_SOLVER,
         )
+
+    def on_complete(self, context):
+        if com.info.status not in (RemoteStatus.READY, RemoteStatus.RESUMABLE):
+            return
+        from ..core.escape_capability import finished_event
+        from ..core.facade import runner
+        from ..models.console import console
+        event = finished_event(runner.backend, com.info.response)
+        if event is not None:
+            opened, restored = event["opened"], event["restored"]
+            console.write(f"脱困记录显示本次求解临时放行 {opened} 次，恢复碰撞 {restored} 次。")
+            if event.get("duration_warning") is True:
+                console.write("部分接触的放行时间超过常规限值，已继续求解。")
+            if event.get("simultaneous_warning") is True:
+                console.write("同时放行的接触数超过常规限值，已继续求解。")
+            if opened > restored:
+                warning = f"末帧仍有 {opened - restored} 处未恢复碰撞。已按设置保留结果，请检查穿插。"
+                console.write(warning)
+                self.report({"WARNING"}, warning)
+
+
+def _cyclic_geometry_drift_message(context):
+    """Return an actionable diagnostic only for same-frame dependency-cycle drift."""
+    from ..core.encoder.proxy_start import detect_non_idempotent_start_poses
+    state = get_addon_data(context.scene).state
+    try:
+        diagnostic = detect_non_idempotent_start_poses(context, state)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+        diagnostic = None
+    if not diagnostic:
+        return None
+    names, peak_m = diagnostic
+    preview = "、".join(names[:4])
+    return (
+        f"检测到骨架存在依赖循环或非幂等约束，导致同帧重算时几何漂移"
+        f"（{preview} 等共 {len(names)} 根骨骼，最大漂移 {peak_m:.3f} m），"
+        f"无法通过运行前几何校验。解决方法：① 先点击「捕获骨骼动作」冻结首帧与动作后再传输运行；"
+        f"② 或清理/烘焙骨架上的循环约束。"
+    )
 
 
 def _has_bone_checkpoint_authoring(context):
@@ -1375,7 +1757,7 @@ def _has_bone_checkpoint_authoring(context):
                for name in ("bone_uuid", "body_uuid", "joint_uuid", "group_uuid"))
         for obj in context.scene.objects if obj.type == "ARMATURE"
         for bone in obj.data.bones
-        for settings in [getattr(bone, "ppf_bone_physics", None)]
+        for settings in [getattr(bone, "s1_bone_physics", None)]
         if settings is not None
     )
 
@@ -1387,6 +1769,9 @@ def _validate_checkpoint_geometry(context):
     if not server_data:
         raise ValueError("RESUME_DATA_IDENTITY_UNAVAILABLE: reconnect to the sealed session")
     if compute_data_hash(context) != server_data:
+        cyclic_message = _cyclic_geometry_drift_message(context)
+        if cyclic_message:
+            raise ValueError(cyclic_message)
         raise ValueError(
             "RESUME_GEOMETRY_DRIFT: geometry changed; Transfer/Run a fresh generation")
 
@@ -1402,7 +1787,7 @@ def _latest_nonzero_checkpoint():
 class SOLVER_OT_Resume(AsyncOperator):
     """Resume the solver."""
 
-    bl_idname = "solver.resume"
+    bl_idname = "s1_solver.resume"
     bl_label = "Resume"
     bl_description = "Continue the simulation from a saved state on the solver."
 
@@ -1410,13 +1795,16 @@ class SOLVER_OT_Resume(AsyncOperator):
     auto_redraw: bool = True
 
     @classmethod
-    def poll(cls, _):
+    def poll(cls, context):
         if _geometry_edit_blocks(cls):
             return False
         if is_bake_running():
             return False
         status = com.info.status
         response = com.info.response
+        if get_addon_data(context.scene).state.allow_local_penetration or _escape_resume_blocked(response):
+            cls.poll_message_set(_ESCAPE_RESUME_BLOCKED)
+            return False
         # Resume stays available not only in the normal RESUMABLE state but also
         # after a failed simulation, as long as the server still holds at least
         # one saved checkpoint to load from. saved_state_frames() reads the
@@ -1435,6 +1823,9 @@ class SOLVER_OT_Resume(AsyncOperator):
         )
 
     def execute(self, context):
+        if _escape_resume_blocked(com.info.response, inspect_session=True):
+            self.report({"ERROR"}, _ESCAPE_RESUME_BLOCKED)
+            return {"CANCELLED"}
         try:
             stop_for_edit(context)
         except TimelineBusyError as exc:
@@ -1475,7 +1866,7 @@ _twist_resume_contract = None
 
 class SOLVER_OT_TwistUpgradeQuery(AsyncOperator):
     """Check whether the selected solver can upgrade a saved legacy state."""
-    bl_idname = "solver.twist_upgrade_query"
+    bl_idname = "s1_solver.twist_upgrade_query"
     bl_label = "连续累计扭转（旧缓存升级）"
     timeout = 30.0
     auto_redraw = True
@@ -1531,7 +1922,7 @@ class SOLVER_OT_TwistUpgradeQuery(AsyncOperator):
             self.report({'ERROR'}, str(exc))
             return
         _twist_resume_contract = contract
-        bpy.ops.solver.resume_from('INVOKE_DEFAULT', twist_upgrade=True)
+        bpy.ops.s1_solver.resume_from('INVOKE_DEFAULT', twist_upgrade=True)
 
 
 class SOLVER_OT_ResumeFrom(AsyncOperator):
@@ -1546,7 +1937,7 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
     Frames before the chosen point are kept; the rest are overwritten.
     """
 
-    bl_idname = "solver.resume_from"
+    bl_idname = "s1_solver.resume_from"
     bl_label = "Resume"
     bl_description = "Choose a saved frame to resume or extend the simulation. Earlier frames are kept; later frames are recomputed."
     twist_upgrade: BoolProperty(name="连续累计扭转", default=False, options={'HIDDEN', 'SKIP_SAVE'})
@@ -1555,13 +1946,16 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
     auto_redraw: bool = True
 
     @classmethod
-    def poll(cls, _):
+    def poll(cls, context):
         if _geometry_edit_blocks(cls):
             return False
         if is_bake_running():
             return False
         status = com.info.status
         response = com.info.response
+        if get_addon_data(context.scene).state.allow_local_penetration or _escape_resume_blocked(response):
+            cls.poll_message_set(_ESCAPE_RESUME_BLOCKED)
+            return False
         # Resume stays available not only in the normal RESUMABLE state but also
         # after a failed simulation, as long as the server still holds at least
         # one saved checkpoint to load from. saved_state_frames() reads the
@@ -1579,6 +1973,9 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
         )
 
     def invoke(self, context, event):
+        if _escape_resume_blocked(com.info.response, inspect_session=True):
+            self.report({"ERROR"}, _ESCAPE_RESUME_BLOCKED)
+            return {"CANCELLED"}
         try:
             stop_for_edit(context)
         except TimelineBusyError as exc:
@@ -1646,6 +2043,11 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
         server_data = engine.state.server_data_hash
         server_param = engine.state.server_param_hash
         if server_data and local_data != server_data:
+            cyclic_message = _cyclic_geometry_drift_message(context)
+            if cyclic_message:
+                com.set_error(cyclic_message)
+                self.report({"ERROR"}, cyclic_message)
+                return {"CANCELLED"}
             self.report({"ERROR"},
                         iface_("Geometry has changed; resume is not possible. Click "
                                "\"Transfer\" and \"Run\" for a fresh simulation."))
@@ -1674,7 +2076,7 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
         if len(state.checkpoint_frames):
             layout.label(text="Resume from saved checkpoint:")
             layout.template_list(
-                "SOLVER_UL_CheckpointFrames", "",
+                "SHOWER1_SOLVER_UL_CheckpointFrames", "",
                 state, "checkpoint_frames",
                 state, "checkpoint_frames_index",
                 rows=4,
@@ -1683,6 +2085,9 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
             layout.label(text="No saved checkpoints available.", icon="ERROR")
 
     def execute(self, context):
+        if _escape_resume_blocked(com.info.response, inspect_session=True):
+            self.report({"ERROR"}, _ESCAPE_RESUME_BLOCKED)
+            return {"CANCELLED"}
         # Drift guards already ran in invoke() (before the picker opened); the
         # modal dialog blocks scene edits, so nothing can drift in between. Here
         # we only resolve the chosen checkpoint and resume.
@@ -1728,7 +2133,7 @@ class SOLVER_OT_ResumeFrom(AsyncOperator):
 
 
 class SOLVER_OT_UpdateParams(AsyncOperator):
-    bl_idname = "solver.update_params"
+    bl_idname = "s1_solver.update_params"
     bl_label = "Update Params on Remote"
     bl_description = "Update the parameters of the scene already transferred to the solver."
 
@@ -1772,7 +2177,19 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         self._mode = "local"
         self._source_frame = (context.scene.frame_current, context.scene.frame_subframe)
         self._source_generation = self._remote_generation()
+        self._source_upload_receipt = None
+        from ..core.backends import uses_confirmed_upload_receipts
+        if uses_confirmed_upload_receipts(com._runner.backend):
+            from ..core.fetch_identity import recorded_upload, require_remote_upload
+            try:
+                self._source_upload_receipt = recorded_upload(context.scene, com.project_name)
+                if self._source_upload_receipt is not None:
+                    require_remote_upload(self._source_upload_receipt, self._source_generation[0])
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
         self._bone_stage = None
+        self._bone_requires_legacy = False
         self._param_payload = None
         self._stage_next_tick = 0.0
         has_bones = _has_bone_checkpoint_authoring(context)
@@ -1785,8 +2202,10 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
             ]
         else:
             from ..core.encoder.transfer_bone_stage import can_slice_bone_motion
-            if has_bones and can_slice_bone_motion(context):
-                self._stage_timer_interval = 0.02
+            from ..core.encoder import captured_bone_motion
+            if (has_bones and captured_bone_motion.for_transfer(context) is None
+                    and can_slice_bone_motion(context)):
+                self._stage_timer_interval = 0.002
                 stages = [
                     (iface_("Preparing bone motion..."), self._stage_bone_motion),
                     (iface_("Encoding parameters..."), self._stage_parameters),
@@ -1871,17 +2290,25 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         try:
             if self._bone_stage.tick(context):
                 stage = self._bone_stage
-                label = iface_("Sampling bone motion: {done}/{total} frames")
-                encode_progress.update(0, label.format(done=stage.next, total=stage.count))
+                now = time.monotonic()
+                if now - getattr(self, '_last_bone_progress', 0.0) >= 0.15:
+                    label = iface_("Sampling bone motion: {done}/{total} frames")
+                    encode_progress.update(0, label.format(done=stage.next, total=stage.count))
+                    self._last_bone_progress = now
                 return STAGE_PENDING
         except BoneSamplingRequiresLegacy:
-            # The sampler has not produced a payload. Restore the source
-            # before evaluating this supported authoring in its original order.
-            self._close_bone_stage()
+            # The sampler has not produced a payload. Defer closing the session
+            # to the next stage (or final cleanup) instead of closing inside a
+            # sampling tick, so the stage stays uniform across ticks.
+            self._bone_requires_legacy = True
 
     def _stage_parameters(self, context):
+        from ..core.encoder import captured_bone_motion
         from ..core.encoder.transfer_bone_stage import BoneSamplingRequiresLegacy
         self._require_current_inputs(context)
+        if self._bone_requires_legacy:
+            self._bone_requires_legacy = False
+            self._close_bone_stage()
         stage = self._bone_stage
         if stage is not None:
             try:
@@ -1889,15 +2316,29 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
                     _, param, _, param_hash = prepare_upload(
                         context, want_data=False, bone_motion=stage,
                     )
+                    with captured_bone_motion.evaluating(captured_bone_motion._captured):
+                        context.view_layer.update()
             except BoneSamplingRequiresLegacy:
                 self._close_bone_stage()
             else:
+                stage.publish_if_complete(context)
                 self._param_payload = (param, param_hash)
                 return
 
         # Preserve the original evaluation order with third-party callbacks
         # or author proxy synchronization. Queue in the same main-thread turn.
-        _, param, _, param_hash = prepare_upload(context, want_data=False)
+        motion = captured_bone_motion.for_transfer(context)
+        if motion is None and _has_bone_checkpoint_authoring(context):
+            motion = captured_bone_motion.TransferCaptureWatch()
+        try:
+            with captured_bone_motion.evaluating(motion):
+                _, param, _, param_hash = prepare_upload(context, want_data=False, bone_motion=motion)
+                context.view_layer.update()
+            if motion is not None:
+                motion.publish_if_complete(context)
+        finally:
+            if isinstance(motion, captured_bone_motion.TransferCaptureWatch):
+                motion.close()
         self._submit_parameters(context, param, param_hash)
 
     def _stage_submit(self, context):
@@ -1913,8 +2354,16 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
     def _submit_parameters(self, context, param, param_hash):
         self._require_current_inputs(context)
         from ..core.effect_runner import ConnectionOriginChanged
-        from ..core.facade import engine
+        from ..core.escape_capability import local_session_matches_switch
+        from ..core.facade import engine, runner
+        state = get_addon_data(context.scene).state
+        if not local_session_matches_switch(runner.backend, com.info.response, state.allow_local_penetration):
+            raise StageAbort("更改脱困开关后请使用传输，并从头运行", "WARNING")
         remote = engine.state
+        if state.allow_local_penetration and param_hash != remote.server_param_hash:
+            from ..core.encoder.params import escape_section_unchanged
+            if not escape_section_unchanged(remote.server_param_hash, param_hash):
+                raise StageAbort("请重新传输以更新「允许穿透」设置", "WARNING")
         if (com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE)
                 and remote.remote_root.rstrip("/") == self._remote_root
                 and remote.server_upload_id
@@ -1997,6 +2446,11 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
     def on_complete(self, context):
         if self._mode == "local-finished":
             return
+        if (self._source_upload_receipt is not None
+                and com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE)):
+            from ..core.fetch_identity import remember_completed_upload
+            remember_completed_upload(context.scene, com.project_name, com._engine.state,
+                                      self._source_upload_receipt)
         report_build_outcome(self)
         if (com.info.status == RemoteStatus.READY
                 and com.info.response.get("resume_block_reason") == "CHECKPOINTS_FROM_PREVIOUS_BUILD"):
@@ -2005,7 +2459,7 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
 
 class SOLVER_OT_RestoreSingleBake(Operator):
     """Restore the source mesh, bone Actions and solver cache of a single bake."""
-    bl_idname = "solver.restore_single_bake"
+    bl_idname = "s1_solver.restore_single_bake"
     bl_label = "Restore Simulation Before Single Bake"
 
     @classmethod
@@ -2028,7 +2482,7 @@ class SOLVER_OT_RestoreSingleBake(Operator):
 
 class SOLVER_OT_DiscardSingleBakeRecovery(Operator):
     """Keep the baked result and stop offering the previous simulation restore."""
-    bl_idname = "solver.discard_single_bake_recovery"
+    bl_idname = "s1_solver.discard_single_bake_recovery"
     bl_label = "Keep Single Bake and End Recovery"
 
     @classmethod
@@ -2052,7 +2506,7 @@ class SOLVER_OT_DiscardSingleBakeRecovery(Operator):
 class SOLVER_OT_ClearAnimation(Operator):
     """Reset the position of the object."""
 
-    bl_idname = "solver.clear_animation"
+    bl_idname = "s1_solver.clear_animation"
     bl_label = "Clear Local Animation"
 
     @classmethod
@@ -2078,7 +2532,7 @@ class SOLVER_OT_ClearAnimation(Operator):
     def execute(self, context):
         try:
             from ..core.animation import preflight_clear_animation_ownership
-            preflight_clear_animation_ownership(context)
+            ownership = preflight_clear_animation_ownership(context)
             stop_for_edit(context)
         except (TimelineBusyError, ValueError, OSError) as exc:
             self.report({"WARNING"}, str(exc))
@@ -2091,7 +2545,7 @@ class SOLVER_OT_ClearAnimation(Operator):
         with captured_bone_motion.preserve_during_output(context):
             runner.execute(DoClearAnimation())
             context.scene.frame_set(resolve_start_frame(get_addon_data(context.scene).state))
-            clear_animation_data(context)
+            clear_animation_data(context, preflight=False, ownership=ownership)
         return {"FINISHED"}
 
 
@@ -2102,7 +2556,7 @@ class SOLVER_OT_RemoveStaleCaches(Operator):
     original's cache, and deleting that would take the original's animation
     with it"""
 
-    bl_idname = "solver.remove_stale_caches"
+    bl_idname = "s1_solver.remove_stale_caches"
     bl_label = "Remove Stale Cache"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -2154,7 +2608,7 @@ def _pdrd_capture_groups(context):
 class SOLVER_OT_RecaptureAllDeformations(Operator):
     """Capture Static and Pin deformation, optional bone motion and PDRD drive tracks."""
 
-    bl_idname = "solver.recapture_all_deformations"
+    bl_idname = "s1_solver.recapture_all_deformations"
     bl_label = "Re-capture All Deformations"
 
     _PHASE_STATIC = "STATIC"
@@ -2177,7 +2631,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
             bool(_pdrd_capture_groups(context))
             or scene_has_capturable_static(context)
             or collect_capturable_pins(context, cheap=True)
-            or (context.window_manager.ppf_capture_bones_in_batch
+            or (context.window_manager.s1_capture_bones_in_batch
                 and SOLVER_OT_CaptureBoneMotion.poll(context))
         )
 
@@ -2190,10 +2644,10 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         self._capture_ranges = None
         # Snapshot the UI choice once, so it cannot change an active capture.
         self._capture_frame_batch_requested = bool(
-            getattr(context.window_manager, "ppf_capture_frame_batch", False)
+            getattr(context.window_manager, "s1_capture_frame_batch", False)
         )
         self._capture_frame_batch_active = False
-        self._capture_include_bones = bool(context.window_manager.ppf_capture_bones_in_batch and has_bones(context))
+        self._capture_include_bones = bool(context.window_manager.s1_capture_bones_in_batch and has_bones(context))
         self._capture_pose_channels = []
         if self._capture_include_bones and not self._capture_frame_batch_requested and context.mode == "POSE":
             from ..core.rigid_pose import _capture_native_channels
@@ -2247,7 +2701,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         if not static_objs and not pin_specs and self._rigid_preview is None:
             # Bone capture owns its own modal timer and does not require a saved blend.
             if self._capture_include_bones and SOLVER_OT_CaptureBoneMotion.poll(context):
-                result = bpy.ops.solver.capture_bone_motion("EXEC_DEFAULT")
+                result = bpy.ops.s1_solver.capture_bone_motion("EXEC_DEFAULT")
                 # The child owns the modal handler; this wrapper has no
                 # timer or modal state of its own in the bone-only route.
                 return {"FINISHED"} if "RUNNING_MODAL" in result else result
@@ -2377,7 +2831,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                     self._capture_cancelled = True
                     self._queue = []
                     self._phase = None
-                    self.report({"WARNING"}, "Queued capture Pin changed; capture cancelled")
+                    self.report({"WARNING"}, iface_("Queued capture Pin changed; capture cancelled"))
                     return False
             module = sd if kind == self._PHASE_STATIC else pc
             old_token = module._capture_job.get("token")
@@ -2542,7 +2996,10 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                 context.view_layer.update()
             if bone_sampling is not None:
                 from ..core.encoder import captured_bone_motion
-                captured_bone_motion.publish(context, bone_sampling.proof, bone_sampling.document)
+                captured_bone_motion.publish(
+                    context, bone_sampling.proof, bone_sampling.document,
+                    start_proxy_frames=bone_sampling.start_proxy_frames,
+            start_bone_frames=bone_sampling.start_bone_frames)
             if joint.rigid_plan is not None:
                 from ..core.encoder import captured_pdrd_motion
                 self._summary["rigid_reusable"] = captured_pdrd_motion.publish(context, joint.rigid_plan)
@@ -2664,7 +3121,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
             if self._capture_pose_channels:
                 context.view_layer.update()
             self._end_timer(context, {"FINISHED"})
-            result = bpy.ops.solver.capture_bone_motion("EXEC_DEFAULT")
+            result = bpy.ops.s1_solver.capture_bone_motion("EXEC_DEFAULT")
             return {"FINISHED"} if "RUNNING_MODAL" in result else result
         redraw_all_areas(context)
         parts = []
@@ -2712,7 +3169,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
 class SOLVER_OT_ClearAllDeformations(Operator):
     """Clear owned Static and Pin input caches."""
 
-    bl_idname = "solver.clear_all_deformations"
+    bl_idname = "s1_solver.clear_all_deformations"
     bl_label = "Clear All Deformations"
     bl_options = {"UNDO"}
 
@@ -2729,7 +3186,7 @@ class SOLVER_OT_ClearAllDeformations(Operator):
                 "Authored geometry and keyframes are kept."
             ),
             confirm_text=iface_("Clear Input Caches"),
-            icon="WARNING",
+            icon="ERROR",
         )
 
     @classmethod
@@ -2817,7 +3274,7 @@ class SOLVER_OT_MigratePC2Folder(Operator):
     and rewrite every ContactSolverCache modifier filepath in lockstep,
     so playback and overlay both read from one consistent location."""
 
-    bl_idname = "solver.migrate_pc2_folder"
+    bl_idname = "s1_solver.migrate_pc2_folder"
     bl_label = "Migrate PC2 Cache"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -2841,8 +3298,8 @@ class SOLVER_OT_MigratePC2Folder(Operator):
         if mismatch:
             old_name, new_name = mismatch
             col = layout.column(align=True)
-            col.label(text=iface_("From:  data/{old_name}/").format(old_name=old_name), icon="FILE_FOLDER")
-            col.label(text=iface_("To:    data/{new_name}/").format(new_name=new_name), icon="FORWARD")
+            col.label(text=iface_("From:  shower1_data/{old_name}/").format(old_name=old_name), icon="FILE_FOLDER")
+            col.label(text=iface_("To:    shower1_data/{new_name}/").format(new_name=new_name), icon="FORWARD")
         layout.prop(self, "keep_copy")
 
     def execute(self, context):
@@ -2852,8 +3309,8 @@ class SOLVER_OT_MigratePC2Folder(Operator):
             return {"CANCELLED"}
         old_name, new_name = mismatch
         blend_dir = os.path.dirname(bpy.data.filepath)
-        old_dir = os.path.join(blend_dir, "data", old_name)
-        new_dir = os.path.join(blend_dir, "data", new_name)
+        old_dir = os.path.join(blend_dir, "shower1_data", old_name)
+        new_dir = os.path.join(blend_dir, "shower1_data", new_name)
 
         # Capture exact source references before rename can change path resolution.
         rewrites = []
@@ -2897,6 +3354,7 @@ class SOLVER_OT_MigratePC2Folder(Operator):
             invalidate_overlays()
         except Exception:
             pass
+        invalidate_solver_panel_diagnostics()
 
         action = iface_("copied") if self.keep_copy else iface_("moved")
         self.report(
@@ -2911,7 +3369,7 @@ class SOLVER_OT_MigratePC2Folder(Operator):
 class SOLVER_OT_FetchData(AsyncOperator):
     """Fetch data on the remote server."""
 
-    bl_idname = "solver.fetch_remote_data"
+    bl_idname = "s1_solver.fetch_remote_data"
     bl_label = "Fetch All Animation"
     bl_description = "Download all available simulation frames from the solver for local playback or baking."
 
@@ -2941,8 +3399,13 @@ class SOLVER_OT_FetchData(AsyncOperator):
         )
 
     def execute(self, context):
-        if context.scene.get("ppf_single_bake_session_stale"):
+        if context.scene.get("s1_single_bake_session_stale"):
             self.report({"ERROR"}, iface_("Baked results were kept and the previous simulation session expired; transfer again before fetching animation."))
+            return {"CANCELLED"}
+        try:
+            com.validate_fetch_upload(context)
+        except ValueError as exc:
+            self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         try:
             stop_for_edit(context)
@@ -3001,7 +3464,7 @@ _delete_retry_scope = None
 class SOLVER_OT_DeleteRemoteData(AsyncOperator):
     """Delete data on the remote server."""
 
-    bl_idname = "solver.delete_remote_data"
+    bl_idname = "s1_solver.delete_remote_data"
     bl_label = "Delete Remote Data"
     bl_description = "Delete the connected solver’s data for this project, including uploaded inputs, simulation results, and saved states."
 
@@ -3050,7 +3513,7 @@ class SOLVER_OT_DeleteRemoteData(AsyncOperator):
         self._stage_communicator = com
         self._delete_root = com.connection.remote_root
         if not self._delete_root:
-            self.report({"ERROR"}, "Remote project location is unavailable; refresh its status before deleting.")
+            self.report({"ERROR"}, iface_("Remote project location is unavailable; refresh its status before deleting."))
             return {"CANCELLED"}
         self._delete_phase = "delete"
         self._delete_error = ""
@@ -3189,10 +3652,10 @@ classes = (
 
 
 def register():
-    bpy.types.WindowManager.ppf_capture_bones_in_batch = BoolProperty(
+    bpy.types.WindowManager.s1_capture_bones_in_batch = BoolProperty(
         name="Include Bone Motion", description="Capture bone motion along with deformation", default=True, options={"SKIP_SAVE"},
     )
-    bpy.types.WindowManager.ppf_capture_frame_batch = BoolProperty(
+    bpy.types.WindowManager.s1_capture_frame_batch = BoolProperty(
         name="Batch capture by frame",
         description=(
             "On: sample Static and Pin in one timeline pass; errors stop capture. "
@@ -3210,8 +3673,11 @@ def unregister():
     cancel_transfer_slice()
     from .dynamics.bone_capture import cancel_active
     cancel_active()
-    del bpy.types.WindowManager.ppf_capture_bones_in_batch
+    del bpy.types.WindowManager.s1_capture_bones_in_batch
     _bulk_capture_display.clear()
-    del bpy.types.WindowManager.ppf_capture_frame_batch
+    del bpy.types.WindowManager.s1_capture_frame_batch
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -58,7 +58,7 @@ def draw_move(row, scene, group, on_right, available):
     if not available:
         row = row.row(align=True)
         row.enabled = False
-    op = row.operator("ppf.move_group_card", text="", icon="ARROW_LEFTRIGHT")
+    op = row.operator("s1_ppf.move_group_card", text="", icon="ARROW_LEFTRIGHT")
     op.group_uuid = group.uuid
     op.to_right = not on_right
     # Click-time stale UI guard, never part of the saved layout.
@@ -67,7 +67,7 @@ def draw_move(row, scene, group, on_right, available):
 
 
 class PPF_OT_MoveGroupCard(bpy.types.Operator):
-    bl_idname = "ppf.move_group_card"
+    bl_idname = "s1_ppf.move_group_card"
     bl_label = "移动动力学组卡片"
     bl_options = {'INTERNAL', 'UNDO'}
 

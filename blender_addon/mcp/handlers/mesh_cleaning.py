@@ -30,6 +30,7 @@ import contextlib
 import bpy  # pyright: ignore
 
 from ...mesh_ops.cleaning_ops import (
+    _active_group_pin_index,
     find_surface_defects,
     get_scan_report,
     vertex_count_dependents,
@@ -198,7 +199,9 @@ def _winding(objects) -> dict[str, dict[str, int]]:
 
 def _dependents(objects) -> dict[str, list[str]]:
     """Per object, what a vertex-count change on it would invalidate."""
-    return {obj.name: vertex_count_dependents(obj) for obj in objects}
+    pin_index = _active_group_pin_index(bpy.context.scene)
+    return {obj.name: vertex_count_dependents(obj, membership_index=pin_index)
+            for obj in objects}
 
 
 def _apply(op, objects, *, verb: str, measure=_counts, **kwargs) -> dict:
@@ -342,7 +345,7 @@ def scan_meshes(
     objects = _resolve_meshes(object_names)
 
     with _selected_exactly(objects):
-        bpy.ops.object.scan_mesh_defects(
+        bpy.ops.s1_object.scan_mesh_defects(
             "EXEC_DEFAULT",
             merge_threshold=merge_threshold,
             area_eps=area_eps,
@@ -416,7 +419,7 @@ def merge_by_distance(
     objects = _resolve_meshes(object_names)
     _require_acknowledgement(objects, acknowledge)
     return _apply_count_changing(
-        bpy.ops.object.merge_by_distance,
+        bpy.ops.s1_object.merge_by_distance,
         objects,
         verb="Merged vertices",
         merge_threshold=merge_threshold,
@@ -449,7 +452,7 @@ def remove_loose_vertices(
     objects = _resolve_meshes(object_names)
     _require_acknowledgement(objects, acknowledge)
     return _apply_count_changing(
-        bpy.ops.object.remove_loose_vertices,
+        bpy.ops.s1_object.remove_loose_vertices,
         objects,
         verb="Removed loose vertices",
         acknowledge=True,
@@ -483,7 +486,7 @@ def dissolve_degenerate_faces(
     objects = _resolve_meshes(object_names)
     _require_acknowledgement(objects, acknowledge)
     return _apply_count_changing(
-        bpy.ops.object.dissolve_degenerate,
+        bpy.ops.s1_object.dissolve_degenerate,
         objects,
         verb="Dissolved degenerate faces",
         merge_threshold=merge_threshold,
@@ -504,7 +507,7 @@ def delete_duplicate_faces(object_names: list[str]):
     """
     objects = _resolve_meshes(object_names)
     return _apply(
-        bpy.ops.object.delete_duplicate_faces,
+        bpy.ops.s1_object.delete_duplicate_faces,
         objects,
         verb="Deleted duplicate faces",
     )
@@ -524,7 +527,7 @@ def triangulate_for_solver(object_names: list[str]):
     """
     objects = _resolve_meshes(object_names)
     return _apply(
-        bpy.ops.object.triangulate_for_solver,
+        bpy.ops.s1_object.triangulate_for_solver,
         objects,
         verb="Triangulated",
     )
@@ -544,7 +547,7 @@ def recalculate_normals_outside(object_names: list[str]):
     """
     objects = _resolve_meshes(object_names)
     return _apply(
-        bpy.ops.object.recalc_normals_outside,
+        bpy.ops.s1_object.recalc_normals_outside,
         objects,
         verb="Recalculated normals",
         measure=_winding,
@@ -569,7 +572,7 @@ def symmetric_triangulate(object_names: list[str]):
     """
     objects = _resolve_meshes(object_names)
     return _apply(
-        bpy.ops.object.symmetric_triangulate,
+        bpy.ops.s1_object.symmetric_triangulate,
         objects,
         verb="Symmetric-triangulated",
     )
@@ -747,7 +750,7 @@ def triangulate_degenerate_faces():
 
         group_types = _assigned_group_types()
         polygons_before = {obj.data: len(obj.data.polygons) for obj, _ in before}
-        status = bpy.ops.ssh.triangulate_degenerate_faces("EXEC_DEFAULT")
+        status = bpy.ops.s1_ssh.triangulate_degenerate_faces("EXEC_DEFAULT")
         polygons_after = {obj.data: len(obj.data.polygons) for obj, _ in before}
         # Keyed by DATABLOCK, as the scan itself is: two objects sharing a mesh
         # produce one entry, and which of their names it carries is not fixed,

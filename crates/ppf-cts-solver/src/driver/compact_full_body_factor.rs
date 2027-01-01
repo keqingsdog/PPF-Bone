@@ -1,6 +1,6 @@
 //! Minimum-degree symbolic plan and contiguous block Cholesky storage.
 
-use super::{charge, cholesky, reserve, transpose, Block, BodyVector, Budget, Key, Result, Stats};
+use super::{charge, cholesky, cholesky_stabilized, reserve, transpose, Block, BodyVector, Budget, Key, Result, Stats};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
@@ -11,6 +11,97 @@ const ZERO: Block = [[0.0; 6]; 6];
 struct Edge {
     body: usize,
     slot: u32,
+}
+
+#[derive(Clone, Copy)]
+enum SchurMode {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx,
+    #[cfg(target_arch = "x86_64")]
+    AvxCheck,
+}
+
+fn schur_mode() -> SchurMode {
+    static MODE: std::sync::OnceLock<SchurMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if std::env::var_os("PPF_BODY_SCHUR_AVX").map_or(cfg!(all(feature = "cuda", not(feature = "cpu"))), |value| value != "0")
+            && std::arch::is_x86_feature_detected!("avx")
+        {
+            return if std::env::var_os("PPF_BODY_SCHUR_AVX_CHECK").is_some_and(|value| value == "1") {
+                SchurMode::AvxCheck
+            } else {
+                SchurMode::Avx
+            };
+        }
+        if std::env::var_os("PPF_BODY_SCHUR_AVX_CHECK").is_some_and(|value| value == "1") {
+            eprintln!("PPF_BODY_SCHUR_AVX_CHECK status=skipped reason=disabled_or_unsupported");
+        }
+        SchurMode::Scalar
+    })
+}
+
+#[inline(always)]
+fn schur_scalar(target: &mut Block, left: &Block, right: &Block) {
+    for (row, left_row) in target.iter_mut().zip(left) {
+        let mut correction = [0.0; 6];
+        for (&left_lane, right_row) in left_row.iter().zip(right) {
+            for (sum, &right_lane) in correction.iter_mut().zip(right_row) {
+                *sum += left_lane * right_lane;
+            }
+        }
+        for (entry, correction) in row.iter_mut().zip(correction) {
+            *entry -= correction;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn same_class_and_bits(a: f64, b: f64) -> bool {
+    if a.is_nan() { b.is_nan() } else { a.to_bits() == b.to_bits() }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn schur_avx_front<const CHECK: bool>(
+    values: &mut [Block], front: &[Edge], transposed: &[Block],
+    targets: &mut std::slice::Iter<'_, u32>,
+) -> Result<()> {
+    use std::arch::x86_64::*;
+    for (i, edge) in front.iter().enumerate() {
+        // The copy is essential when an update target aliases a front block.
+        let left = values[edge.slot as usize];
+        for right in &transposed[i..] {
+            let target = *targets.next().expect("symbolic update target") as usize;
+            let original = if CHECK { Some(values[target]) } else { None };
+            for (row, left_row) in values[target].iter_mut().zip(&left) {
+                let mut first = _mm256_setzero_pd();
+                let mut last = _mm_setzero_pd();
+                for (&left_lane, right_row) in left_row.iter().zip(right) {
+                    let left4 = _mm256_set1_pd(left_lane);
+                    let left2 = _mm_set1_pd(left_lane);
+                    first = _mm256_add_pd(first, _mm256_mul_pd(left4, _mm256_loadu_pd(right_row.as_ptr())));
+                    last = _mm_add_pd(last, _mm_mul_pd(left2, _mm_loadu_pd(right_row.as_ptr().add(4))));
+                }
+                let updated4 = _mm256_sub_pd(_mm256_loadu_pd(row.as_ptr()), first);
+                let updated2 = _mm_sub_pd(_mm_loadu_pd(row.as_ptr().add(4)), last);
+                _mm256_storeu_pd(row.as_mut_ptr(), updated4);
+                _mm_storeu_pd(row.as_mut_ptr().add(4), updated2);
+            }
+            if let Some(mut reference) = original {
+                schur_scalar(&mut reference, &left, right);
+                if !reference.iter().flatten().zip(values[target].iter().flatten())
+                    .all(|(&a, &b)| same_class_and_bits(a, b))
+                {
+                    eprintln!("PPF_BODY_SCHUR_AVX_CHECK status=mismatch");
+                    return Err("AVX Schur verification mismatch");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Column {
@@ -45,6 +136,82 @@ fn push<T>(out: &mut Vec<T>, value: T) -> Result<()> {
     out.try_reserve(1).map_err(|_| "workspace allocation")?;
     out.push(value);
     Ok(())
+}
+
+fn slots_flat_f64(
+    bodies: usize,
+    directed: &[(Key, Block)],
+) -> Result<(Vec<(Key, Block)>, f64)> {
+    let mut temp = reserve(directed.len())?;
+    for &((a, b), block) in directed {
+        if a >= bodies || b >= bodies || block.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("invalid directed block");
+        }
+        let key = (a.min(b), a.max(b));
+        temp.push((key, a > b, block));
+    }
+    temp.sort_unstable_by_key(|&(key, is_lower, _)| (key, is_lower));
+    let mut source = reserve(temp.len())?;
+    let mut skew = 0.0_f64;
+    let zero = [[0.0_f64; 6]; 6];
+    let mut idx = 0;
+    while idx < temp.len() {
+        let (key, is_lower, first) = temp[idx];
+        let (upper, lower) = if key.0 == key.1 {
+            idx += 1;
+            (&first, &first)
+        } else if idx + 1 < temp.len() && temp[idx + 1].0 == key {
+            let second = &temp[idx + 1].2;
+            idx += 2;
+            (&first, second)
+        } else {
+            idx += 1;
+            if is_lower { (&zero, &first) } else { (&first, &zero) }
+        };
+        let symmetric = std::array::from_fn(|i| std::array::from_fn(|j| {
+            let x = upper[i][j];
+            let y = lower[j][i];
+            skew = skew.max((x - y).abs());
+            0.5 * (x + y)
+        }));
+        if key.0 == key.1 || symmetric.iter().flatten().any(|&value| value != 0.0) {
+            source.push((key, symmetric));
+        }
+    }
+    Ok((source, skew))
+}
+
+fn slots_f64(
+    bodies: usize,
+    directed: &BTreeMap<Key, Block>,
+) -> Result<(Vec<(Key, Block)>, f64)> {
+    let mut source = reserve(directed.len())?;
+    let mut skew = 0.0_f64;
+    let zero = [[0.0_f64; 6]; 6];
+    for (&(a, b), block) in directed {
+        if a >= bodies || b >= bodies || block.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("invalid directed block");
+        }
+        if a > b && directed.contains_key(&(b, a)) {
+            continue;
+        }
+        let key = (a.min(b), a.max(b));
+        let upper = if a <= b { block } else { &zero };
+        let lower = if a >= b { block } else {
+            directed.get(&(b, a)).unwrap_or(&zero)
+        };
+        let symmetric = std::array::from_fn(|i| std::array::from_fn(|j| {
+            let x = upper[i][j];
+            let y = lower[j][i];
+            skew = skew.max((x - y).abs());
+            0.5 * (x + y)
+        }));
+        if a == b || symmetric.iter().flatten().any(|&value| value != 0.0) {
+            source.push((key, symmetric));
+        }
+    }
+    source.sort_unstable_by_key(|&(key, _)| key);
+    Ok((source, skew))
 }
 
 fn slots_flat(
@@ -261,27 +428,57 @@ impl Compact {
         budget: Budget,
         work: usize,
         cache: &mut Cache,
+        stabilize: bool,
     ) -> Result<(Self, Stats, bool)> {
         if bodies == 0 {
             return Err("empty domain");
         }
         charge(bodies, directed.len(), budget)?;
         let (source, max_asymmetry) = slots_flat(bodies, directed)?;
-        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache)
+        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache, stabilize)
+    }
+
+    pub(super) fn build_flat_f64(
+        bodies: usize,
+        directed: &[(Key, Block)],
+        budget: Budget,
+        work: usize,
+        cache: &mut Cache,
+        stabilize: bool,
+    ) -> Result<(Self, Stats, bool)> {
+        if bodies == 0 {
+            return Err("empty domain");
+        }
+        charge(bodies, directed.len(), budget)?;
+        let (source, max_asymmetry) = slots_flat_f64(bodies, directed)?;
+        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache, stabilize)
     }
 
     pub(super) fn build(
         bodies: usize, directed: &BTreeMap<Key, [[f32; 6]; 6]>, budget: Budget,
-        work: usize, cache: &mut Cache,
+        work: usize, cache: &mut Cache, stabilize: bool,
     ) -> Result<(Self, Stats, bool)> {
         if bodies == 0 {
             return Err("empty domain");
         }
         charge(bodies, directed.len(), budget)?;
         let (source, max_asymmetry) = slots(bodies, directed)?;
-        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache)
+        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache, stabilize)
     }
 
+    pub(super) fn build_f64(
+        bodies: usize, directed: &BTreeMap<Key, Block>, budget: Budget,
+        work: usize, cache: &mut Cache, stabilize: bool,
+    ) -> Result<(Self, Stats, bool)> {
+        if bodies == 0 {
+            return Err("empty domain");
+        }
+        charge(bodies, directed.len(), budget)?;
+        let (source, max_asymmetry) = slots_f64(bodies, directed)?;
+        Self::build_from_slots(bodies, directed.len(), source, max_asymmetry, budget, work, cache, stabilize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_from_slots(
         bodies: usize,
         directed_len: usize,
@@ -290,6 +487,7 @@ impl Compact {
         budget: Budget,
         work: usize,
         cache: &mut Cache,
+        stabilize: bool,
     ) -> Result<(Self, Stats, bool)> {
         let cached = cache.plan.as_ref().filter(|plan| plan.matches(&source, bodies, budget, work));
         let hit = cached.is_some();
@@ -307,9 +505,19 @@ impl Compact {
         let mut transposed = reserve(plan.max_front)?;
         let mut start = 0;
         let mut targets = plan.updates.iter();
+        let mut stabilized = false;
+        let mode = schur_mode();
+        #[cfg(target_arch = "x86_64")]
+        let mut checked_updates = 0usize;
         for column in &plan.columns {
             let index = column.diagonal as usize;
-            let l = cholesky(values[index])?;
+            let l = if stabilize {
+                let (l, used) = cholesky_stabilized(values[index])?;
+                stabilized |= used;
+                l
+            } else {
+                cholesky(values[index])?
+            };
             values[index] = l;
             let front = &plan.front[start..column.end];
             transposed.clear();
@@ -323,28 +531,35 @@ impl Compact {
                 values[index] = scaled;
                 transposed.push(transpose(scaled));
             }
-            for (i, edge) in front.iter().enumerate() {
-                let left = values[edge.slot as usize];
-                for right in &transposed[i..] {
-                    let target = *targets.next().expect("symbolic update target") as usize;
-                    for (row, left_row) in values[target].iter_mut().zip(&left) {
-                        let mut correction = [0.0; 6];
-                        for (&left_lane, right_row) in left_row.iter().zip(right) {
-                            for (sum, &right_lane) in correction.iter_mut().zip(right_row) {
-                                *sum += left_lane * right_lane;
-                            }
-                        }
-                        for (entry, correction) in row.iter_mut().zip(correction) {
-                            *entry -= correction;
+            match mode {
+                SchurMode::Scalar => {
+                    for (i, edge) in front.iter().enumerate() {
+                        let left = values[edge.slot as usize];
+                        for right in &transposed[i..] {
+                            let target = *targets.next().expect("symbolic update target") as usize;
+                            schur_scalar(&mut values[target], &left, right);
                         }
                     }
                 }
+                #[cfg(target_arch = "x86_64")]
+                SchurMode::Avx => unsafe {
+                    schur_avx_front::<false>(&mut values, front, &transposed, &mut targets)?;
+                },
+                #[cfg(target_arch = "x86_64")]
+                SchurMode::AvxCheck => unsafe {
+                    schur_avx_front::<true>(&mut values, front, &transposed, &mut targets)?;
+                    checked_updates += front.len() * (front.len() + 1) / 2;
+                },
             }
             start = column.end;
         }
         debug_assert!(targets.next().is_none());
+        #[cfg(target_arch = "x86_64")]
+        if matches!(mode, SchurMode::AvxCheck) {
+            eprintln!("PPF_BODY_SCHUR_AVX_CHECK status=pass compared_blocks={checked_updates}");
+        }
         let stats = Stats { original_edges: plan.original_edges, fill_edges: plan.fill_edges,
-                            max_front: plan.max_front, charged_bytes, max_asymmetry };
+                            max_front: plan.max_front, charged_bytes, max_asymmetry, stabilized };
         cache.plan = Some(Arc::clone(&plan));
         Ok((Self { plan, values }, stats, hit))
     }
@@ -394,8 +609,65 @@ mod tests {
 
     const BUDGET: Budget = Budget { bytes: 1 << 20, fill_blocks: 64 };
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx_matches_scalar_on_alias_extremes_and_nonfinite_results() {
+        if !std::arch::is_x86_feature_detected!("avx") { return; }
+        let scales = [0.0, f64::MIN_POSITIVE, 1e-155, 1e-20, 1.0, 1e20, 1e140, 1e308];
+        for scale in scales {
+            for alias in [false, true] {
+                let left = std::array::from_fn(|i| std::array::from_fn(|j| {
+                    if (i + j) % 2 == 0 { scale } else { -scale }
+                }));
+                let right = std::array::from_fn(|i| std::array::from_fn(|j| {
+                    if (i * 3 + j) % 3 == 0 { -scale } else { scale }
+                }));
+                let mut values = vec![left, [[-0.0; 6]; 6]];
+                let slot = usize::from(!alias);
+                let mut expected = values[slot];
+                schur_scalar(&mut expected, &left, &right);
+                let front = [Edge { body: 0, slot: 0 }];
+                let targets = [slot as u32];
+                unsafe { schur_avx_front::<true>(&mut values, &front, &[right], &mut targets.iter()).unwrap(); }
+                assert!(expected.iter().flatten().zip(values[slot].iter().flatten())
+                    .all(|(&a, &b)| same_class_and_bits(a, b)));
+            }
+        }
+    }
+
     fn diagonal(value: f32) -> [[f32; 6]; 6] {
         std::array::from_fn(|i| std::array::from_fn(|j| if i == j { value } else { 0.0 }))
+    }
+
+    #[test]
+    fn compact_cyclic_graph_uses_many_schur_updates() {
+        let bodies = 192;
+        let mut matrix = BTreeMap::new();
+        for a in 0..bodies {
+            matrix.insert((a, a), diagonal(7.0));
+            for b in [(a + 1) % bodies, (a + 16) % bodies] {
+                let mut link = diagonal(-1.0);
+                link[0][4] = 0.10;
+                link[5][1] = -0.20;
+                matrix.insert((a, b), link);
+                matrix.insert((b, a), std::array::from_fn(|i| std::array::from_fn(|j| link[j][i])));
+            }
+        }
+        let budget = Budget { bytes: 64 << 20, fill_blocks: 8192 };
+        let (factor, hit) = Factor::build_compact(bodies, &matrix, budget, 131_072, &mut Cache::default()).unwrap();
+        assert!(!hit);
+        assert!(factor.stats.fill_edges > 0);
+        let rhs = vec![[1.0; 6]; bodies];
+        assert!(factor.solve(&rhs).unwrap().iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn compact_rejects_nonfinite_input() {
+        let mut invalid = [[0.0_f64; 6]; 6];
+        invalid[0][0] = f64::NAN;
+        assert_eq!(Factor::build_compact_flat_f64_stabilized(
+            1, &[((0, 0), invalid)], BUDGET, 100, &mut Cache::default(),
+        ).err(), Some("invalid directed block"));
     }
 
     #[test]

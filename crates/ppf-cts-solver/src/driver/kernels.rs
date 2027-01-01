@@ -979,7 +979,176 @@ pub mod id {
     pub const MESH_RANK3_APPLY_FUSED: KernelId = KernelId(412);
     pub const PCG_XCOMP_ROW_FOLDED: KernelId = KernelId(413);
     pub const MESH_RANK3_XCOMP_PROJECT: KernelId = KernelId(414);
-    pub const COUNT: usize = 415;
+    pub const AABB_QUALITY: KernelId = KernelId(415);
+    pub const CONTACT_POINT_FACE_LIST: KernelId = KernelId(416);
+    pub const CONTACT_POINT_EDGE_LIST: KernelId = KernelId(417);
+    pub const CONTACT_EDGE_EDGE_LIST: KernelId = KernelId(418);
+    pub const CONTACT_POINT_POINT_LIST: KernelId = KernelId(419);
+    pub const CONTACT_EDGE_EDGE_COLLECT: KernelId = KernelId(420);
+    pub const CONTACT_EDGE_EDGE_GATHER: KernelId = KernelId(421);
+    pub const CONTACT_POINT_FACE_PAIRS: KernelId = KernelId(422);
+    pub const CONTACT_POINT_EDGE_PAIRS: KernelId = KernelId(423);
+    pub const CONTACT_EDGE_EDGE_PAIRS: KernelId = KernelId(424);
+    pub const CONTACT_POINT_POINT_PAIRS: KernelId = KernelId(425);
+    pub const FLUID_CARRIER_CELL: KernelId = KernelId(426);
+    pub const FLUID_ADVECT_CELL: KernelId = KernelId(427);
+    pub const FLUID_HOLD_CELL: KernelId = KernelId(428);
+    pub const FLUID_STILL_CELL: KernelId = KernelId(429);
+    pub const FLUID_WIDE_ASK_COUNT: KernelId = KernelId(430);
+    pub const FLUID_WIDE_ASK_FILL: KernelId = KernelId(431);
+    pub const FLUID_BAND_CELL: KernelId = KernelId(432);
+    pub const FLUID_BAND_SCALE: KernelId = KernelId(433);
+    pub const FLUID_BAND_FIRST: KernelId = KernelId(434);
+    pub const FLUID_BAND_STEP: KernelId = KernelId(435);
+    pub const FLUID_BAND_PUT: KernelId = KernelId(436);
+    pub const FLUID_BAND_ADD: KernelId = KernelId(437);
+    pub const FLUID_LEFT_CELL: KernelId = KernelId(438);
+    pub const FLUID_BESIDE_FACE: KernelId = KernelId(439);
+    pub const FLUID_BESIDE_TRIANGLE: KernelId = KernelId(440);
+    pub const FLUID_BESIDE_WHOLE: KernelId = KernelId(441);
+    pub const FLUID_BESIDE_KEEP: KernelId = KernelId(442);
+    pub const FLUID_BESIDE_VERTEX: KernelId = KernelId(443);
+    pub const FLUID_EMIT_PLACE: KernelId = KernelId(444);
+    pub const FLUID_EMIT_NODE: KernelId = KernelId(445);
+    pub const FLUID_AVERAGE_CELL: KernelId = KernelId(446);
+    pub const FLUID_HAIR_PLACE: KernelId = KernelId(447);
+    pub const FLUID_HAIR_LEAVE: KernelId = KernelId(448);
+    pub const FLUID_HAIR_LEAF: KernelId = KernelId(449);
+    pub const FLUID_HAIR_HOME: KernelId = KernelId(450);
+    pub const FLUID_HAIR_FILL: KernelId = KernelId(451);
+    pub const FLUID_HAIR_VALUE: KernelId = KernelId(452);
+    pub const FLUID_HAIR_PULL: KernelId = KernelId(453);
+    pub const FLUID_HAIR_HOLD: KernelId = KernelId(454);
+    pub const FLUID_HAIR_LOAD: KernelId = KernelId(455);
+    pub const FLUID_HAIR_MARK: KernelId = KernelId(456);
+    pub const FLUID_HAIR_INFLOW: KernelId = KernelId(457);
+    pub const FLUID_HAIR_SIDE: KernelId = KernelId(458);
+    pub const FLUID_HAIR_SLOW: KernelId = KernelId(459);
+    pub const FLUID_HAIR_CORRECT: KernelId = KernelId(460);
+    pub const FLUID_HAIR_MEET: KernelId = KernelId(461);
+    pub const FLUID_HAIR_ACCELERATE: KernelId = KernelId(462);
+    pub const FLUID_HAIR_COVER: KernelId = KernelId(463);
+    pub const FLUID_HAIR_SCORE: KernelId = KernelId(464);
+    pub const FLUID_REGION_FIRST: KernelId = KernelId(465);
+    pub const FLUID_REGION_JUMP: KernelId = KernelId(466);
+    pub const FLUID_REGION_HOOK: KernelId = KernelId(467);
+    pub const FLUID_REGION_EDGE: KernelId = KernelId(468);
+    pub const FLUID_REGION_FLAG: KernelId = KernelId(469);
+    pub const FLUID_REGION_NUMBER: KernelId = KernelId(470);
+    pub const FLUID_HIT_SIDE: KernelId = KernelId(471);
+    pub const FLUID_SIDE_VOTE: KernelId = KernelId(472);
+    pub const FLUID_SIDE_SPREAD: KernelId = KernelId(473);
+    pub const FLUID_SIDE_AGREE: KernelId = KernelId(474);
+    pub const FLUID_TALLY_NODE: KernelId = KernelId(475);
+    pub const FLUID_TALLY_OPEN: KernelId = KernelId(476);
+    pub const FLUID_HELD_FIND: KernelId = KernelId(477);
+    pub const FLUID_HELD_TAKE: KernelId = KernelId(478);
+    pub const FLUID_HELD_CELL: KernelId = KernelId(479);
+    pub const FLUID_HELD_RUN: KernelId = KernelId(480);
+    pub const FLUID_POCKET_MEAN_PART: KernelId = KernelId(481);
+    pub const FLUID_POCKET_SETTLE: KernelId = KernelId(482);
+    pub const FLUID_POCKET_SHIFT: KernelId = KernelId(483);
+    pub const FLUID_POCKET_FORCE: KernelId = KernelId(484);
+    pub const FLUID_POCKET_CHANGE: KernelId = KernelId(485);
+    pub const FLUID_POCKET_FLOW: KernelId = KernelId(486);
+    pub const FLUID_POCKET_FACE_FLOW: KernelId = KernelId(487);
+    pub const FLUID_POCKET_BALANCE: KernelId = KernelId(488);
+    pub const FLUID_POCKET_SLIDE_SUM: KernelId = KernelId(489);
+    pub const FLUID_POCKET_SLIDE_EVEN: KernelId = KernelId(490);
+    pub const FLUID_FACE_EASE: KernelId = KernelId(491);
+    pub const FLUID_DIAGONAL_CELL: KernelId = KernelId(492);
+    pub const FLUID_APPLY_CELL: KernelId = KernelId(493);
+    pub const FLUID_INFLOW_CELL: KernelId = KernelId(494);
+    pub const FLUID_SLIDE_CELL: KernelId = KernelId(495);
+    pub const FLUID_SLIDE_ADD: KernelId = KernelId(496);
+    pub const FLUID_SLIDE_CHANGE: KernelId = KernelId(497);
+    pub const FLUID_CORRECT_CELL: KernelId = KernelId(498);
+    pub const FLUID_SWEEP_CELL: KernelId = KernelId(499);
+    pub const FLUID_SWEEP_FIRST: KernelId = KernelId(500);
+    pub const FLUID_RESIDUAL_CELL: KernelId = KernelId(501);
+    pub const FLUID_LABEL_CELL: KernelId = KernelId(502);
+    pub const FLUID_LABEL_FIRST: KernelId = KernelId(503);
+    pub const FLUID_LABEL_PASS: KernelId = KernelId(504);
+    pub const FLUID_LABEL_COUNT: KernelId = KernelId(505);
+    pub const FLUID_LABEL_FLAG: KernelId = KernelId(506);
+    pub const FLUID_GROUP_COUNT: KernelId = KernelId(507);
+    pub const FLUID_MEMBER_CLAIM: KernelId = KernelId(508);
+    pub const FLUID_MEMBER_SORT: KernelId = KernelId(509);
+    pub const FLUID_FIRST_COUNT: KernelId = KernelId(510);
+    pub const FLUID_FIRST_FILL: KernelId = KernelId(511);
+    pub const FLUID_NEXT_COUNT: KernelId = KernelId(512);
+    pub const FLUID_NEXT_FILL: KernelId = KernelId(513);
+    pub const FLUID_SWEEP_ROW: KernelId = KernelId(514);
+    pub const FLUID_RESIDUAL_ROW: KernelId = KernelId(515);
+    pub const FLUID_RESTRICT_ROW: KernelId = KernelId(516);
+    pub const FLUID_RESTRICT_TURN: KernelId = KernelId(517);
+    pub const FLUID_SMALL_SWEEPS: KernelId = KernelId(518);
+    pub const FLUID_PROLONG_ROW: KernelId = KernelId(519);
+    pub const FLUID_DOT_LINE: KernelId = KernelId(520);
+    pub const FLUID_SUM_BLOCK: KernelId = KernelId(521);
+    pub const FLUID_STEP_LENGTH: KernelId = KernelId(522);
+    pub const FLUID_STEP_TURN: KernelId = KernelId(523);
+    pub const FLUID_ADVANCE_CELL: KernelId = KernelId(524);
+    pub const FLUID_DIRECTION_CELL: KernelId = KernelId(525);
+    pub const FLUID_TRIANGLE_ASK_COUNT: KernelId = KernelId(526);
+    pub const FLUID_TRIANGLE_ASK_FILL: KernelId = KernelId(527);
+    pub const FLUID_LINE_TYPICAL: KernelId = KernelId(528);
+    pub const FLUID_LEAF_TYPICAL: KernelId = KernelId(529);
+    pub const FLUID_MOST_BLOCK: KernelId = KernelId(530);
+    pub const FLUID_LINE_LOSS: KernelId = KernelId(531);
+    pub const FLUID_LEAF_LOSS: KernelId = KernelId(532);
+    pub const FLUID_LEAF_ASK: KernelId = KernelId(533);
+    pub const FLUID_EVEN_ASK: KernelId = KernelId(534);
+    pub const FLUID_SPEED_NODE: KernelId = KernelId(535);
+    pub const FLUID_RUB_CELL: KernelId = KernelId(536);
+    pub const FLUID_RUB_FACE: KernelId = KernelId(537);
+    pub const FLUID_RUB_TRIANGLE: KernelId = KernelId(538);
+    pub const FLUID_RUB_VERTEX: KernelId = KernelId(539);
+    pub const FLUID_SOLID_VOTE: KernelId = KernelId(540);
+    pub const FLUID_SOLID_CELL: KernelId = KernelId(541);
+    pub const FLUID_SOLID_CLEAR: KernelId = KernelId(542);
+    pub const FLUID_RIGID_RUN: KernelId = KernelId(543);
+    pub const FLUID_RIGID_BODY: KernelId = KernelId(544);
+    pub const FLUID_RIGID_VERTEX: KernelId = KernelId(545);
+    pub const FLUID_SURFACE_VERTEX: KernelId = KernelId(546);
+    pub const FLUID_PAIR_COUNT: KernelId = KernelId(547);
+    pub const FLUID_PAIR_FILL: KernelId = KernelId(548);
+    pub const FLUID_HIT_COUNT: KernelId = KernelId(549);
+    pub const FLUID_HIT_FILL: KernelId = KernelId(550);
+    pub const FLUID_HIT_CLAIM: KernelId = KernelId(551);
+    pub const FLUID_RUN_SORT: KernelId = KernelId(552);
+    pub const FLUID_FACE_FILL: KernelId = KernelId(553);
+    pub const FLUID_MARK_CELL: KernelId = KernelId(554);
+    pub const FLUID_CUT_FILL: KernelId = KernelId(555);
+    pub const FLUID_NODE_NEAR: KernelId = KernelId(556);
+    pub const FLUID_SIDE_CLOSE: KernelId = KernelId(557);
+    pub const FLUID_FACE_WHOLE: KernelId = KernelId(558);
+    pub const FLUID_FACE_GATHER: KernelId = KernelId(559);
+    pub const FLUID_FACE_JUMP: KernelId = KernelId(560);
+    pub const FLUID_FACE_SPLIT: KernelId = KernelId(561);
+    pub const FLUID_TRIANGLE_PUSH: KernelId = KernelId(562);
+    pub const FLUID_TRIANGLE_WHOLE: KernelId = KernelId(563);
+    pub const FLUID_VERTEX_PUSH: KernelId = KernelId(564);
+    pub const FLUID_MEAN_TRIANGLE: KernelId = KernelId(565);
+    pub const FLUID_MEAN_VERTEX: KernelId = KernelId(566);
+    pub const FLUID_SPREAD_TRIANGLE: KernelId = KernelId(567);
+    pub const FLUID_SPREAD_VERTEX: KernelId = KernelId(568);
+    pub const FLUID_VERTEX_CHANGE: KernelId = KernelId(569);
+    pub const FLUID_VERTEX_ACCELERATE: KernelId = KernelId(570);
+    pub const FLUID_VERTEX_DRIFT: KernelId = KernelId(571);
+    pub const FLUID_VERTEX_SETTLE: KernelId = KernelId(572);
+    pub const FLUID_GUIDE_FIRST: KernelId = KernelId(573);
+    pub const FLUID_GUIDE_PASS: KernelId = KernelId(574);
+    pub const FLUID_SPLIT_ASK: KernelId = KernelId(575);
+    pub const FLUID_SPLIT_FLAG: KernelId = KernelId(576);
+    pub const FLUID_SPLIT_KEEP: KernelId = KernelId(577);
+    pub const FLUID_BLOCK_FILL: KernelId = KernelId(578);
+    pub const FLUID_BLOCK_SIDES: KernelId = KernelId(579);
+    pub const FLUID_SWIRL_CELL: KernelId = KernelId(580);
+    pub const FLUID_SWIRL_HOLD: KernelId = KernelId(581);
+    pub const FLUID_SWIRL_PUSH: KernelId = KernelId(582);
+    pub const FLUID_LEVEL_GAIN: KernelId = KernelId(583);
+    pub const COUNT: usize = 584;
 }
 
 // ===========================================================================
@@ -1649,6 +1818,13 @@ include!(concat!(
 include!(concat!(
     env!("OUT_DIR"),
     "/kernelgen/contact/contact_narrow.entry.rs"
+));
+
+// Pair-list traversal and per-pair assembly for the four contact kinds,
+// together with the edge-edge cache's collect and gather passes.
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/contact/contact_pairs.entry.rs"
 ));
 
 // The three static-collision-mesh visitors, rendered from the declarations
@@ -4912,6 +5088,1354 @@ pub static TABLE: [KernelDecl; id::COUNT] = [
         8.0 * super::operator::APPLY_GROUP as f64,
         size_of::<MeshRank3XcompProjectArgs>(), MESH_RANK3_XCOMP_PROJECT_HOST_REF_OFFSETS,
     ),
+    decl_generated(
+        id::AABB_QUALITY, AABB_QUALITY_NAME, Scatter::Disjoint, 1.0,
+        size_of::<AabbQualityArgs>(), AABB_QUALITY_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_POINT_FACE_LIST,
+        CONTACT_POINT_FACE_LIST_NAME,
+        Scatter::Claim,
+        1600.0,
+        size_of::<ContactPointFaceListArgs>(),
+        CONTACT_POINT_FACE_LIST_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_POINT_EDGE_LIST,
+        CONTACT_POINT_EDGE_LIST_NAME,
+        Scatter::Claim,
+        1600.0,
+        size_of::<ContactPointEdgeListArgs>(),
+        CONTACT_POINT_EDGE_LIST_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_EDGE_EDGE_LIST,
+        CONTACT_EDGE_EDGE_LIST_NAME,
+        Scatter::Claim,
+        1600.0,
+        size_of::<ContactEdgeEdgeListArgs>(),
+        CONTACT_EDGE_EDGE_LIST_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_POINT_POINT_LIST,
+        CONTACT_POINT_POINT_LIST_NAME,
+        Scatter::Claim,
+        1600.0,
+        size_of::<ContactPointPointListArgs>(),
+        CONTACT_POINT_POINT_LIST_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_EDGE_EDGE_COLLECT,
+        CONTACT_EDGE_EDGE_COLLECT_NAME,
+        Scatter::Disjoint,
+        1600.0,
+        size_of::<ContactEdgeEdgeCollectArgs>(),
+        CONTACT_EDGE_EDGE_COLLECT_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_EDGE_EDGE_GATHER,
+        CONTACT_EDGE_EDGE_GATHER_NAME,
+        Scatter::Claim,
+        80.0,
+        size_of::<ContactEdgeEdgeGatherArgs>(),
+        CONTACT_EDGE_EDGE_GATHER_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_POINT_FACE_PAIRS,
+        CONTACT_POINT_FACE_PAIRS_NAME,
+        Scatter::Atomic,
+        900.0,
+        size_of::<ContactPointFacePairsArgs>(),
+        CONTACT_POINT_FACE_PAIRS_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_POINT_EDGE_PAIRS,
+        CONTACT_POINT_EDGE_PAIRS_NAME,
+        Scatter::Atomic,
+        900.0,
+        size_of::<ContactPointEdgePairsArgs>(),
+        CONTACT_POINT_EDGE_PAIRS_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_EDGE_EDGE_PAIRS,
+        CONTACT_EDGE_EDGE_PAIRS_NAME,
+        Scatter::Atomic,
+        900.0,
+        size_of::<ContactEdgeEdgePairsArgs>(),
+        CONTACT_EDGE_EDGE_PAIRS_HOST_REF_OFFSETS,
+    ),
+    decl_generated_diag(
+        id::CONTACT_POINT_POINT_PAIRS,
+        CONTACT_POINT_POINT_PAIRS_NAME,
+        Scatter::Atomic,
+        900.0,
+        size_of::<ContactPointPointPairsArgs>(),
+        CONTACT_POINT_POINT_PAIRS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_CARRIER_CELL,
+        FLUID_CARRIER_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidCarrierCellArgs>(),
+        FLUID_CARRIER_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_ADVECT_CELL,
+        FLUID_ADVECT_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidAdvectCellArgs>(),
+        FLUID_ADVECT_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HOLD_CELL,
+        FLUID_HOLD_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHoldCellArgs>(),
+        FLUID_HOLD_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_STILL_CELL,
+        FLUID_STILL_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidStillCellArgs>(),
+        FLUID_STILL_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_WIDE_ASK_COUNT,
+        FLUID_WIDE_ASK_COUNT_NAME,
+        Scatter::Disjoint,
+        2000.0,
+        size_of::<FluidWideAskCountArgs>(),
+        FLUID_WIDE_ASK_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_WIDE_ASK_FILL,
+        FLUID_WIDE_ASK_FILL_NAME,
+        Scatter::Disjoint,
+        2000.0,
+        size_of::<FluidWideAskFillArgs>(),
+        FLUID_WIDE_ASK_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BAND_CELL,
+        FLUID_BAND_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBandCellArgs>(),
+        FLUID_BAND_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BAND_SCALE,
+        FLUID_BAND_SCALE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBandScaleArgs>(),
+        FLUID_BAND_SCALE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BAND_FIRST,
+        FLUID_BAND_FIRST_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBandFirstArgs>(),
+        FLUID_BAND_FIRST_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BAND_STEP,
+        FLUID_BAND_STEP_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBandStepArgs>(),
+        FLUID_BAND_STEP_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BAND_PUT,
+        FLUID_BAND_PUT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBandPutArgs>(),
+        FLUID_BAND_PUT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BAND_ADD,
+        FLUID_BAND_ADD_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBandAddArgs>(),
+        FLUID_BAND_ADD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LEFT_CELL,
+        FLUID_LEFT_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLeftCellArgs>(),
+        FLUID_LEFT_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BESIDE_FACE,
+        FLUID_BESIDE_FACE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBesideFaceArgs>(),
+        FLUID_BESIDE_FACE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BESIDE_TRIANGLE,
+        FLUID_BESIDE_TRIANGLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBesideTriangleArgs>(),
+        FLUID_BESIDE_TRIANGLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BESIDE_WHOLE,
+        FLUID_BESIDE_WHOLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBesideWholeArgs>(),
+        FLUID_BESIDE_WHOLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BESIDE_KEEP,
+        FLUID_BESIDE_KEEP_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBesideKeepArgs>(),
+        FLUID_BESIDE_KEEP_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BESIDE_VERTEX,
+        FLUID_BESIDE_VERTEX_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBesideVertexArgs>(),
+        FLUID_BESIDE_VERTEX_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_EMIT_PLACE,
+        FLUID_EMIT_PLACE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidEmitPlaceArgs>(),
+        FLUID_EMIT_PLACE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_EMIT_NODE,
+        FLUID_EMIT_NODE_NAME,
+        Scatter::Disjoint,
+        20000.0,
+        size_of::<FluidEmitNodeArgs>(),
+        FLUID_EMIT_NODE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_AVERAGE_CELL,
+        FLUID_AVERAGE_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidAverageCellArgs>(),
+        FLUID_AVERAGE_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_PLACE,
+        FLUID_HAIR_PLACE_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidHairPlaceArgs>(),
+        FLUID_HAIR_PLACE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_LEAVE,
+        FLUID_HAIR_LEAVE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairLeaveArgs>(),
+        FLUID_HAIR_LEAVE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_LEAF,
+        FLUID_HAIR_LEAF_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairLeafArgs>(),
+        FLUID_HAIR_LEAF_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_HOME,
+        FLUID_HAIR_HOME_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairHomeArgs>(),
+        FLUID_HAIR_HOME_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_FILL,
+        FLUID_HAIR_FILL_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidHairFillArgs>(),
+        FLUID_HAIR_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_VALUE,
+        FLUID_HAIR_VALUE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairValueArgs>(),
+        FLUID_HAIR_VALUE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_PULL,
+        FLUID_HAIR_PULL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairPullArgs>(),
+        FLUID_HAIR_PULL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_HOLD,
+        FLUID_HAIR_HOLD_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairHoldArgs>(),
+        FLUID_HAIR_HOLD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_LOAD,
+        FLUID_HAIR_LOAD_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidHairLoadArgs>(),
+        FLUID_HAIR_LOAD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_MARK,
+        FLUID_HAIR_MARK_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairMarkArgs>(),
+        FLUID_HAIR_MARK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_INFLOW,
+        FLUID_HAIR_INFLOW_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairInflowArgs>(),
+        FLUID_HAIR_INFLOW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_SIDE,
+        FLUID_HAIR_SIDE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairSideArgs>(),
+        FLUID_HAIR_SIDE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_SLOW,
+        FLUID_HAIR_SLOW_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairSlowArgs>(),
+        FLUID_HAIR_SLOW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_CORRECT,
+        FLUID_HAIR_CORRECT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairCorrectArgs>(),
+        FLUID_HAIR_CORRECT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_MEET,
+        FLUID_HAIR_MEET_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairMeetArgs>(),
+        FLUID_HAIR_MEET_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_ACCELERATE,
+        FLUID_HAIR_ACCELERATE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairAccelerateArgs>(),
+        FLUID_HAIR_ACCELERATE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_COVER,
+        FLUID_HAIR_COVER_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidHairCoverArgs>(),
+        FLUID_HAIR_COVER_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HAIR_SCORE,
+        FLUID_HAIR_SCORE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHairScoreArgs>(),
+        FLUID_HAIR_SCORE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_REGION_FIRST,
+        FLUID_REGION_FIRST_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRegionFirstArgs>(),
+        FLUID_REGION_FIRST_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_REGION_JUMP,
+        FLUID_REGION_JUMP_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRegionJumpArgs>(),
+        FLUID_REGION_JUMP_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_REGION_HOOK,
+        FLUID_REGION_HOOK_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidRegionHookArgs>(),
+        FLUID_REGION_HOOK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_REGION_EDGE,
+        FLUID_REGION_EDGE_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidRegionEdgeArgs>(),
+        FLUID_REGION_EDGE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_REGION_FLAG,
+        FLUID_REGION_FLAG_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRegionFlagArgs>(),
+        FLUID_REGION_FLAG_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_REGION_NUMBER,
+        FLUID_REGION_NUMBER_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRegionNumberArgs>(),
+        FLUID_REGION_NUMBER_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HIT_SIDE,
+        FLUID_HIT_SIDE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHitSideArgs>(),
+        FLUID_HIT_SIDE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SIDE_VOTE,
+        FLUID_SIDE_VOTE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSideVoteArgs>(),
+        FLUID_SIDE_VOTE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SIDE_SPREAD,
+        FLUID_SIDE_SPREAD_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidSideSpreadArgs>(),
+        FLUID_SIDE_SPREAD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SIDE_AGREE,
+        FLUID_SIDE_AGREE_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidSideAgreeArgs>(),
+        FLUID_SIDE_AGREE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_TALLY_NODE,
+        FLUID_TALLY_NODE_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidTallyNodeArgs>(),
+        FLUID_TALLY_NODE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_TALLY_OPEN,
+        FLUID_TALLY_OPEN_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidTallyOpenArgs>(),
+        FLUID_TALLY_OPEN_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HELD_FIND,
+        FLUID_HELD_FIND_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidHeldFindArgs>(),
+        FLUID_HELD_FIND_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HELD_TAKE,
+        FLUID_HELD_TAKE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHeldTakeArgs>(),
+        FLUID_HELD_TAKE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HELD_CELL,
+        FLUID_HELD_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidHeldCellArgs>(),
+        FLUID_HELD_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HELD_RUN,
+        FLUID_HELD_RUN_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidHeldRunArgs>(),
+        FLUID_HELD_RUN_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_MEAN_PART,
+        FLUID_POCKET_MEAN_PART_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidPocketMeanPartArgs>(),
+        FLUID_POCKET_MEAN_PART_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_SETTLE,
+        FLUID_POCKET_SETTLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidPocketSettleArgs>(),
+        FLUID_POCKET_SETTLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_SHIFT,
+        FLUID_POCKET_SHIFT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidPocketShiftArgs>(),
+        FLUID_POCKET_SHIFT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_FORCE,
+        FLUID_POCKET_FORCE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidPocketForceArgs>(),
+        FLUID_POCKET_FORCE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_CHANGE,
+        FLUID_POCKET_CHANGE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidPocketChangeArgs>(),
+        FLUID_POCKET_CHANGE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_FLOW,
+        FLUID_POCKET_FLOW_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidPocketFlowArgs>(),
+        FLUID_POCKET_FLOW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_FACE_FLOW,
+        FLUID_POCKET_FACE_FLOW_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidPocketFaceFlowArgs>(),
+        FLUID_POCKET_FACE_FLOW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_BALANCE,
+        FLUID_POCKET_BALANCE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidPocketBalanceArgs>(),
+        FLUID_POCKET_BALANCE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_SLIDE_SUM,
+        FLUID_POCKET_SLIDE_SUM_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidPocketSlideSumArgs>(),
+        FLUID_POCKET_SLIDE_SUM_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_POCKET_SLIDE_EVEN,
+        FLUID_POCKET_SLIDE_EVEN_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidPocketSlideEvenArgs>(),
+        FLUID_POCKET_SLIDE_EVEN_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FACE_EASE,
+        FLUID_FACE_EASE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFaceEaseArgs>(),
+        FLUID_FACE_EASE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_DIAGONAL_CELL,
+        FLUID_DIAGONAL_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidDiagonalCellArgs>(),
+        FLUID_DIAGONAL_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_APPLY_CELL,
+        FLUID_APPLY_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidApplyCellArgs>(),
+        FLUID_APPLY_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_INFLOW_CELL,
+        FLUID_INFLOW_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidInflowCellArgs>(),
+        FLUID_INFLOW_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SLIDE_CELL,
+        FLUID_SLIDE_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSlideCellArgs>(),
+        FLUID_SLIDE_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SLIDE_ADD,
+        FLUID_SLIDE_ADD_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSlideAddArgs>(),
+        FLUID_SLIDE_ADD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SLIDE_CHANGE,
+        FLUID_SLIDE_CHANGE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSlideChangeArgs>(),
+        FLUID_SLIDE_CHANGE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_CORRECT_CELL,
+        FLUID_CORRECT_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidCorrectCellArgs>(),
+        FLUID_CORRECT_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SWEEP_CELL,
+        FLUID_SWEEP_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSweepCellArgs>(),
+        FLUID_SWEEP_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SWEEP_FIRST,
+        FLUID_SWEEP_FIRST_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSweepFirstArgs>(),
+        FLUID_SWEEP_FIRST_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RESIDUAL_CELL,
+        FLUID_RESIDUAL_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidResidualCellArgs>(),
+        FLUID_RESIDUAL_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LABEL_CELL,
+        FLUID_LABEL_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLabelCellArgs>(),
+        FLUID_LABEL_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LABEL_FIRST,
+        FLUID_LABEL_FIRST_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLabelFirstArgs>(),
+        FLUID_LABEL_FIRST_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LABEL_PASS,
+        FLUID_LABEL_PASS_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLabelPassArgs>(),
+        FLUID_LABEL_PASS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LABEL_COUNT,
+        FLUID_LABEL_COUNT_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidLabelCountArgs>(),
+        FLUID_LABEL_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LABEL_FLAG,
+        FLUID_LABEL_FLAG_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLabelFlagArgs>(),
+        FLUID_LABEL_FLAG_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_GROUP_COUNT,
+        FLUID_GROUP_COUNT_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidGroupCountArgs>(),
+        FLUID_GROUP_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_MEMBER_CLAIM,
+        FLUID_MEMBER_CLAIM_NAME,
+        Scatter::Claim,
+        20.0,
+        size_of::<FluidMemberClaimArgs>(),
+        FLUID_MEMBER_CLAIM_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_MEMBER_SORT,
+        FLUID_MEMBER_SORT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidMemberSortArgs>(),
+        FLUID_MEMBER_SORT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FIRST_COUNT,
+        FLUID_FIRST_COUNT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFirstCountArgs>(),
+        FLUID_FIRST_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FIRST_FILL,
+        FLUID_FIRST_FILL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFirstFillArgs>(),
+        FLUID_FIRST_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_NEXT_COUNT,
+        FLUID_NEXT_COUNT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidNextCountArgs>(),
+        FLUID_NEXT_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_NEXT_FILL,
+        FLUID_NEXT_FILL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidNextFillArgs>(),
+        FLUID_NEXT_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SWEEP_ROW,
+        FLUID_SWEEP_ROW_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSweepRowArgs>(),
+        FLUID_SWEEP_ROW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RESIDUAL_ROW,
+        FLUID_RESIDUAL_ROW_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidResidualRowArgs>(),
+        FLUID_RESIDUAL_ROW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RESTRICT_ROW,
+        FLUID_RESTRICT_ROW_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRestrictRowArgs>(),
+        FLUID_RESTRICT_ROW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RESTRICT_TURN,
+        FLUID_RESTRICT_TURN_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRestrictTurnArgs>(),
+        FLUID_RESTRICT_TURN_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SMALL_SWEEPS,
+        FLUID_SMALL_SWEEPS_NAME,
+        Scatter::Disjoint,
+        20000.0,
+        size_of::<FluidSmallSweepsArgs>(),
+        FLUID_SMALL_SWEEPS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_PROLONG_ROW,
+        FLUID_PROLONG_ROW_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidProlongRowArgs>(),
+        FLUID_PROLONG_ROW_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_DOT_LINE,
+        FLUID_DOT_LINE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidDotLineArgs>(),
+        FLUID_DOT_LINE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SUM_BLOCK,
+        FLUID_SUM_BLOCK_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSumBlockArgs>(),
+        FLUID_SUM_BLOCK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_STEP_LENGTH,
+        FLUID_STEP_LENGTH_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidStepLengthArgs>(),
+        FLUID_STEP_LENGTH_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_STEP_TURN,
+        FLUID_STEP_TURN_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidStepTurnArgs>(),
+        FLUID_STEP_TURN_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_ADVANCE_CELL,
+        FLUID_ADVANCE_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidAdvanceCellArgs>(),
+        FLUID_ADVANCE_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_DIRECTION_CELL,
+        FLUID_DIRECTION_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidDirectionCellArgs>(),
+        FLUID_DIRECTION_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_TRIANGLE_ASK_COUNT,
+        FLUID_TRIANGLE_ASK_COUNT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidTriangleAskCountArgs>(),
+        FLUID_TRIANGLE_ASK_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_TRIANGLE_ASK_FILL,
+        FLUID_TRIANGLE_ASK_FILL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidTriangleAskFillArgs>(),
+        FLUID_TRIANGLE_ASK_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LINE_TYPICAL,
+        FLUID_LINE_TYPICAL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLineTypicalArgs>(),
+        FLUID_LINE_TYPICAL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LEAF_TYPICAL,
+        FLUID_LEAF_TYPICAL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLeafTypicalArgs>(),
+        FLUID_LEAF_TYPICAL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_MOST_BLOCK,
+        FLUID_MOST_BLOCK_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidMostBlockArgs>(),
+        FLUID_MOST_BLOCK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LINE_LOSS,
+        FLUID_LINE_LOSS_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLineLossArgs>(),
+        FLUID_LINE_LOSS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LEAF_LOSS,
+        FLUID_LEAF_LOSS_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLeafLossArgs>(),
+        FLUID_LEAF_LOSS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LEAF_ASK,
+        FLUID_LEAF_ASK_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLeafAskArgs>(),
+        FLUID_LEAF_ASK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_EVEN_ASK,
+        FLUID_EVEN_ASK_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidEvenAskArgs>(),
+        FLUID_EVEN_ASK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SPEED_NODE,
+        FLUID_SPEED_NODE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSpeedNodeArgs>(),
+        FLUID_SPEED_NODE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RUB_CELL,
+        FLUID_RUB_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRubCellArgs>(),
+        FLUID_RUB_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RUB_FACE,
+        FLUID_RUB_FACE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRubFaceArgs>(),
+        FLUID_RUB_FACE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RUB_TRIANGLE,
+        FLUID_RUB_TRIANGLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRubTriangleArgs>(),
+        FLUID_RUB_TRIANGLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RUB_VERTEX,
+        FLUID_RUB_VERTEX_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRubVertexArgs>(),
+        FLUID_RUB_VERTEX_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SOLID_VOTE,
+        FLUID_SOLID_VOTE_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidSolidVoteArgs>(),
+        FLUID_SOLID_VOTE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SOLID_CELL,
+        FLUID_SOLID_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSolidCellArgs>(),
+        FLUID_SOLID_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SOLID_CLEAR,
+        FLUID_SOLID_CLEAR_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSolidClearArgs>(),
+        FLUID_SOLID_CLEAR_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RIGID_RUN,
+        FLUID_RIGID_RUN_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRigidRunArgs>(),
+        FLUID_RIGID_RUN_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RIGID_BODY,
+        FLUID_RIGID_BODY_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRigidBodyArgs>(),
+        FLUID_RIGID_BODY_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RIGID_VERTEX,
+        FLUID_RIGID_VERTEX_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRigidVertexArgs>(),
+        FLUID_RIGID_VERTEX_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SURFACE_VERTEX,
+        FLUID_SURFACE_VERTEX_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSurfaceVertexArgs>(),
+        FLUID_SURFACE_VERTEX_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_PAIR_COUNT,
+        FLUID_PAIR_COUNT_NAME,
+        Scatter::Disjoint,
+        2000.0,
+        size_of::<FluidPairCountArgs>(),
+        FLUID_PAIR_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_PAIR_FILL,
+        FLUID_PAIR_FILL_NAME,
+        Scatter::Disjoint,
+        2000.0,
+        size_of::<FluidPairFillArgs>(),
+        FLUID_PAIR_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HIT_COUNT,
+        FLUID_HIT_COUNT_NAME,
+        Scatter::Disjoint,
+        400.0,
+        size_of::<FluidHitCountArgs>(),
+        FLUID_HIT_COUNT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HIT_FILL,
+        FLUID_HIT_FILL_NAME,
+        Scatter::Atomic,
+        500.0,
+        size_of::<FluidHitFillArgs>(),
+        FLUID_HIT_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_HIT_CLAIM,
+        FLUID_HIT_CLAIM_NAME,
+        Scatter::Claim,
+        20.0,
+        size_of::<FluidHitClaimArgs>(),
+        FLUID_HIT_CLAIM_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_RUN_SORT,
+        FLUID_RUN_SORT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidRunSortArgs>(),
+        FLUID_RUN_SORT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FACE_FILL,
+        FLUID_FACE_FILL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFaceFillArgs>(),
+        FLUID_FACE_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_MARK_CELL,
+        FLUID_MARK_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidMarkCellArgs>(),
+        FLUID_MARK_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_CUT_FILL,
+        FLUID_CUT_FILL_NAME,
+        Scatter::Atomic,
+        20.0,
+        size_of::<FluidCutFillArgs>(),
+        FLUID_CUT_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_NODE_NEAR,
+        FLUID_NODE_NEAR_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidNodeNearArgs>(),
+        FLUID_NODE_NEAR_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SIDE_CLOSE,
+        FLUID_SIDE_CLOSE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSideCloseArgs>(),
+        FLUID_SIDE_CLOSE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FACE_WHOLE,
+        FLUID_FACE_WHOLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFaceWholeArgs>(),
+        FLUID_FACE_WHOLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FACE_GATHER,
+        FLUID_FACE_GATHER_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFaceGatherArgs>(),
+        FLUID_FACE_GATHER_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FACE_JUMP,
+        FLUID_FACE_JUMP_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFaceJumpArgs>(),
+        FLUID_FACE_JUMP_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_FACE_SPLIT,
+        FLUID_FACE_SPLIT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidFaceSplitArgs>(),
+        FLUID_FACE_SPLIT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_TRIANGLE_PUSH,
+        FLUID_TRIANGLE_PUSH_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidTrianglePushArgs>(),
+        FLUID_TRIANGLE_PUSH_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_TRIANGLE_WHOLE,
+        FLUID_TRIANGLE_WHOLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidTriangleWholeArgs>(),
+        FLUID_TRIANGLE_WHOLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_VERTEX_PUSH,
+        FLUID_VERTEX_PUSH_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidVertexPushArgs>(),
+        FLUID_VERTEX_PUSH_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_MEAN_TRIANGLE,
+        FLUID_MEAN_TRIANGLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidMeanTriangleArgs>(),
+        FLUID_MEAN_TRIANGLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_MEAN_VERTEX,
+        FLUID_MEAN_VERTEX_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidMeanVertexArgs>(),
+        FLUID_MEAN_VERTEX_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SPREAD_TRIANGLE,
+        FLUID_SPREAD_TRIANGLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSpreadTriangleArgs>(),
+        FLUID_SPREAD_TRIANGLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SPREAD_VERTEX,
+        FLUID_SPREAD_VERTEX_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSpreadVertexArgs>(),
+        FLUID_SPREAD_VERTEX_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_VERTEX_CHANGE,
+        FLUID_VERTEX_CHANGE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidVertexChangeArgs>(),
+        FLUID_VERTEX_CHANGE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_VERTEX_ACCELERATE,
+        FLUID_VERTEX_ACCELERATE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidVertexAccelerateArgs>(),
+        FLUID_VERTEX_ACCELERATE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_VERTEX_DRIFT,
+        FLUID_VERTEX_DRIFT_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidVertexDriftArgs>(),
+        FLUID_VERTEX_DRIFT_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_VERTEX_SETTLE,
+        FLUID_VERTEX_SETTLE_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidVertexSettleArgs>(),
+        FLUID_VERTEX_SETTLE_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_GUIDE_FIRST,
+        FLUID_GUIDE_FIRST_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidGuideFirstArgs>(),
+        FLUID_GUIDE_FIRST_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_GUIDE_PASS,
+        FLUID_GUIDE_PASS_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidGuidePassArgs>(),
+        FLUID_GUIDE_PASS_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SPLIT_ASK,
+        FLUID_SPLIT_ASK_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSplitAskArgs>(),
+        FLUID_SPLIT_ASK_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SPLIT_FLAG,
+        FLUID_SPLIT_FLAG_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSplitFlagArgs>(),
+        FLUID_SPLIT_FLAG_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SPLIT_KEEP,
+        FLUID_SPLIT_KEEP_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSplitKeepArgs>(),
+        FLUID_SPLIT_KEEP_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BLOCK_FILL,
+        FLUID_BLOCK_FILL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBlockFillArgs>(),
+        FLUID_BLOCK_FILL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_BLOCK_SIDES,
+        FLUID_BLOCK_SIDES_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidBlockSidesArgs>(),
+        FLUID_BLOCK_SIDES_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SWIRL_CELL,
+        FLUID_SWIRL_CELL_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSwirlCellArgs>(),
+        FLUID_SWIRL_CELL_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SWIRL_HOLD,
+        FLUID_SWIRL_HOLD_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSwirlHoldArgs>(),
+        FLUID_SWIRL_HOLD_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_SWIRL_PUSH,
+        FLUID_SWIRL_PUSH_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidSwirlPushArgs>(),
+        FLUID_SWIRL_PUSH_HOST_REF_OFFSETS,
+    ),
+    decl_generated(
+        id::FLUID_LEVEL_GAIN,
+        FLUID_LEVEL_GAIN_NAME,
+        Scatter::Disjoint,
+        20.0,
+        size_of::<FluidLevelGainArgs>(),
+        FLUID_LEVEL_GAIN_HOST_REF_OFFSETS,
+    ),
 ];
 
 #[cfg(test)]
@@ -5213,6 +6737,7 @@ include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_joint_resident_batch8/joint_resident_batch8.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_joint_batch8_fault/joint_batch8_fault.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/contact/aabb_refit_siblings.entry.rs"));
+include!(concat!(env!("OUT_DIR"), "/kernelgen/contact/aabb_quality.entry.rs"));
 
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_coarse_contributions/coarse_contributions.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_pcg_warm_mask_history/pcg_warm_mask_history.entry.rs"));
@@ -5221,3 +6746,71 @@ include!(concat!(env!("OUT_DIR"), "/kernelgen/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_mesh_rank3/mesh_rank3.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_xcomp/pcg_xcomp.entry.rs"));
 include!(concat!(env!("OUT_DIR"), "/kernelgen/zz_xcomp/mesh_rank3_xcomp.entry.rs"));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_advect.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_ask.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_band.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_beside.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_emit.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_grid.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_hair.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_pocket.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_pressure.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_refine.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_report.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_rub.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_solid.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_surface.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_tree.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_vorticity.entry.rs"
+));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/kernelgen/fluid/fluid_wall.entry.rs"
+));

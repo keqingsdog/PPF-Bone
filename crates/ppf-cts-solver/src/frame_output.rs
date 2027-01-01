@@ -36,10 +36,17 @@ pub(crate) struct FramePacket {
     #[cfg(neutral_driver)]
     pub rigid_pose_job:Option<RigidPoseJob>,
     pub fem_pose:Option<Vec<u8>>, pub display_pins:Option<Vec<u8>>,
+    pub fluid_frames:Option<Vec<crate::fluid_sim_frame::SimFrame>>,
     pub keep_verts:i32, pub progress:Option<f64>,
 }
 impl FramePacket {
-    fn bytes(&self)->usize { self.vertices.capacity()+[&self.statistics,&self.rigid_pose,&self.fem_pose,&self.display_pins].iter().map(|v|v.as_ref().map_or(0,|b|b.capacity())).sum::<usize>() }
+    fn bytes(&self)->usize {
+        let fluid_bytes = self.fluid_frames.as_ref().map_or(0, |sims| {
+            sims.capacity() * std::mem::size_of::<crate::fluid_sim_frame::SimFrame>()
+                + sims.iter().map(|sim| sim.retained_bytes()).sum::<usize>()
+        });
+        self.vertices.capacity() + fluid_bytes + [&self.statistics,&self.rigid_pose,&self.fem_pose,&self.display_pins].iter().map(|v|v.as_ref().map_or(0,|b|b.capacity())).sum::<usize>()
+    }
 }
 #[derive(Default)]
 struct State { pending:usize, peak:usize, published:u64, fallback:u64, final_frame:Option<i32>, error:Option<String> }
@@ -48,6 +55,14 @@ enum Message { Frame(FramePacket,usize), Barrier(mpsc::Sender<()>) }
 pub(crate) struct Publisher { output:PathBuf, tx:Option<SyncSender<Message>>, worker:Option<JoinHandle<()>>, shared:Shared, last:Option<i32>, finished:bool }
 fn failed(shared:&Shared,error:String) { let (lock,cv)=&**shared; let mut s=lock.lock().unwrap_or_else(|p|p.into_inner()); if s.error.is_none(){s.error=Some(error);} cv.notify_all(); }
 fn publish(output:&Path,p:&FramePacket)->Result<(),String> {
+    let dir=output.to_str().ok_or("output path is not UTF-8")?;
+    // Fluid frame written BEFORE vert_<N>.bin so any watcher alerted by vert_<N>.bin
+    // is guaranteed fluid_<N>.bin is already atomically in place.
+    if let Some(sims) = &p.fluid_frames {
+        let fluid_path = output.join(ppf_cts_formats::files::fluid_frame_filename(p.frame));
+        crate::fluid_sim_frame::write(&fluid_path, sims)?;
+        crate::remove_old_files(dir, ppf_cts_formats::files::FLUID_FRAME_PREFIX, ppf_cts_formats::files::FLUID_FRAME_SUFFIX, p.keep_verts, p.frame);
+    }
     let name=ppf_cts_formats::files::vert_filename(p.frame);
     let tmp=output.join(format!("{name}.tmp"));
     let mut writer=std::io::BufWriter::with_capacity(crate::IO_BUF_CAPACITY,std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|e|e.to_string())?);
@@ -89,7 +104,6 @@ fn publish(output:&Path,p:&FramePacket)->Result<(),String> {
             crate::soft_pose_output::publish_verified_bytes(output,p.frame as u32,b)?;
         }
     }
-    let dir=output.to_str().ok_or("output path is not UTF-8")?;
     crate::remove_old_files(dir,ppf_cts_formats::files::VERT_PREFIX,ppf_cts_formats::files::VERT_SUFFIX,p.keep_verts,p.frame);
     if let Some(b)=&p.display_pins {
         let name=ppf_cts_formats::files::display_pin_filename(p.frame);
@@ -200,9 +214,9 @@ mod tests {
         let mut pub_ = Publisher::new(dir.to_str().unwrap());
         let v0: Vec<u8> = [1.0_f32, 2.0, 3.0].iter().flat_map(|x| x.to_le_bytes()).collect();
         let v1: Vec<u8> = [4.0_f32, 5.0, 6.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        pub_.submit(FramePacket { frame: 0, vertices: v0.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).unwrap();
-        pub_.submit(FramePacket { frame: 1, vertices: v1.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).unwrap();
-        assert!(pub_.submit(FramePacket { frame: 3, vertices: v1.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).is_err());
+        pub_.submit(FramePacket { frame: 0, vertices: v0.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, fluid_frames: None, keep_verts: -1, progress: None }).unwrap();
+        pub_.submit(FramePacket { frame: 1, vertices: v1.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, fluid_frames: None, keep_verts: -1, progress: None }).unwrap();
+        assert!(pub_.submit(FramePacket { frame: 3, vertices: v1.clone(), statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, fluid_frames: None, keep_verts: -1, progress: None }).is_err());
         pub_.finish().unwrap();
         assert_eq!(std::fs::read(dir.join("vert_0.bin")).unwrap(), v0);
         assert_eq!(std::fs::read(dir.join("vert_1.bin")).unwrap(), v1);
@@ -228,7 +242,7 @@ mod tests {
         let bad = std::env::temp_dir().join(format!("ppf_async_io_missing_{}", std::process::id())).join("no_such_dir");
         let mut pub_ = Publisher::new(bad.to_str().unwrap());
         let v0 = vec![0_u8; 12];
-        pub_.submit(FramePacket { frame: 0, vertices: v0, statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, keep_verts: -1, progress: None }).unwrap();
+        pub_.submit(FramePacket { frame: 0, vertices: v0, statistics: None, rigid_pose: None, #[cfg(neutral_driver)] rigid_pose_job: None, fem_pose: None, display_pins: None, fluid_frames: None, keep_verts: -1, progress: None }).unwrap();
         assert!(pub_.finish().is_err());
     }
 }

@@ -5,7 +5,7 @@ use nalgebra::{DMatrix,Matrix3,Vector3};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
-use std::{collections::{BTreeMap,HashSet},ffi::c_void};
+use std::{collections::{BTreeMap,HashMap,HashSet},ffi::c_void};
 
 type Result<T> = std::result::Result<T,String>;
 fn bad(s:&str)->String{format!("RESTORING_MASS_INVALID: {s}")}
@@ -158,6 +158,219 @@ impl Authority{
 struct Resolved{target:Target,kind:u32,index:u32,rows:usize,nodal:BTreeMap<usize,DMatrix<f64>>,rigid:BTreeMap<usize,DMatrix<f64>>,jacobian:Vec<f32>}
 fn add(map:&mut BTreeMap<usize,DMatrix<f64>>,key:usize,j:DMatrix<f64>){map.entry(key).and_modify(|v|*v+=&j).or_insert(j);}
 fn bytes<'a>(base:&'a BaseSnapshot,name:&str)->Result<&'a [u8]>{base.bytes.get(name).map(Vec::as_slice).ok_or_else(||bad(&format!("sealed input absent: {name}")))}
+
+/// Reusable host-side authority cache for a single immutable `(scene, data)` pair.
+/// Eliminates redundant O(N_targets * (N_verts + N_bodies)) rebuilds of `Authority`,
+/// vertex/state staging arrays, soft-joint preparation, and GPU joint records while
+/// preserving bit-for-bit identical verification and math.
+pub struct BatchAuthority {
+    a: Authority,
+    xyz: Vec<f32>,
+    states: Vec<PdrdRigidState>,
+    soft: Option<crate::soft_joint::OwnedSoftScene>,
+    rigid_by_uuid: HashMap<String, usize>,
+    soft_by_uuid: HashMap<String, usize>,
+    rigid_anchor_records: Option<Vec<crate::joint_gpu::BallAnchorGpu>>,
+    rigid_angular_records: Option<Vec<crate::joint_angular_control_gpu::AngularControlGpu>>,
+}
+
+impl BatchAuthority {
+    pub fn new(scene: &Scene, data: &DataSet, needs_mass: bool) -> Result<Self> {
+        let a = Authority::new(scene, data, needs_mass)?;
+        let xyz: Vec<f32> = a.positions.iter().flat_map(|p| p.iter().map(|x| *x as f32)).collect();
+        let states: Vec<PdrdRigidState> = a.bodies.iter().map(|b| b.state).collect();
+        let mut rigid_by_uuid = HashMap::new();
+        let mut soft_by_uuid = HashMap::new();
+        let soft = if let Some(input) = scene.joint_input.as_ref() {
+            let owned = input.records();
+            rigid_by_uuid.reserve(owned.joints.len());
+            for (i, j) in owned.joints.iter().enumerate() {
+                rigid_by_uuid.entry(j.wire.joint_uuid.clone()).or_insert(i);
+            }
+            let prepared_soft = crate::soft_joint::prepare(input).map_err(|e| e.to_string())?;
+            if let Some(s) = prepared_soft.as_ref() {
+                soft_by_uuid.reserve(s.wires.len());
+                for (i, j) in s.wires.iter().enumerate() {
+                    soft_by_uuid.entry(j.wire.joint_uuid.clone()).or_insert(i);
+                }
+            }
+            prepared_soft
+        } else {
+            None
+        };
+        Ok(Self {
+            a,
+            xyz,
+            states,
+            soft,
+            rigid_by_uuid,
+            soft_by_uuid,
+            rigid_anchor_records: None,
+            rigid_angular_records: None,
+        })
+    }
+
+    fn resolve(&mut self, scene: &Scene, data: &DataSet, base: &BaseSnapshot, t: &Target) -> Result<Resolved> {
+        let mut nodal = BTreeMap::new();
+        let mut rigid = BTreeMap::new();
+        if let Target::Stitch { row_index, rows_sha256, .. } = t {
+            let a = &self.a;
+            let stitches = data.constraint.stitch.as_slice();
+            let row = stitches.get(*row_index as usize).ok_or_else(|| bad("stitch row index"))?;
+            let ind = bytes(base, "bin/stitch_ind.bin")?;
+            let w = bytes(base, "bin/stitch_w.bin")?;
+            if restoring_curve::rows_hash(ind, w, stitches.len() as u64)? != *rows_sha256 {
+                return Err(bad("ordered stitch source hash"));
+            }
+            for (i, s) in stitches.iter().enumerate() {
+                for k in 0..6 {
+                    let p = 6 * i + k;
+                    let sealed_index = u64::from_le_bytes(ind[8 * p..8 * p + 8].try_into().unwrap());
+                    let sealed_weight = u32::from_le_bytes(w[4 * p..4 * p + 4].try_into().unwrap());
+                    if sealed_index != s.index[k] as u64 || sealed_weight != s.weight[k].to_bits() {
+                        return Err(bad("final stitch differs from sealed source order/weights"));
+                    }
+                }
+            }
+            let params = data.param_arrays.vertex.as_slice();
+            let props = data.prop.vertex.as_slice();
+            let mut gap = 0.;
+            let mut low = Vector3::repeat(f64::INFINITY);
+            let mut high = Vector3::repeat(f64::NEG_INFINITY);
+            let mut coefficients: BTreeMap<usize, f64> = BTreeMap::new();
+            let mut sums = [0.; 2];
+            for k in 0..6 {
+                let v = row.index[k] as usize;
+                if v >= a.positions.len() { return Err(bad("stitch vertex")); }
+                let weight = row.weight[k] as f64;
+                if !weight.is_finite() { return Err(bad("stitch weight")); }
+                sums[k / 3] += weight;
+                let pi = props[v].param_index as usize;
+                let g = params.get(pi).ok_or_else(|| bad("stitch gap param index"))?.ghat as f64 / a.ws;
+                if !g.is_finite() || g < 0. { return Err(bad("stitch contact gap")); }
+                gap += weight * g / 2.;
+                for r in 0..3 { low[r] = low[r].min(a.positions[v][r]); high[r] = high[r].max(a.positions[v][r]); }
+                *coefficients.entry(v).or_default() += if k < 3 { weight } else { -weight };
+            }
+            if sums.iter().any(|s| (s - 1.).abs() > 2e-6) || !gap.is_finite() || gap < 0. {
+                return Err(bad("stitch affine weights/rest gap"));
+            }
+            let l = (high - low).norm();
+            let native_gap = gap * a.ws;
+            let native_l = l * a.ws;
+            let native_eps = 1e-9f64.max(1e-4 * native_gap).max(32. * f32::EPSILON as f64 * native_l);
+            let eps = native_eps / a.ws;
+            if !eps.is_finite() || !(native_eps as f32 > 0.) || native_eps > 1e-6f64.max(0.01 * native_gap.max(native_l)) {
+                return Err(bad("stitch smoothing outside frozen contract"));
+            }
+            let rest = gap.hypot(eps);
+            for (v, c) in coefficients {
+                if c == 0. { continue; }
+                if a.body_index[v].is_some() { return Err(bad("stitch PDRD endpoint is unsupported by actual nodal assembler")); }
+                add(&mut nodal, v, DMatrix::identity(3, 3) * c);
+            }
+            return Ok(Resolved { target: Target::Stitch { row_index: *row_index, rows_sha256: rows_sha256.clone(), epsilon_m: eps, rest_length_m: rest }, kind: 4, index: *row_index, rows: 3, nodal, rigid, jacobian: Vec::new() });
+        }
+        let Target::Joint { joint_uuid, channel } = t else { unreachable!() };
+        if crate::joint::canonical_uuid(joint_uuid).as_deref() != Some(joint_uuid.as_str()) {
+            return Err(bad("canonical joint UUID"));
+        }
+        let ch = match channel.as_str() { "twist_x" => 0, "swing_y" => 1, "swing_z" => 2, "anchor" => 3, _ => return Err(bad("channel")) };
+        let rows = if ch == 3 { 3 } else { 1 };
+        let input = scene.joint_input.as_ref().ok_or_else(|| bad("joint carrier absent"))?;
+        let owned = input.records();
+        let rigid_id = self.rigid_by_uuid.get(joint_uuid).copied();
+        let soft_id = self.soft_by_uuid.get(joint_uuid).copied();
+        if rigid_id.is_some() && soft_id.is_some() { return Err(bad("ambiguous rigid/material target")); }
+        let mut js = [0f32; 72];
+        let (kind, index) = if let Some(i) = rigid_id {
+            let joint = &owned.joints[i];
+            if !joint.wire.enabled { return Err(bad("disabled joint target")); }
+            if ch < 3 && (joint.wire.angle_stiffness_nm_per_rad != 0. || joint.wire.angle_damping_nms_per_rad != 0. || joint.wire.max_angle_rad != 0. || joint.wire.angular_hard_hinge_v1.is_some() || joint.wire.joint_d6_hard_v1.is_some()) {
+                return Err("RESTORING_CONFLICT: angular V2/hard owner".into());
+            }
+            let family = if ch == 3 { 2 } else { 0 };
+            let code = if ch == 3 {
+                if self.rigid_anchor_records.is_none() {
+                    self.rigid_anchor_records = Some(crate::joint_gpu::from_validated(owned)?);
+                }
+                let records = self.rigid_anchor_records.as_ref().unwrap();
+                unsafe { restoring_mass_joint_jacobian(family, ch, &records[i] as *const _ as _, self.xyz.as_ptr(), self.a.positions.len() as u32, self.states.as_ptr() as _, self.states.len() as u32, js.as_mut_ptr()) }
+            } else {
+                if self.rigid_angular_records.is_none() {
+                    self.rigid_angular_records = Some(crate::joint_angular_control_gpu::from_validated(owned)?);
+                }
+                let records = self.rigid_angular_records.as_ref().unwrap();
+                let record = records.get(i).ok_or_else(|| bad("actual directional chart record absent"))?;
+                if record.enabled != 1 { return Err(bad("directional chart not enabled")); }
+                unsafe { restoring_mass_joint_jacobian(family, ch, record as *const _ as _, self.xyz.as_ptr(), self.a.positions.len() as u32, self.states.as_ptr() as _, self.states.len() as u32, js.as_mut_ptr()) }
+            };
+            if code != 0 { return Err(bad(&format!("actual native rest Jacobian refusal {code}"))); }
+            for (side, body) in [joint.parent_runtime_body_index, joint.child_runtime_body_index].into_iter().enumerate() {
+                if body == u32::MAX { continue; }
+                if body as usize >= self.a.bodies.len() { return Err(bad("joint body index")); }
+                let mut j = DMatrix::zeros(rows, 6);
+                for r in 0..rows { for k in 0..6 { j[(r, k)] = js[24 * r + 12 * side + k] as f64; } }
+                add(&mut rigid, body as usize, j);
+            }
+            (family, i as u32)
+        } else if let Some(i) = soft_id {
+            let s = self.soft.as_ref().unwrap();
+            let record = &s.records[i];
+            if record.enabled != 1 || (ch < 3 && record.control.enabled != 1) { return Err(bad("disabled material chart target")); }
+            let wire = &s.wires[i].wire;
+            if ch < 3 && (wire.angle_stiffness_nm_per_rad != 0. || wire.angle_damping_nms_per_rad != 0. || wire.max_angle_rad != 0. || wire.angular_hard_hinge_v1.is_some() || wire.joint_d6_hard_v1.is_some()) {
+                return Err("RESTORING_CONFLICT: material angular V2/hard owner".into());
+            }
+            let family = if ch == 3 { 3 } else { 1 };
+            let code = unsafe { restoring_mass_joint_jacobian(family, ch, record as *const _ as _, self.xyz.as_ptr(), self.a.positions.len() as u32, self.states.as_ptr() as _, self.states.len() as u32, js.as_mut_ptr()) };
+            if code != 0 { return Err(bad(&format!("actual FEM rest Jacobian refusal {code}"))); }
+            for (side, e) in [record.a, record.b].into_iter().enumerate() {
+                if e.kind == 0 { continue; }
+                if e.kind == 1 {
+                    if e.id as usize >= self.a.bodies.len() { return Err(bad("material rigid body index")); }
+                    let mut j = DMatrix::zeros(rows, 6);
+                    for r in 0..rows { for k in 0..6 { j[(r, k)] = js[24 * r + 12 * side + k] as f64; } }
+                    add(&mut rigid, e.id as usize, j);
+                } else if e.kind == 2 {
+                    for v in 0..4 {
+                        let id = e.vertices[v] as usize;
+                        if id >= self.a.positions.len() || self.a.body_index[id].is_some() { return Err(bad("material node membership")); }
+                        let mut j = DMatrix::zeros(rows, 3);
+                        for r in 0..rows { for k in 0..3 { j[(r, k)] = js[24 * r + 12 * side + 3 * v + k] as f64; } }
+                        add(&mut nodal, id, j);
+                    }
+                } else {
+                    return Err(bad("material endpoint family"));
+                }
+            }
+            (family, i as u32)
+        } else {
+            return Err(bad("joint target absent"));
+        };
+        Ok(Resolved { target: t.clone(), kind, index, rows, nodal, rigid, jacobian: js.to_vec() })
+    }
+
+    pub fn target_geometry(&mut self, scene: &Scene, data: &DataSet, base: &BaseSnapshot, target: &Target) -> Result<Target> {
+        Ok(self.resolve(scene, data, base, target)?.target)
+    }
+
+    pub fn target_slot(&mut self, scene: &Scene, data: &DataSet, base: &BaseSnapshot, target: &Target) -> Result<(u32, u32)> {
+        let r = self.resolve(scene, data, base, target)?;
+        Ok((r.kind, r.index))
+    }
+
+    pub fn recompute(&mut self, scene: &Scene, data: &DataSet, base: &BaseSnapshot, target: &Target) -> Result<MassEvidence> {
+        let r = self.resolve(scene, data, base, target)?;
+        if let (Target::Stitch { epsilon_m: e, rest_length_m: l, .. }, Target::Stitch { epsilon_m: ae, rest_length_m: al, .. }) = (target, &r.target) {
+            if (*e - *ae).abs() > ae.abs() * 1e-6 || (*l - *al).abs() > al.abs() * 1e-6 {
+                return Err(bad("sealed stitch geometry differs from final builder"));
+            }
+        }
+        evidence(&self.a, data, &r)
+    }
+}
+
 fn resolve(scene:&Scene,data:&DataSet,base:&BaseSnapshot,a:&Authority,t:&Target)->Result<Resolved>{
     let mut nodal=BTreeMap::new();let mut rigid=BTreeMap::new();
     if let Target::Stitch{row_index,rows_sha256,..}=t{
@@ -252,12 +465,12 @@ pub fn query(scene:&Scene,data:&DataSet,base:&BaseSnapshot,request:&[u8],identit
     if req.scene_uuid!=base.context.scene_uuid||req.basis_sha256!=base.context.scene_inputs_sha256{return Err("RESTORING_BASIS_MISMATCH: query context".into())}
     if !digest_valid(&identity.layout_sha256)||!digest_valid(&identity.kernel_table_sha256)||identity.source_stamp.is_empty()||!matches!(identity.selected_backend.as_str(),"cuda"|"cpu")||identity.abi_version==0{return Err(bad("compiled solver identity"))}
     let mut seen=HashSet::new();for row in &req.targets{if !seen.insert(row.target.key()){return Err(bad("duplicate underlying target"))}}
-    let a=Authority::new(scene,data,req.targets.iter().any(|r|r.needs_mass))?;
+    let mut batch=BatchAuthority::new(scene,data,req.targets.iter().any(|r|r.needs_mass))?;
     let mut targets=Vec::new();let mut resolved=Vec::new();
-    for row in &req.targets{let r=resolve(scene,data,base,&a,&row.target.unresolved())?;let m=if row.needs_mass{Some(evidence(&a,data,&r)?)}else{None};
+    for row in &req.targets{let r=batch.resolve(scene,data,base,&row.target.unresolved())?;let m=if row.needs_mass{Some(evidence(&batch.a,data,&r)?)}else{None};
         targets.push(ResponseRow{target:target_json(&r.target),needs_mass:row.needs_mass,native_kind:r.kind,target_index:r.index,metric_eff:m.as_ref().map(|v|v.metric_eff),metric_unit:m.as_ref().map(|_|if r.kind<=1{"kg_m2"}else{"kg"}.into()),quality:m.as_ref().map(|v|v.quality.clone()),mobility_eigenvalues:m.as_ref().and_then(|v|v.mobility_eigenvalues),zero_direction_count:m.as_ref().and_then(|v|v.zero_direction_count),anisotropy_ratio:m.as_ref().and_then(|v|v.anisotropy_ratio)});resolved.push(r);
     }
-    Ok(Response{kind:"ppf.restoring_curves.mass_authority".into(),version:1,scene_uuid:req.scene_uuid,basis_sha256:req.basis_sha256,request_sha256:hash(request),solver_identity:identity,authority_sha256:hash(&projection(&a,data,&resolved)?),targets})
+    Ok(Response{kind:"ppf.restoring_curves.mass_authority".into(),version:1,scene_uuid:req.scene_uuid,basis_sha256:req.basis_sha256,request_sha256:hash(request),solver_identity:identity,authority_sha256:hash(&projection(&batch.a,data,&resolved)?),targets})
 }
 
 /// Test-only raw observables. NOT part of the strict query wire or a capability.

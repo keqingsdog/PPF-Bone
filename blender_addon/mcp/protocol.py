@@ -52,8 +52,8 @@ MODERN_ERA_FLOOR = LATEST_PROTOCOL_VERSION
 ERA_MODERN = "modern"
 ERA_LEGACY = "legacy"
 
-SERVER_NAME = "zozo_contact_solver"
-SERVER_VERSION = "0.1.0"
+SERVER_NAME = "shower1_contact_solver"
+SERVER_VERSION = "1.1.0"
 
 
 # ------------------------------------------------------------ `_meta` keys

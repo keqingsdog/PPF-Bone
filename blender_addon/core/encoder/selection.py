@@ -26,7 +26,7 @@ def _bone_rna_references(obj, group_uuid: str, body_uuid: str):
         if arm.type != "ARMATURE":
             continue
         for bone in arm.data.bones:
-            settings = bone.ppf_bone_physics
+            settings = bone.s1_bone_physics
             if (settings.proxy == obj or settings.body_uuid == body_uuid
                     or settings.group_uuid == group_uuid):
                 refs.append(f"{arm.name}/{bone.name}")
@@ -42,10 +42,10 @@ def _stale_dedicated_bone_proxy(scene, group, assigned, obj) -> bool:
     if len(group.assigned_objects) != 1 or not assigned.included:
         return False
     body_uuid = assigned.uuid
-    if (not body_uuid or assigned.uuid != obj.get("_solver_uuid")
-            or not obj.get("ppf_bone_proxy_owned")
-            or not obj.get("ppf_bone_uuid")
-            or not obj.get("ppf_armature_uuid")):
+    if (not body_uuid or assigned.uuid != obj.get("_s1_solver_uuid")
+            or not obj.get("s1_bone_proxy_owned")
+            or not obj.get("s1_bone_uuid")
+            or not obj.get("s1_armature_uuid")):
         return False
     # A detached object may still be kept in a collection and later linked
     # back into a Scene. Treat that as live authoring data, not an orphan.
@@ -112,7 +112,7 @@ def iter_export_groups(scene):
     # assignments), while naturally refreshing across Undo and Scene changes.
     objects_by_uuid = {}
     for obj in bpy.data.objects:
-        uid = str(obj.get("_solver_uuid", "") or "")
+        uid = str(obj.get("_s1_solver_uuid", "") or "")
         if uid:
             objects_by_uuid.setdefault(uid, []).append(obj)
     for group in iterate_object_groups(scene):

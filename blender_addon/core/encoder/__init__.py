@@ -392,6 +392,10 @@ def prepare_upload_steps(context, *, bone_motion=None):
                 assert_solver_available()
                 reconcile_deleted_proxies(context.scene)
                 yield from sync_for_transfer_steps(context, scan_scale_frames=False)
+                from . import captured_bone_motion
+                captured_bone_motion.refresh_active_start_proxy_frames(context)
+                if captured_bone_motion.has_frozen_start_frames(context.scene):
+                    context.view_layer.update()
                 mass_scope.enter_context(producer_mass_transaction(context))
                 capture_stamp = _capture_binding_stamp(context.scene)
                 data, data_hash = yield from encode_obj_with_hash_steps(context)
@@ -463,6 +467,9 @@ def prepare_upload(
         with ExitStack() as mass_scope:
             with suspend_playback():
                 prepare_authoring_for_upload(context, scan_scale_frames=not want_param)
+                captured_bone_motion.refresh_active_start_proxy_frames(context)
+                if captured_bone_motion.has_frozen_start_frames(context.scene):
+                    context.view_layer.update()
                 mass_scope.enter_context(producer_mass_transaction(context))
                 data, param, data_hash, param_hash = _encode_upload_payloads(
                     context, want_data=want_data, want_param=want_param, bone_motion=bone_motion)

@@ -16,7 +16,7 @@ from ..models.groups import get_addon_data
 class MCP_OT_StartServer(Operator):
     """Start the MCP server."""
 
-    bl_idname = "mcp.start_server"
+    bl_idname = "s1_mcp.start_server"
     bl_label = "Start MCP Server on Local"
 
     def execute(self, context):
@@ -75,7 +75,7 @@ class MCP_OT_StartServer(Operator):
 class MCP_OT_StopServer(Operator):
     """Stop the MCP server."""
 
-    bl_idname = "mcp.stop_server"
+    bl_idname = "s1_mcp.stop_server"
     bl_label = "Stop MCP Server"
 
     def execute(self, context):

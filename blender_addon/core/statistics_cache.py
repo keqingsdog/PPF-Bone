@@ -62,6 +62,73 @@ _MAX_CONTACT_COUNT = (1 << 64) - 1
 # cannot be opened at all.
 _UUID_FORBIDDEN = ("/", "\\", ":", "\0")
 
+# Live preview writes one statistics record per manifest object for every
+# frame. Re-opening, validating and fsyncing 571 files on every frame costs
+# ~0.7-1.4 s per frame on Windows, which stalls the main thread and caps live
+# readback far below the solver's frame rate. Keep one unbuffered write handle
+# per file for the current cache directory; records are written directly to
+# the OS cache (visible to readers immediately) and the handles are closed
+# before any cache directory is cleared or migrated.
+_WRITE_HANDLES: dict[str, object] = {}
+_WRITE_HANDLES_BY_UUID: dict[str, object] = {}
+_WRITE_HANDLE_DIR: str | None = None
+# The live stream carries the same statistics manifest on every frame.  Keep
+# the decoded manifest keyed by its exact bytes + destination path so a
+# steady frame does not re-read/re-decode/re-hash hundreds of records.
+_INSTALLED_MANIFEST_BLOB: bytes | None = None
+_INSTALLED_MANIFEST: dict | None = None
+_INSTALLED_MANIFEST_PATH: str | None = None
+
+
+def close_statistics_writers() -> None:
+    """Close the cached per-object statistics write handles."""
+    global _WRITE_HANDLE_DIR
+    handles = list(_WRITE_HANDLES.values())
+    _WRITE_HANDLES.clear()
+    _WRITE_HANDLES_BY_UUID.clear()
+    _WRITE_HANDLE_DIR = None
+    for handle in handles:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def _writer_for_object(object_uuid: str, base_dir: str):
+    path = _object_path(object_uuid, base_dir)
+    handle = _WRITE_HANDLES.get(path)
+    if handle is not None:
+        return handle
+    if os.path.exists(path):
+        _validate_header(path, object_uuid)
+        handle = open(path, "r+b", buffering=0)
+    else:
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileExistsError:
+            _validate_header(path, object_uuid)
+            handle = open(path, "r+b", buffering=0)
+        else:
+            try:
+                header = _HEADER.pack(
+                    _MAGIC, _CACHE_VERSION, _RECORD.size,
+                    _uuid_digest(object_uuid),
+                )
+                view = memoryview(header)
+                while view:
+                    written = os.write(fd, view)
+                    if not written:
+                        raise OSError("statistics cache header write failed")
+                    view = view[written:]
+                handle = os.fdopen(fd, "r+b", buffering=0)
+                fd = None
+            finally:
+                if fd is not None:
+                    os.close(fd)
+    _WRITE_HANDLES[path] = handle
+    return handle
+
 
 class StatisticsCacheError(RuntimeError):
     pass
@@ -206,8 +273,12 @@ def decode_frame(blob: bytes, manifest: dict) -> dict:
 
 
 def install_manifest(blob: bytes) -> dict:
-    manifest = decode_manifest(blob)
+    global _INSTALLED_MANIFEST_BLOB, _INSTALLED_MANIFEST, _INSTALLED_MANIFEST_PATH
     path = _manifest_path()
+    if (_INSTALLED_MANIFEST is not None and _INSTALLED_MANIFEST_BLOB == blob
+            and _INSTALLED_MANIFEST_PATH == path):
+        return _INSTALLED_MANIFEST
+    manifest = decode_manifest(blob)
     old = None
     try:
         with open(path, "rb") as file:
@@ -215,6 +286,7 @@ def install_manifest(blob: bytes) -> dict:
     except FileNotFoundError:
         pass
     if old != blob:
+        close_statistics_writers()
         if old is not None:
             clear_statistics_cache()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -224,6 +296,9 @@ def install_manifest(blob: bytes) -> dict:
             file.flush()
             os.fsync(file.fileno())
         os.replace(tmp, path)
+    _INSTALLED_MANIFEST_BLOB = bytes(blob)
+    _INSTALLED_MANIFEST = manifest
+    _INSTALLED_MANIFEST_PATH = path
     return manifest
 
 
@@ -253,34 +328,40 @@ def _scalar(field: str, value) -> float:
 
 
 def _flatten_record(record: dict) -> tuple[list[float], int]:
+    # The common CBOR payload uses float components. Delay formatting an
+    # indexed field name until a malformed value actually needs a diagnostic.
+    values = []
     def vector(name):
         value = record.get(name)
         if not isinstance(value, list) or len(value) != 3:
             raise StatisticsCacheError(f"statistics {name} must have three components")
-        return [
-            _scalar(f"{name}[{axis}]", component)
-            for axis, component in enumerate(value)
-        ]
+        for axis, component in enumerate(value):
+            if type(component) is float:
+                values.append(component)
+            else:
+                values.append(_scalar(f"{name}[{axis}]", component))
 
     def scalar(name):
-        return _scalar(name, record.get(name, 0.0))
+        value = record.get(name, 0.0)
+        if type(value) is float:
+            values.append(value)
+        else:
+            values.append(_scalar(name, value))
 
-    values = [
-        *vector("location"),
-        scalar("volume"),
-        scalar("surface_area"),
-        scalar("area_stretch"),
-        scalar("rod_length"),
-        scalar("length_stretch"),
-        *vector("velocity"),
-        scalar("speed"),
-        *vector("acceleration"),
-        scalar("acceleration_magnitude"),
-        *vector("angular_velocity"),
-        scalar("angular_speed"),
-        *vector("angular_axis"),
-        scalar("volume_stretch"),
-    ]
+    vector("location")
+    scalar("volume")
+    scalar("surface_area")
+    scalar("area_stretch")
+    scalar("rod_length")
+    scalar("length_stretch")
+    vector("velocity")
+    scalar("speed")
+    vector("acceleration")
+    scalar("acceleration_magnitude")
+    vector("angular_velocity")
+    scalar("angular_speed")
+    vector("angular_axis")
+    scalar("volume_stretch")
     contact_count = record.get("contact_count", 0)
     if (
         type(contact_count) is not int
@@ -325,12 +406,16 @@ def write_frame_blob(
 ) -> int:
     """Write one decoded statistics frame into the per-object cache files.
 
-    The frame index decoded from the blob selects the byte offset the write
-    zero-fills each file up to, so it is bounded at both ends before any
-    file grows. Below by ``decode_frame``, which admits only a non-negative
-    integer, so the offset cannot address behind the header. Above by
-    ``max_solver_frame``, the highest frame the caller has fetched, so the
-    cache cannot be extended past the run the caller is reading.
+    The frame index decoded from the blob selects the byte offset; earlier
+    unwritten frames read back as zero records through the sparse hole (and
+    through the explicit zero-fill in older cache files). The offset is
+    bounded at both ends before any file grows: below by ``decode_frame``,
+    which admits only a non-negative integer, so the offset cannot address
+    behind the header; above by ``max_solver_frame``, the highest frame the
+    caller has fetched, so the cache cannot be extended past the run the
+    caller is reading. Object writers are cached per cache directory and
+    written unbuffered without fsync, so a live frame costs milliseconds
+    instead of reopening and syncing hundreds of files on the main thread.
     """
     if manifest is None:
         manifest = load_manifest()
@@ -343,6 +428,14 @@ def write_frame_blob(
             f"statistics frame {solver_frame} is past fetched frame {max_solver_frame}"
         )
     time_seconds = float(frame["time_seconds"])
+    global _WRITE_HANDLE_DIR
+    base_dir = get_pc2_dir()
+    resolved_dir = os.path.abspath(base_dir)
+    if _WRITE_HANDLE_DIR != resolved_dir:
+        close_statistics_writers()
+        os.makedirs(base_dir, exist_ok=True)
+        _WRITE_HANDLE_DIR = resolved_dir
+    offset = _HEADER.size + solver_frame * _RECORD.size
     for obj, record in zip(manifest["objects"], frame["objects"], strict=True):
         values, contact_count = _flatten_record(record)
         valid = record["valid_channels"]
@@ -351,18 +444,23 @@ def write_frame_blob(
                 raise StatisticsCacheError(
                     f"statistics object {obj['object_index']} has a non-finite valid value"
                 )
-        path = _ensure_object_file(obj["object_uuid"])
-        offset = _HEADER.size + solver_frame * _RECORD.size
-        with open(path, "r+b") as file:
-            file.seek(0, os.SEEK_END)
-            while file.tell() < offset:
-                file.write(_ZERO_RECORD)
-            file.seek(offset)
-            file.write(_RECORD.pack(
-                time_seconds, _RECORD_PRESENT, valid, *values, contact_count,
-            ))
-            file.flush()
-            os.fsync(file.fileno())
+        object_uuid = obj["object_uuid"]
+        writer = _WRITE_HANDLES_BY_UUID.get(object_uuid)
+        if writer is None:
+            writer = _writer_for_object(object_uuid, base_dir)
+            _WRITE_HANDLES_BY_UUID[object_uuid] = writer
+        writer.seek(offset)
+        payload = _RECORD.pack(
+            time_seconds, _RECORD_PRESENT, valid, *values, contact_count,
+        )
+        view = memoryview(payload)
+        while view:
+            written = writer.write(view)
+            if not written:
+                raise StatisticsCacheError(
+                    f"statistics object {obj['object_index']} cache write failed"
+                )
+            view = view[written:]
     return solver_frame
 
 
@@ -454,9 +552,16 @@ def iter_scalar_records(object_uuid: str, channel_id: str):
 
 
 def clear_statistics_cache() -> None:
+    global _INSTALLED_MANIFEST_BLOB, _INSTALLED_MANIFEST, _INSTALLED_MANIFEST_PATH
+    _INSTALLED_MANIFEST_BLOB = None
+    _INSTALLED_MANIFEST = None
+    _INSTALLED_MANIFEST_PATH = None
+    # Windows cannot delete a file while a write handle is open; release the
+    # cached handles before removing the manifest or object records.
+    close_statistics_writers()
     directories = {get_pc2_dir()}
     if not bpy_data_is_saved():
-        directories.add(os.path.join(tempfile.gettempdir(), "data"))
+        directories.add(os.path.join(tempfile.gettempdir(), "shower1_data"))
     for directory in directories:
         try:
             names = os.listdir(directory)
@@ -479,10 +584,14 @@ def bpy_data_is_saved() -> bool:
 def migrate_statistics_on_save() -> None:
     import shutil
 
+    # Unsaved-file cache lives under temp; open write handles would block the
+    # move on Windows. Saved files keep their own directory, so only release
+    # the handles when an actual migration will move them.
     target_dir = get_pc2_dir()
-    source_dir = os.path.realpath(os.path.join(tempfile.gettempdir(), "data"))
+    source_dir = os.path.realpath(os.path.join(tempfile.gettempdir(), "shower1_data"))
     if os.path.realpath(target_dir) == source_dir or not os.path.isdir(source_dir):
         return
+    close_statistics_writers()
     for name in os.listdir(source_dir):
         if name != MANIFEST_FILENAME and not name.endswith(".stats"):
             continue

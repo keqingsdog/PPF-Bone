@@ -42,50 +42,83 @@ def _dense_hull_planes(points):
         mesh.free()
 
 
-def _covered(vertices, faces, points):
-    triangles = [(face[0], face[i], face[i+1])
-                 for face in faces for i in range(1, len(face)-1)]
-    if not triangles or not np.isfinite(vertices).all():
+def _ambiguous_ray_inside(vertices, tri, point):
+    """Resolve repeated triangle hits using signed solid angles in float64."""
+    delta = np.asarray(vertices, dtype=np.float64)[tri] - np.asarray(point, dtype=np.float64)
+    lengths = np.linalg.norm(delta, axis=2)
+    if not np.isfinite(lengths).all() or np.any(lengths <= 0.0):
+        return False
+    a, b, c = (delta / lengths[:, :, None]).transpose(1, 0, 2)
+    numerator = np.einsum('ij,ij->i', a, np.cross(b, c))
+    denominator = 1.0 + np.sum(a*b + b*c + c*a, axis=1)
+    winding = np.sum(np.arctan2(numerator, denominator)) / (2 * np.pi)
+    return bool(np.isfinite(winding) and abs(abs(winding) - 1.0) < 1.e-6)
+
+
+def _covered(vertices, faces, points, *, _tree=None):
+    # A supplied tree is built by _valid from this exact float32 tessellation.
+    triangles = faces if _tree is not None else [
+        (face[0], face[i], face[i+1])
+        for face in faces for i in range(1, len(face)-1)]
+    if not len(triangles) or not np.isfinite(vertices).all() or not np.isfinite(points).all():
         return False
     edges = {}
     for face in faces:
-        for index, start in enumerate(face):
-            edge = tuple(sorted((start, face[(index+1) % len(face)])))
+        if len(face) < 3:
+            return False
+        start = face[-1]
+        for end in face:
+            edge = (start, end) if start < end else (end, start)
             edges[edge] = edges.get(edge, 0) + 1
+            start = end
     if any(count != 2 for count in edges.values()):
         return False
     tri = np.asarray(triangles, dtype=int)
     if np.any(np.linalg.norm(np.cross(vertices[tri[:, 1]] - vertices[tri[:, 0]],
                                       vertices[tri[:, 2]] - vertices[tri[:, 0]]), axis=1) <= 1.e-16):
         return False
-    tree = BVHTree.FromPolygons(list(map(tuple, vertices)), triangles, all_triangles=True)
+    tree = _tree
+    if tree is None:
+        tree = BVHTree.FromPolygons(vertices.tolist(), triangles, all_triangles=True)
     direction = Vector((1.0, 0.371, 0.217)).normalized()
-    for point in points:
+    limit = range(len(triangles)+1)
+    for point in points.tolist() if isinstance(points, np.ndarray) else points:
         origin = Vector(point)
-        nearest = tree.find_nearest(origin)
-        if nearest[3] is None:
-            return False
-        if nearest[3] < 1.e-7:
-            continue
-        count = 0
-        for _ in range(len(triangles)+1):
-            hit = tree.ray_cast(origin, direction)
-            if hit[0] is None:
+        previous = None
+        for count in limit:
+            hit, _, index, distance_along_ray = tree.ray_cast(origin, direction)
+            if hit is None:
+                # Most interior samples exit once. Only an apparent miss
+                # needs the original near-surface tolerance test.
+                if count % 2 == 0:
+                    distance = tree.find_nearest(Vector(point))[3]
+                    if distance is None or distance >= 1.e-7:
+                        return False
                 break
-            count += 1
-            origin = hit[0] + direction * 1.e-7
+            if index == previous or (count and distance_along_ray <= 1.e-7):
+                # Repeated or epsilon-separated hits are ambiguous. Advancing
+                # farther may jump across a real wall on a thin envelope.
+                distance = tree.find_nearest(Vector(point))[3]
+                if distance is None or (distance >= 1.e-7 and
+                        not _ambiguous_ray_inside(vertices, tri, point)):
+                    return False
+                break
+            previous = index
+            origin = hit + direction * 1.e-7
         else:
-            return False
-        if count % 2 == 0:
             return False
     return True
 
 
 def _coverage_gain(rays, radii, faces, points):
     """Expand the few intercepted triangles, not the entire fitted proxy."""
-    verts = list(map(tuple, rays*radii[:, None]))
-    gain = np.ones(len(verts), dtype=float)
+    verts = (rays*radii[:, None]).tolist()
+    gain = [1.0] * len(verts)
     required = np.linalg.norm(points, axis=1)
+    valid = required >= 1.e-8
+    lengths = required[valid]
+    directions = (points[valid] / lengths[:, None]).tolist()
+    distances = lengths.tolist()
     for alternate in (False, True) if any(len(face) == 4 for face in faces) else (False,):
         if alternate:
             triangles = [tri for face in faces for tri in
@@ -94,15 +127,15 @@ def _coverage_gain(rays, radii, faces, points):
         else:
             triangles = [(face[0], face[i], face[i+1])
                          for face in faces for i in range(1,len(face)-1)]
-        tree = BVHTree.FromPolygons(verts, triangles, all_triangles=True)
-        for point, distance in zip(points, required):
-            if distance < 1.e-8:
-                continue
-            _, _, i, hit = tree.ray_cast((0.0,0.0,0.0), tuple(point / distance))
+        cast = BVHTree.FromPolygons(verts, triangles, all_triangles=True).ray_cast
+        for direction, distance in zip(directions, distances):
+            _, _, i, hit = cast((0.0, 0.0, 0.0), direction)
             if i is not None and 0.0 < hit < distance:
-                ids = list(triangles[i])
-                gain[ids] = np.maximum(gain[ids], (distance / hit) * 1.00002)
-    return gain
+                value = (distance / hit) * 1.00002
+                for index in triangles[i]:
+                    if value > gain[index]:
+                        gain[index] = value
+    return np.asarray(gain, dtype=float)
 
 
 def deform_weight_contour(vertices, faces, samples, strength, *, _exact=False):
@@ -114,7 +147,8 @@ def deform_weight_contour(vertices, faces, samples, strength, *, _exact=False):
     points = np.unique(sample[:, :3], axis=0)
     stock = np.asarray(vertices, dtype=float)
     stock_extent = np.max(np.abs(stock), axis=0)
-    ray = stock / np.maximum(stock_extent, 1.e-12)
+    safe_stock_extent = np.maximum(stock_extent, 1.e-12)
+    ray = stock / safe_stock_extent
     if strength == 0.0:
         # Preserve the exact starter shape; if coarse facets cut into the
         # selected points, dilate it uniformly without changing its topology.
@@ -179,7 +213,9 @@ def deform_weight_contour(vertices, faces, samples, strength, *, _exact=False):
         return vertices
     # Normalize the 0% endpoint before morphing so an expanded starter
     # doesn't snap down toward nominal dimensions at an infinitesimal fit.
-    baseline = float(np.max(_coverage_gain(ray, np.ones(len(ray)), faces, points/stock_extent)))
+    # The stock contribution vanishes at full strength.
+    baseline = 1.0 if strength == 1.0 else float(np.max(
+        _coverage_gain(ray, np.ones(len(ray)), faces, points/safe_stock_extent)))
     extent = (1.0-strength)*stock_extent*baseline + strength*fit_extents
     radii = 1.0-strength + strength*hit
     position = strength * center

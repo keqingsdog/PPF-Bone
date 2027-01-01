@@ -697,12 +697,46 @@ pub(crate) fn position_block(
     buffer
 }
 
+/// Verify every active soft pin maps back to its own one-based slot. This
+/// proves uniqueness at the same time. Additive goals have different metadata.
+fn direct_pull_rows(rows:&[PullPair], props:&[crate::data::VertexProp])->bool {
+    rows.iter().enumerate().all(|(j,p)| !p.additive_goal &&
+        props.get(p.index as usize).is_some_and(|v|v.pull_index as usize==j+1))
+}
+
+fn can_index_pulls(rows:&[PullPair],props:&[crate::data::VertexProp])->bool{
+    static SCAN:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    rows.len()>=32 && !*SCAN.get_or_init(||std::env::var_os("PPF_FORCE_PULL_SCAN").is_some_and(|x|x=="1"))
+        && direct_pull_rows(rows,props)
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_pulls_preserve_first_match_when_duplicates_or_goals_exist(){
+    let mut props=vec![crate::data::VertexProp::default();3];
+    props[0].pull_index=2;
+    props[2].pull_index=1;
+    let mut rows=[PullPair{index:2,..Default::default()},PullPair{index:0,..Default::default()}];
+    assert!(direct_pull_rows(&rows,&props));
+    rows[1].index=2;
+    assert!(!direct_pull_rows(&rows,&props));
+    rows[1].index=0;
+    rows[0].additive_goal=true;
+    assert!(!direct_pull_rows(&rows,&props));
+    rows[0].additive_goal=false;
+    props[2].pull_index=0;
+    assert!(!direct_pull_rows(&rows,&props));
+}
+
 /// The per-run state the driver owns.
 /// The fold's block width, the same 256 the float fold uses.
 pub(crate) const DOF_FOLD_WIDTH: usize = 256;
 
 #[derive(Default)]
 pub struct SolverState {
+    #[cfg(feature = "cuda")]
+    pub(super) air_shell_order: super::cuda_shell_order::ShellOrder,
+    pub(super) shell_pressure_caps: super::shell_pressure_caps::Runtime,
     /// Device-side copy of the pre-override velocity seed for the current
     /// adaptive logical step. It is allocated only when the opt-in path begins
     /// and explicitly freed when that transaction finishes.
@@ -721,6 +755,7 @@ pub struct SolverState {
     pub pose_measurement: super::pose_output::Buffers,
     pub hard: super::hard::Hard,
     pub roots: super::roots::Roots,
+    pub(super) escape: super::escape::Runtime,
     pub(super) object_motion: super::object_motion::Motion,
     pub(super) object_force: super::object_force::ObjectForce,
     pub fem_roots:super::fem_roots::FemRoots,
@@ -760,6 +795,10 @@ pub struct SolverState {
     /// outputs, the acceleration the target adds beside gravity and the air
     /// velocity the drag adds to the scene wind.
     pub field: super::force_field::ForceField,
+    /// Two-way fluid simulator state (empty when the scene has none).
+    pub air: super::fluid_sim::run::Sims,
+    /// Discards the reaction from a shorter commit replay.
+    pub air_commit_accel: Buffer<f32>,
     /// The Newton right-hand side, `3 * vertices` floats.
     pub force: ReadbackBuffer<f32>,
     /// THE RESIDUAL EVERY CONTACT'S FRICTION ANCHOR IS READ OFF, `3 * vertices`
@@ -1025,6 +1064,9 @@ pub struct SolverState {
     /// This step's pins, copied from the incoming `Constraint`.
     pub fix: Buffer<FixPair>,
     pub pull: StagedBuffer<PullPair>,
+    /// Host certification for the current pair of staged buffers. An invalid
+    /// or ambiguous association keeps the original first-match scan.
+    pub pull_indexed: bool,
 
     /// This step's torque groups and their members, copied from the incoming
     /// `Constraint` beside the pins and for the same reason.
@@ -1184,6 +1226,8 @@ pub struct SolverState {
     pub start_link_index: Buffer<u32>,
     pub start_link_offset: Buffer<u32>,
     pub start_link_mode: u32,
+    escape_filter: Option<super::escape_filter::Overlay>,
+    escape_supported_bodies: Option<Vec<bool>>,
     /// Staging for the index lists the pin API hands in, and for the positions
     /// it reads back.
     ///
@@ -2095,6 +2139,32 @@ pub struct PushStaging {
 }
 
 impl SolverState {
+    /// Install the collision policy at a trial boundary, before capturing MeshRefs.
+    pub(super) fn replace_escape_pairs(
+        &mut self,
+        device: &mut impl Device,
+        data: &DataSet,
+        pairs: &[(u32, u32)],
+    ) -> FatalResult<()> {
+        if !pairs.is_empty() {
+            let supported = self.escape_supported_bodies
+                .get_or_insert_with(|| super::escape_filter::supported_bodies(data));
+            for &(a, b) in pairs {
+                if ![a, b].iter().all(|&body| supported.get(body as usize) == Some(&true)) {
+                    return Err(Fatal::invariant(format!(
+                        "PPF escape collision overlay: PDRD pair ({a}, {b}) has an invalid body or mixed-owner contact geometry"
+                    )));
+                }
+            }
+        }
+        let links = self.escape.local.links();
+        let replacement = super::escape_filter::upload_with_links(device, data, pairs, &links)?;
+        if let Some(mut previous) = std::mem::replace(&mut self.escape_filter, replacement) {
+            previous.free(device)?;
+        }
+        Ok(())
+    }
+
     /// The mesh handles the contact subsystem reads.
     ///
     /// ONE BUILDER, because a `Contact` is a field of this state and cannot
@@ -2123,11 +2193,11 @@ impl SolverState {
             edge_face_offset: adjacency_handle(&self.neighbor_edge_face_offset),
             has_edge_face: u32::from(self.neighbor_edge_face_offset.len() != 0),
             covered_point_edges: self.covered_point_edges,
-            start_link: super::contact::StartLinkRefs {
+            start_link: self.escape_filter.as_ref().map_or_else(|| super::contact::StartLinkRefs {
                 index: adjacency_handle(&self.start_link_index),
                 offset: adjacency_handle(&self.start_link_offset),
                 present: self.start_link_mode,
-            },
+            }, super::escape_filter::Overlay::refs),
         }
     }
 
@@ -2157,6 +2227,14 @@ impl SolverState {
     /// # Safety
     /// `data` must point at a live `DataSet`.
     pub unsafe fn allocate<D: Device>(&mut self, device: &mut D, data: &DataSet) -> FatalResult<()> {
+        #[cfg(feature = "cuda")]
+        self.air_shell_order.reset();
+        // A worker can initialize another scene in the same process. Neither
+        // the prior partial escape nor its topology is valid for that scene.
+        if let Some(mut overlay) = self.escape_filter.take() { overlay.free(device)?; }
+        self.escape_supported_bodies=None;
+        self.escape.recovery.free(device)?;
+        self.escape=super::escape::Runtime::default();
         let vertices = data.vertex.curr.size as usize;
         let tets = data.mesh.mesh.tet.size as usize;
         let faces = data.mesh.mesh.face.size as usize;
@@ -2274,7 +2352,9 @@ impl SolverState {
             }
             // Allow Existing Intersections' table, on the same terms: a
             // scene that linked nothing leaves it unsized and reads absent.
-            if std::env::var_os("PPF_START_LINK_CODEC").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let start_link_codec_on = super::start_link_staging::codec_enabled()
+                && !device.missing().contains(&super::kernels::id::START_LINK_CODEC_PROBE);
+            if !start_link_codec_on {
                 stage_adjacency(device, &data.start_link, &mut self.start_link_index,
                     &mut self.start_link_offset, "start_link")?;
                 self.start_link_mode = u32::from(self.start_link_offset.len() != 0);
@@ -2288,25 +2368,31 @@ impl SolverState {
                 }
                 let (index, offsets) = crate::connected_collision::slices(&data.start_link)
                     .map_err(|error| Fatal::invariant(format!("invalid start-link CSR: {error}")))?;
-                let probe = super::start_link_staging::verify_device(device);
-                match probe {
-                    Ok(()) => {
-                        let packed = super::start_link_staging::stage(offsets, index)
-                            .ok_or_else(|| Fatal::invariant("invalid start-link CSR"))?;
-                        self.start_link_mode = super::start_link_transaction::publish(
-                            device, &mut self.start_link_index, &mut self.start_link_offset,
-                            index, offsets, &packed)?;
+                if index.is_empty() {
+                    stage_adjacency(device, &data.start_link, &mut self.start_link_index,
+                        &mut self.start_link_offset, "start_link")?;
+                    self.start_link_mode = 0;
+                } else {
+                    let probe = super::start_link_staging::verify_device(device);
+                    match probe {
+                        Ok(()) => {
+                            let packed = super::start_link_staging::stage(offsets, index)
+                                .ok_or_else(|| Fatal::invariant("invalid start-link CSR"))?;
+                            self.start_link_mode = super::start_link_transaction::publish(
+                                device, &mut self.start_link_index, &mut self.start_link_offset,
+                                index, offsets, &packed)?;
+                        }
+                        Err(ppf_cts_compute::Fault::Alloc { .. }) => {
+                            stage_adjacency(device, &data.start_link, &mut self.start_link_index,
+                                &mut self.start_link_offset, "start_link")?;
+                            self.start_link_mode = 1;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(ppf_cts_compute::Fault::Alloc { .. }) => {
-                        stage_adjacency(device, &data.start_link, &mut self.start_link_index,
-                            &mut self.start_link_offset, "start_link")?;
-                        self.start_link_mode = 1;
+                    if std::env::var_os("PPF_START_LINK_RECEIPT").is_some() {
+                        eprintln!("START_LINK_CODEC_RECEIPT mode={} rows={} original_words={} device_words={}",
+                            self.start_link_mode, data.start_link.size, index.len(), self.start_link_index.len());
                     }
-                    Err(error) => return Err(error.into()),
-                }
-                if std::env::var_os("PPF_START_LINK_RECEIPT").is_some() {
-                    eprintln!("START_LINK_CODEC_RECEIPT mode={} rows={} original_words={} device_words={}",
-                        self.start_link_mode, data.start_link.size, index.len(), self.start_link_index.len());
                 }
             }
         }
@@ -2637,6 +2723,7 @@ impl SolverState {
         self.velocity
             .size(device, 3 * vertices, AllocLabel("step.velocity"))?;
         self.field.allocate(device, vertices)?;
+        self.air.allocate(device)?;
         self.force
             .size(device, 3 * vertices, AllocLabel("step.force"))?;
         self.residual
@@ -2963,6 +3050,12 @@ impl SolverState {
             super::test_device_fault::check(super::test_device_fault::Point::ConstraintFixWrite)?;
             self.fix.write(device, 0, fix)?;
         }
+        self.restage_pull(device, pull)
+    }
+
+    pub(super) fn restage_pull<D: Device>(
+        &mut self, device: &mut D, pull: &[PullPair],
+    ) -> FatalResult<()> {
         // THE PULL PINS ARE A DEVICE ALLOCATION. They are written once here from
         // the incoming constraint and read only by the momentum pass, so a
         // `StagedBuffer` serves: `handle()` refuses until the upload below has
@@ -2971,6 +3064,7 @@ impl SolverState {
             .size(device, pull.len(), AllocLabel("step.pull"))?;
         self.pull.at()[..pull.len()].copy_from_slice(pull);
         self.pull.upload(device)?;
+        self.pull_indexed=can_index_pulls(pull,self.prop_vertex.host());
         Ok(())
     }
 
@@ -3053,6 +3147,7 @@ impl SolverState {
                 staged[i].pull_index = props[i].pull_index;
             }
         }
+        self.pull_indexed=can_index_pulls(self.pull.host(),self.prop_vertex.host());
         self.prop_vertex.upload(device).map_err(|fault| {
             Fatal::device_assert(format!(
                 "solver driver: the vertex props failed to reach the device after the pin \

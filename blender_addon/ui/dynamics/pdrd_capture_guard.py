@@ -89,6 +89,12 @@ class CaptureGuard:
         def changed(scene, graph):
             if self.depth or (unknown and goo_render_notification_only(graph, shading_sources)):
                 return
+            try:
+                from ...core.capture_origin import is_timeline_batch_active
+                if is_timeline_batch_active():
+                    return
+            except Exception:
+                pass
             for update in graph.updates:
                 obj = getattr(update.id, "original", update.id)
                 if unknown or (obj.as_pointer() in dependencies

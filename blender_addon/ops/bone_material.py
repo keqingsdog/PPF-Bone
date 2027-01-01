@@ -18,13 +18,13 @@ def apply_material_preset(context, scope='SELECTED'):
     planned = []
     for bone in bones:
         validate_proxy_owner(arm, bone)
-        s = bone.ppf_bone_physics
+        s = bone.s1_bone_physics
         model = new_binding_plan(s).get('physical_model', s.physical_model)
         if model != 'SOFT': raise ValueError(f'{bone.name}：材质预设需要软体 SOLID 物理体')
         group = _owned(context.scene, arm, bone) if s.proxy else None
         paths = [path for block, label in ((context.scene, '场景'), (arm.data, '骨架数据'), (arm, '骨架对象'))
                  for path in _owner_animation_paths(block, label)]
-        prefix = bone.path_from_id()+'.ppf_bone_physics.'
+        prefix = bone.path_from_id()+'.s1_bone_physics.'
         if any(path.startswith(prefix) for path in paths):
             raise ValueError(f'{bone.name}：带动画或驱动的骨骼材质不能应用预设')
         volume = _measure(context.scene, s)['volume_m3'] if s.mass_mode == 'MASS' else None
@@ -54,7 +54,7 @@ def apply_material_preset(context, scope='SELECTED'):
 
 
 class PPF_OT_BoneMaterialPresetApply(bpy.types.Operator):
-    bl_idname = 'ppf.bone_material_preset_apply'
+    bl_idname = 's1_ppf.bone_material_preset_apply'
     bl_label = '应用骨骼材质预设'
     bl_description = '应用所选材质预设；固定目标质量模式保留目标质量，关节参数独立设置'
     bl_options = {'REGISTER', 'UNDO'}
@@ -73,4 +73,8 @@ class PPF_OT_BoneMaterialPresetApply(bpy.types.Operator):
 
 
 def register(): _ppf_i18n.register_class(PPF_OT_BoneMaterialPresetApply)
-def unregister(): bpy.utils.unregister_class(PPF_OT_BoneMaterialPresetApply)
+def unregister():
+    try:
+        bpy.utils.unregister_class(PPF_OT_BoneMaterialPresetApply)
+    except RuntimeError:
+        pass

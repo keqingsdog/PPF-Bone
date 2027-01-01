@@ -160,6 +160,57 @@ def sampling_targets(job, fallback):
     return targets
 
 
+_timeline_batch_depth = 0
+
+
+_PACKAGE_ROOT = (__package__ or 'shower1_contact_solver').rsplit('.core', 1)[0]
+_BATCH_CHECKERS = (
+    ('core.encode_progress', 'is_active'),
+    ('ui.solver', 'is_bake_running'),
+    ('ui.dynamics.bone_capture', 'is_active'),
+    ('ui.dynamics.pin_capture_ops', 'is_pin_capture_running'),
+    ('ui.dynamics.static_deform_ops', 'is_capture_running'),
+    ('core.encoder.transfer_bone_stage', 'active'),
+)
+
+
+def is_timeline_batch_active():
+    """True while any timeline-sampling / encode / bake batch is active.
+
+    O(1) lookup of already-imported operation modules; unimplemented or
+    torn-down optional hooks are treated as inactive. This is called from hot
+    per-frame handlers, so it must never scan sys.modules.
+    """
+    if _timeline_batch_depth > 0:
+        return True
+    if active_joint_capture() is not None:
+        return True
+    import sys
+    root = _PACKAGE_ROOT
+    for module_name, attr in _BATCH_CHECKERS:
+        module = sys.modules.get(root + '.' + module_name)
+        if module is None:
+            continue
+        try:
+            fn = getattr(module, attr, None)
+            if fn is not None and fn():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+@contextmanager
+def timeline_batch():
+    """Mark a batch of internal frame_set/sample steps by a capture operator."""
+    global _timeline_batch_depth
+    _timeline_batch_depth += 1
+    try:
+        yield
+    finally:
+        _timeline_batch_depth -= 1
+
+
 _sampling_cache_scopes = []
 
 

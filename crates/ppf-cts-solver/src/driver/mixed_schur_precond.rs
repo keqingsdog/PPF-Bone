@@ -437,6 +437,9 @@ impl MixedSchurPrecond {
             schur_scratch.a_bb_pool = a_bb;
             return None;
         }
+        let w1b_probe = std::env::var_os("PPF_W1B_PROBE").is_some_and(|v| v == "1");
+        let w1b_t0 = w1b_probe.then(std::time::Instant::now);
+        let w1b_amm_t = w1b_probe.then(std::time::Instant::now);
         let Some((amm, amm_modified)) = MeshAmmPrecond::factor_from_blocks_allow_modified_cached(
             n_cloth,
             diag_blocks,
@@ -447,6 +450,9 @@ impl MixedSchurPrecond {
             schur_scratch.a_bb_pool = a_bb;
             return None;
         };
+        let w1b_amm_ns = w1b_amm_t.map(|t| t.elapsed().as_nanos());
+        let w1b_amm_hit = schur_scratch.symbolic.last_cache_hit;
+        let w1b_y_t = w1b_probe.then(std::time::Instant::now);
 
         // Coalesce sparse columns of A_mb and collect active (non-empty) column indices.
         let nz_cols = &mut schur_scratch.nz_cols;
@@ -540,6 +546,8 @@ impl MixedSchurPrecond {
             }
         }
 
+        let w1b_y_ns = w1b_y_t.map(|t| t.elapsed().as_nanos());
+        let w1b_s_t = w1b_probe.then(std::time::Instant::now);
         // Form S = A_bb - A_mb^T Y (f64, sparse over non-zeros of A_mb) and factor S = L_S L_S^T.
         if !try_resize_zero(&mut schur_scratch.s_mat, k * k)
             || !try_resize_zero(&mut schur_scratch.ref_diag, k)
@@ -614,6 +622,27 @@ impl MixedSchurPrecond {
         zb.resize(k, 0.0);
         let r_buf = std::mem::take(&mut schur_scratch.r_buf_pool);
         let z_buf = std::mem::take(&mut schur_scratch.z_buf_pool);
+
+        if let (Some(t0), Some(amm_ns), Some(y_ns), Some(s_t)) =
+            (w1b_t0, w1b_amm_ns, w1b_y_ns, w1b_s_t)
+        {
+            let total = t0.elapsed().as_secs_f64() * 1000.0;
+            let amm_ms = amm_ns as f64 / 1e6;
+            let y_ms = y_ns as f64 / 1e6;
+            let s_ms = s_t.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "W1B_FACTOR total_ms={:.3} amm_ms={:.3} amm_hit={} y_ms={:.3} s_ms={:.3} other_ms={:.3} k={} n_cloth={} nz_cols={}",
+                total,
+                amm_ms,
+                w1b_amm_hit,
+                y_ms,
+                s_ms,
+                total - amm_ms - y_ms - s_ms,
+                k,
+                n_cloth,
+                n_nz
+            );
+        }
 
         Some(Self {
             amm,
@@ -777,6 +806,9 @@ impl MixedSchurPrecond {
         {
             return Ok(None);
         }
+        let w1b_build_t = std::env::var_os("PPF_W1B_PROBE")
+            .is_some_and(|v| v == "1")
+            .then(std::time::Instant::now);
         if roots.is_some_and(|r| r.object_motion.is_some()) {
             return Ok(None);
         }
@@ -1452,10 +1484,36 @@ impl MixedSchurPrecond {
         schur_scratch.free_cols = free_cols_owned;
         schur_scratch.diag_blocks = diag_owned;
         schur_scratch.upper_blocks = upper_owned;
+        if w1b_build_t.is_some() && built.is_some() {
+            eprintln!(
+                "W1B_BUILD build_ms={:.3} rows={} k={} n_cloth={} n_bodies={}",
+                w1b_build_t.unwrap().elapsed().as_secs_f64() * 1000.0,
+                rows,
+                schur_scratch.free_cols.len(),
+                n_cloth,
+                n_bodies
+            );
+        }
         Ok(built)
     }
 
     pub(super) fn solve_full_slice(&mut self, r: &[f32], z: &mut [f32]) -> bool {
+        let w1b_probe = std::env::var_os("PPF_W1B_PROBE").is_some_and(|v| v == "1");
+        let w1b_t0 = w1b_probe.then(std::time::Instant::now);
+        let ok = self.solve_full_slice_inner(r, z);
+        if let Some(t0) = w1b_t0 {
+            eprintln!(
+                "W1B_SOLVE solve_ms={:.4} ok={} dim={} k={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                ok,
+                self.dim(),
+                self.free_cols.len()
+            );
+        }
+        ok
+    }
+
+    fn solve_full_slice_inner(&mut self, r: &[f32], z: &mut [f32]) -> bool {
         let dim = self.dim();
         let dim_m = self.dim_m;
         let k = self.free_cols.len();

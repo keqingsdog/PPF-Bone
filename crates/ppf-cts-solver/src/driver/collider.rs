@@ -52,6 +52,9 @@ use super::scene::{Fatal, FatalResult};
 /// The analytic collider layer's per-run state.
 pub struct Analytic {
     pub(super) normal_only_floor: bool,
+    /// Opt-in automatic scope, reset at the start of every uncommitted trial.
+    pub(super) allow_prescribed_contact: bool,
+    pub(super) flagged_pins: std::collections::BTreeSet<u32>,
     /// The device fold's levels; see [`super::reduce::DeviceFold`].
     fold: super::reduce::DeviceFold,
     /// How many analytic contacts each surface vertex carries.
@@ -185,6 +188,8 @@ impl Analytic {
             },
             toi: readback(device, surface_vertices, "collider.toi")?,
             infeasible: readback(device, surface_vertices, "collider.infeasible")?,
+            allow_prescribed_contact: false,
+            flagged_pins: std::collections::BTreeSet::new(),
             surface_vertices,
             accept_proposal: Buffer::default(),
             accept_candidate: ReadbackBuffer::default(),
@@ -456,6 +461,20 @@ impl Analytic {
                 .position(|flag| *flag != 0)
                 .map(|i| i as u32)
         };
+        let mut infeasible_pin=infeasible_pin;
+        // Only the kernel's dedicated infeasible-pin flags can be admitted.
+        // Do not touch the TOI fold, free-vertex barrier or rounded-plane
+        // acceptance. PDRD and soft penalty pins retain the native refusal.
+        if infeasible_pin.is_some() && self.allow_prescribed_contact && !(*param).disable_pin_dof_removal {
+            self.infeasible.download(device)?;
+            let rows=_data.prop.vertex.as_slice();
+            let flagged:Vec<u32>=self.infeasible.host()[..span].iter().enumerate()
+                .filter_map(|(i,&flag)|(flag!=0).then_some(i as u32)).collect();
+            if !flagged.is_empty() && flagged.iter().all(|&i|rows.get(i as usize).is_some_and(|p|p.pdrd_body_index==0)) {
+                self.flagged_pins.extend(flagged);
+                infeasible_pin=None;
+            }
+        }
         Ok(Sweep {
             time_of_impact: self.fold.read_min(device, count, max_t)?,
             // FIRST BY INDEX, not by whichever thread arrived first, so two runs

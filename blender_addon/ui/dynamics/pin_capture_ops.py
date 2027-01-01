@@ -6,9 +6,9 @@ from ...core.pin_reference import decode_stored_pin_identifier, PinReferenceErro
 # License: Apache v2.0
 #
 # Capture Deformation for SHELL/SOLID/ROD pins. Walks the scene frame
-# range on a modal timer, samples the depsgraph-evaluated mesh per
-# frame, extracts only the pinned vertices, and stores them as a
-# ``_pindeform.pc2`` cache. The encoder's pin path consumes this cache
+# range on a modal timer, samples the depsgraph-evaluated mesh (or the
+# points of a Hair Curves object) per frame, extracts only the pinned
+# vertices, and stores them as a ``_pindeform.pc2`` cache. The encoder's pin path consumes this cache
 # in preference to the manual Make-Keyframe vertex-co fcurves
 # (implicit PC2-wins).
 #
@@ -41,8 +41,12 @@ from ...core.utils import (
     eval_deform_local_positions,
     has_deforming_modifier_stack,
     redraw_all_areas,
+    redraw_progress_ui,
 )
 from .utils import get_group_from_index
+
+def _point_count(obj):
+    return len(obj.data.points) if obj.type == "CURVES" else len(obj.data.vertices)
 
 
 # ---------------------------------------------------------------------------
@@ -214,8 +218,8 @@ def _build_entry(scene, group_index, pin_index, error_collector: list, *, alloca
     except ValueError as exc:
         error_collector.append(str(exc))
         return None
-    if plan is None or plan[0].type != "MESH":
-        error_collector.append(iface_("Pin capture: only mesh pins can be captured"))
+    if plan is None or plan[0].type not in ("MESH", "CURVES"):
+        error_collector.append(iface_("Pin capture: only mesh or Hair Curves pins can be captured"))
         return None
     obj, _, vg_name, _ = plan
     mix_topology = None
@@ -353,6 +357,10 @@ def _resolve_capture_pins(scene, entries):
     """Validate a synchronous batch with one membership scan per object."""
     if len(entries) == 1:
         return [_resolve_capture_pin(scene, entries[0])]
+    # Hair does not have vertex groups; keep separate membership verification.
+    from ...core.uuid_registry import get_object_by_uuid
+    if any(getattr(get_object_by_uuid(e["obj_uuid"]), "type", None) == "CURVES" for e in entries):
+        return [_resolve_capture_pin(scene, entry) for entry in entries]
     resolved = [_resolve_capture_pin(scene, entry, identity_only=True) for entry in entries]
     objects = {}
     group_indices = []
@@ -383,7 +391,7 @@ def _process_one_frame(scene, depsgraph, entry, frame: int) -> tuple[bool, str]:
     obj = get_object_by_uuid(entry["obj_uuid"])
     if obj is None:
         return False, iface_("'{name}' disappeared during capture").format(name=entry['obj_name'])
-    n_verts_total = len(obj.data.vertices)
+    n_verts_total = _point_count(obj)
     pin_idx = entry["pin_indices"]
     if int(pin_idx.max(initial=-1)) >= n_verts_total:
         return False, (
@@ -480,23 +488,24 @@ def _start_job(context, entries: list, *, _joint_owner=None) -> tuple[bool, str]
     return True, ""
 
 
-def _tick_job(context, *, budget_ms: int = 40) -> bool:
+def _tick_job(context, *, budget_ms: int = 100) -> bool:
     # A failed explicit Stop must not let the timer consume the RAM buffer.
     if _capture_job.get("stop_save_failed"):
         return True
-    from ...core.capture_origin import require_origin, sampling_targets
+    from ...core.capture_origin import require_origin, sampling_targets, timeline_batch
     require_origin(_capture_job, context)
     _require_capture_range_settings(context.scene, _capture_job["entries"])
     token = _capture_job.get("token")
     sampling_targets(_capture_job, _capture_job["entries"])
-    more = _tick_sampling(context, budget_ms=budget_ms, token=token)
+    with timeline_batch():
+        more = _tick_sampling(context, budget_ms=budget_ms, token=token)
     _require_capture_range_settings(context.scene, _capture_job["entries"])
     return more
 
 
-def _tick_sampling(context, *, budget_ms: int = 40, token=None) -> bool:
+def _tick_sampling(context, *, budget_ms: int = 100, token=None) -> bool:
     """Capture frames until the per-tick budget expires."""
-    from ...core.capture_origin import require_origin
+    from ...core.capture_origin import require_origin, timeline_batch
     require_origin(_capture_job, context)
     from ...core.capture_origin import require_capture_token
     require_capture_token(_capture_job, token)
@@ -632,7 +641,7 @@ class OBJECT_OT_CapturePinDeformation(Operator):
     store them as a captured-animation cache the solver consumes in
     place of manual keyframes"""
 
-    bl_idname = "object.capture_pin_deformation"
+    bl_idname = "s1_object.capture_pin_deformation"
     bl_label = "Capture Deformation"
     bl_options = {"UNDO"}
 
@@ -678,7 +687,7 @@ class OBJECT_OT_CapturePinDeformation(Operator):
                 _pin_obj = _rp(pin_item)
             except ValueError:
                 _pin_obj = None
-            if _pin_obj is None or _pin_obj.type != "MESH" or not pin_object_supports_capture(_pin_obj, pin_item):
+            if _pin_obj is None or _pin_obj.type not in ("MESH", "CURVES") or not pin_object_supports_capture(_pin_obj, pin_item):
                 self.report(
                     {"WARNING"},
                     iface_(
@@ -733,7 +742,7 @@ class OBJECT_OT_CapturePinDeformation(Operator):
                     self.report({"INFO"}, iface_("Pin capture aborted"))
                 return {"CANCELLED"}
             more = _tick_job(context)
-            redraw_all_areas(context)
+            redraw_progress_ui(context)
             if not more and not _capture_job["aborted"]:
                 n_pins, n_frames = _finalize_job(context)
                 self._teardown(context)
@@ -784,7 +793,7 @@ def _pin_has_vertex_co_fcurves(pin_item) -> bool:
     if plan is None:
         raise PinReferenceError("Pin owner is unavailable; manual animation state is unproven")
     obj, _, vg_name, _ = plan
-    if obj.type != "MESH":
+    if obj.type not in ("MESH", "CURVES"):
         return False
     if not vg_name:
         return False
@@ -796,7 +805,7 @@ class OBJECT_OT_ClearPinDeformation(Operator):
     """Delete this pin's captured-deformation cache. If the pin has no
     manual keyframes, also remove the embedded-move sentinel."""
 
-    bl_idname = "object.clear_pin_deformation"
+    bl_idname = "s1_object.clear_pin_deformation"
     bl_label = "Clear Deformation Cache"
     bl_options = {"UNDO"}
 
@@ -826,7 +835,7 @@ class OBJECT_OT_ClearPinDeformation(Operator):
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        if obj is None or obj.type != "MESH":
+        if obj is None or obj.type not in ("MESH", "CURVES"):
             self.report({"ERROR"}, iface_("Pin object not found"))
             return {"CANCELLED"}
         _, vg_name = decode_stored_pin_identifier(pin_item.name)
@@ -892,7 +901,7 @@ def _save_stopped_pin_prefixes(context):
 class SOLVER_OT_PinCaptureAbort(Operator):
     """Abort the running Capture Pin Deformation job"""
 
-    bl_idname = "solver.pin_capture_abort"
+    bl_idname = "s1_solver.pin_capture_abort"
     bl_label = "Abort"
     bl_options = {"INTERNAL"}
 
@@ -944,13 +953,16 @@ def pin_object_supports_capture(obj, pin_item=None) -> bool:
     Never sample the depsgraph or move the timeline from a panel predicate.
     Keep this pin-specific instead of changing engine modifier classification.
     """
+    if obj.type == "CURVES":
+        from ...core.hair_curves import has_deforming_modifier_stack
+        return bool(obj.parent or obj.animation_data or obj.constraints or getattr(obj.data, "surface", None) or has_deforming_modifier_stack(obj))
     from ...core.utils import static_mesh_deforms
     return (bool(pin_item is not None and pin_item.mixed_participation
                  and (obj.animation_data or obj.parent or obj.constraints))
             or static_mesh_deforms(obj, None, allow_eval=False))
 
 
-def pin_has_captured_anim(pin_item) -> bool:
+def pin_has_captured_anim(pin_item, *, readonly=False) -> bool:
     """True if this pin's PropertyGroup flag is set OR a PC2 cache
     exists on disk. The flag is the cheap source of truth; the disk
     fallback catches cases where the flag desynced (rare; the
@@ -960,10 +972,10 @@ def pin_has_captured_anim(pin_item) -> bool:
     if bool(getattr(pin_item, "has_captured_anim", False)):
         return True
     try:
-        from ...core.uuid_registry import resolve_pin
-        from ...models.groups import decode_vertex_group_identifier
-        obj = resolve_pin(pin_item)
-        if obj is None or obj.type != "MESH":
+        from ...core.uuid_registry import resolve_pin, resolve_pin_readonly
+        resolver = resolve_pin_readonly if readonly else resolve_pin
+        obj = resolver(pin_item)
+        if obj is None or obj.type not in ("MESH", "CURVES"):
             return False
         _, vg_name = decode_stored_pin_identifier(pin_item.name)
         if not vg_name:
@@ -973,18 +985,19 @@ def pin_has_captured_anim(pin_item) -> bool:
         return False
 
 
-def pin_captured_frame_count(pin_item) -> int:
+def pin_captured_frame_count(pin_item, *, readonly=False) -> int:
     """Frame count of this pin's captured cache, or 0 if absent."""
     from ...core.pc2 import peek_pin_anim_frame_count
-    from ...core.uuid_registry import resolve_pin
+    from ...core.uuid_registry import resolve_pin, resolve_pin_readonly
 
     if pin_item is None:
         return 0
     try:
-        obj = resolve_pin(pin_item)
+        resolver = resolve_pin_readonly if readonly else resolve_pin
+        obj = resolver(pin_item)
     except ValueError:
         return 0
-    if obj is None or obj.type != "MESH":
+    if obj is None or obj.type not in ("MESH", "CURVES"):
         return 0
     _, vg_name = decode_stored_pin_identifier(pin_item.name)
     if not vg_name:
@@ -1005,7 +1018,7 @@ class OBJECT_OT_RefreshFullPinState(Operator):
     not on every panel redraw. Run it again after editing the vertex group to
     update the cached state."""
 
-    bl_idname = "object.refresh_full_pin_state"
+    bl_idname = "s1_object.refresh_full_pin_state"
     bl_label = "Refresh"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1091,7 +1104,7 @@ def collect_capturable_pins(context, *, cheap: bool = False) -> list:
                 if cheap:
                     continue
                 raise
-            if obj.type != "MESH":
+            if obj.type not in ("MESH", "CURVES"):
                 continue
             if not pin_object_supports_capture(obj, pin_item):
                 continue
@@ -1191,7 +1204,7 @@ def clear_captured_pin(context, group_index: int, pin_index: int, *, attempted_k
         obj = resolve_pin(pin_item)
     except ValueError:
         return False
-    if obj is None or obj.type != "MESH":
+    if obj is None or obj.type not in ("MESH", "CURVES"):
         return False
     _, vg_name = decode_stored_pin_identifier(pin_item.name)
     if not vg_name:
@@ -1230,4 +1243,7 @@ def unregister():
     from ...core.capture_origin import cancel_capture_jobs
     cancel_capture_jobs()
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -28,7 +28,7 @@ def _proxy_arm_matrix(arm, proxy):
 
 
 def _angular_mobility(scene, arm, bone, axes, world_scale, *, evaluated=False):
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     if settings.root_mode in {'STATIC', 'KINEMATIC'}:
         return np.zeros(3)
     measured = cached_rest_mass(scene, arm, bone)
@@ -61,7 +61,7 @@ def _angular_mobility(scene, arm, bone, axes, world_scale, *, evaluated=False):
 
 
 def _joint_axes(arm, bone, *, evaluated=False):
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     if settings.use_auto_frames:
         orientation = (bone_world_matrix(arm, bone).to_3x3() if evaluated else
                        bone.matrix_local.to_quaternion().normalized().to_matrix())
@@ -73,7 +73,7 @@ def _joint_axes(arm, bone, *, evaluated=False):
     # chart. Its rest Jacobian therefore uses the parent joint's world axes,
     # even if the two manual frame orientations are different.
     parent = bone.parent
-    parent_settings = parent.ppf_bone_physics
+    parent_settings = parent.s1_bone_physics
     if parent_settings.enabled:
         if parent_settings.proxy is None:
             raise ValueError('Missing parent rest proxy')
@@ -136,7 +136,7 @@ def angular_input_signature(context, arm, bone):
         _, scale = similarity_frame_scale(arm.matrix_world, arm.name)
         rows = []
         for item in (bone, bone.parent):
-            s = item.ppf_bone_physics
+            s = item.s1_bone_physics
             mass = cached_rest_mass(context.scene, arm, item) if s.enabled else None
             mass_signature = None if mass is None else (float(mass['mass_kg']),
                 tuple(float(x) for field in ('point_second_moment', 'solid_second_moment', 'solid_centered_second_moment')
@@ -149,7 +149,7 @@ def angular_input_signature(context, arm, bone):
                          float(s.density), float(s.target_mass_kg), s.material_preset,
                          tuple(float(x) for row in item.matrix_local for x in row),
                          proxy_signature, mass_signature))
-        s = bone.ppf_bone_physics
+        s = bone.s1_bone_physics
         return (float(scale), tuple(rows), s.use_auto_frames, tuple(s.joint_axis_euler),
                 repr(_frame(s, 'parent')) if not s.use_auto_frames else None,
                 repr(_frame(s, 'child')) if not s.use_auto_frames else None)
@@ -162,7 +162,7 @@ def angular_mass_pending(context, arm, bone):
         return False
     from . import bone_mass
     for item in (bone, bone.parent):
-        s = item.ppf_bone_physics
+        s = item.s1_bone_physics
         if s.enabled and s.root_mode not in {'STATIC', 'KINEMATIC'}:
             key = bone_mass._key(context.scene, arm, item)
             if (not bone_mass.CACHE.clean(key)
@@ -188,7 +188,7 @@ def angular_metrics(context, arm, bone):
             mobility = _angular_mobility(scene, arm, bone, axes, world_scale)
             parent = bone.parent
             parent_mobility = (_angular_mobility(scene, arm, parent, axes, world_scale)
-                               if parent.ppf_bone_physics.enabled else np.zeros(3))
+                               if parent.s1_bone_physics.enabled else np.zeros(3))
             fallback = False
         except ValueError:
             # Legacy hierarchy/constraints: freeze the first valid evaluated
@@ -197,7 +197,7 @@ def angular_metrics(context, arm, bone):
             mobility = _angular_mobility(scene, arm, bone, axes, 1., evaluated=True)
             parent = bone.parent
             parent_mobility = (_angular_mobility(scene, arm, parent, axes, 1., evaluated=True)
-                               if parent.ppf_bone_physics.enabled else np.zeros(3))
+                               if parent.s1_bone_physics.enabled else np.zeros(3))
             fallback = True
         if mobility is None or parent_mobility is None:
             return None

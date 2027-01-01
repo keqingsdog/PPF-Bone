@@ -15,7 +15,7 @@ STAMP = 'mixed-transfer.npz'
 
 def session(context):
     """Pure RNA lookup; safe from a UI poll, no directory scan."""
-    path = getattr(context.active_object, "ppfmix_session", "") or mode.settings(context).ppfmix_destination
+    path = getattr(context.active_object, "s1mix_session", "") or mode.settings(context).s1mix_destination
     return Path(bpy.path.abspath(path)) if path else None
 
 
@@ -23,13 +23,13 @@ def base_dir():
     if bpy.data.filepath:
         from ..core.manifest import manifest_path_for
         return Path(manifest_path_for(bpy.data.filepath)).parent / "mixed"
-    return Path(bpy.app.tempdir or tempfile.gettempdir()) / "ppf-mixed"
+    return Path(bpy.app.tempdir or tempfile.gettempdir()) / "shower1-mixed"
 
 
 @contextmanager
 def allocate(cfg):
-    previous = cfg.ppfmix_cells, cfg.ppfmix_destination
-    external = cfg.ppfmix_cell_mesher == "EXTERNAL"
+    previous = cfg.s1mix_cells, cfg.s1mix_destination
+    external = cfg.s1mix_cell_mesher == "EXTERNAL"
     cells, destination = (Path(bpy.path.abspath(p)) if p else None for p in previous)
     if external and (not cells or not cells.is_file() or cells.suffix.lower() != ".npz"):
         raise ValueError("已有体网格模式需要与当前表面对应的 NPZ")
@@ -58,10 +58,10 @@ def allocate(cfg):
             job = Path(tempfile.mkdtemp(dir=base, prefix="run-"))
             cells = cells or job / "cells.npz"
             destination = destination or job / "session"
-        cfg.ppfmix_cells, cfg.ppfmix_destination = str(cells), str(destination)
+        cfg.s1mix_cells, cfg.s1mix_destination = str(cells), str(destination)
         yield
     finally:
-        cfg.ppfmix_cells, cfg.ppfmix_destination = previous
+        cfg.s1mix_cells, cfg.s1mix_destination = previous
         # Only remove an empty directory we created ourselves. Never walk
         # previous jobs, user-provided paths or external input directories.
         if job is not None:
@@ -107,19 +107,19 @@ def geometry(obj):
             data[key + "_" + name] = a
     if mode.integrated():
         from .slot_data import stamp
-        data.update(stamp(mode.source_of(obj).ppfmix_settings))
+        data.update(stamp(mode.source_of(obj).s1mix_settings))
     return data
 
 
 def bind(obj, root, job_id):
     if job_id:
-        obj.ppfmix_session = str(root)
-        obj.ppfmix_job_id = job_id
+        obj.s1mix_session = str(root)
+        obj.s1mix_job_id = job_id
 
 
 def verify(context, root, obj):
     """Validate before launching a solver or creating a single shape key."""
-    token = getattr(obj, "ppfmix_job_id", "")
+    token = getattr(obj, "s1mix_job_id", "")
     path = root / STAMP
     if not token and not path.exists():
         # Compatibility only: 0.2.1 wrote static displays with no transform
@@ -128,7 +128,7 @@ def verify(context, root, obj):
             raise ValueError("旧缓存未记录动画变换，请重新传输")
         return np.asarray(obj.matrix_world, dtype=float)[None]
     if not token or not path.is_file() or sum(1 for o in bpy.data.objects if
-            getattr(o, "ppfmix_job_id", "") == token) != 1:
+            getattr(o, "s1mix_job_id", "") == token) != 1:
         raise ValueError("解算表面缺少唯一的缓存绑定，请从原网格重新传输")
     with np.load(path, allow_pickle=False) as saved:
         if saved["job_id"].item() != token:
@@ -137,7 +137,7 @@ def verify(context, root, obj):
         if "material_slots" not in saved and "material_slots" in live:
             # 0.2.2 did not stamp settings. Only an untouched legacy list
             # may read those jobs; an explicit slot edit requires transfer.
-            cfg = mode.source_of(obj).ppfmix_settings
+            cfg = mode.source_of(obj).s1mix_settings
             if all(s.legacy_defaults for s in cfg.material_slots):
                 live.pop("material_slots")
         if set(saved.files) != set(live) | {"job_id"}:

@@ -113,6 +113,9 @@ use crate::data::{
 };
 
 mod assemble;
+#[cfg(feature = "cuda")]
+mod cuda_shell_order;
+mod shell_pressure_caps;
 pub(crate) mod phase;
 // EVERY `rust` ENTRY RENDERING, COMPILED. `kernels` includes the ones this
 // driver dispatches; this module includes all of them, so a rendering nothing
@@ -123,6 +126,7 @@ mod generated_entries;
 mod collider;
 pub(crate) mod friction_memory;
 mod collision_window;
+pub(crate) mod fluid_sim;
 pub(crate) mod force_field;
 #[cfg(feature = "cpu")]
 mod ordered_geom_cache;
@@ -302,6 +306,17 @@ pub(crate) mod pose_output;
 mod hard;
 mod hard_snapshot;
 mod roots;
+pub(crate) mod escape;
+mod escape_accel;
+mod escape_analytic;
+mod escape_local;
+mod escape_rigid_soft;
+mod escape_shell_geometry;
+mod escape_geometry;
+mod escape_pressure;
+#[cfg(feature = "cuda")]
+mod cuda_pinch;
+mod escape_witness;
 mod object_motion;
 pub(crate) use object_motion::{preflight_mixed_anchors, preflight_object_drive_resume};
 mod control_plan;
@@ -365,6 +380,8 @@ mod reduced_operator_device;
 pub(crate) mod body_inverse_pack;
 pub(crate) mod body_inverse_device;
 pub mod pcg;
+#[cfg(any(test, all(target_os = "windows", feature = "cuda", not(feature = "cpu"))))]
+mod prefer_performance_core;
 pub mod reduce;
 pub mod sort;
 pub mod spmv;
@@ -1113,7 +1130,7 @@ pub unsafe extern "C" fn initialize(data: *const DataSet, param: *const ParamSet
 /// `result` must point at a writable `StepResult`.
 #[no_mangle]
 pub unsafe extern "C" fn advance(result: *mut StepResult) {
-    let _ = advance_entry(result, None, step::StandardRetryRoute::Normal);
+    let _ = advance_entry(result, None, step::StandardRetryRoute::Normal, None);
 }
 
 /// Opt-in step entry. `continuation` is zero for a new physical start and the
@@ -1125,13 +1142,23 @@ pub unsafe extern "C" fn advance_retry(
     continuation: u64,
     rejection_budget: u32,
 ) -> u64 {
-    advance_entry(result, Some((continuation, rejection_budget)), step::StandardRetryRoute::Normal)
+    advance_entry(result, Some((continuation, rejection_budget)), step::StandardRetryRoute::Normal, None)
 }
 
 pub(crate) unsafe fn advance_static_inputs(
     result: &mut StepResult, retry: Option<(u64,u32)>,
 ) -> u64 {
-    advance_entry(result, retry, step::StandardRetryRoute::LegacyStaticContact)
+    advance_entry(result, retry, step::StandardRetryRoute::LegacyStaticContact, None)
+}
+
+pub(crate) unsafe fn advance_with_soft_pulls(
+    result: &mut StepResult, retry: Option<(u64, u32)>, ordinary: bool, static_inputs: bool,
+    soft_pull: &crate::scene::SoftPullSampler<'_>,
+) -> u64 {
+    let route = if ordinary { step::StandardRetryRoute::Ordinary }
+        else if static_inputs { step::StandardRetryRoute::LegacyStaticContact }
+        else { step::StandardRetryRoute::Normal };
+    advance_entry(result, retry, route, Some(soft_pull))
 }
 
 /// This is separate from the shared nominal-dt lifecycle. Only the native
@@ -1296,7 +1323,7 @@ pub(crate) fn ordinary_retry_scope(
 pub(crate) unsafe fn advance_ordinary_inputs(
     result: &mut StepResult, continuation: u64, rejection_budget: u32,
 ) -> u64 {
-    advance_entry(result, Some((continuation, rejection_budget)), step::StandardRetryRoute::Ordinary)
+    advance_entry(result, Some((continuation, rejection_budget)), step::StandardRetryRoute::Ordinary, None)
 }
 
 /// Capture the exact pre-override previous-position seed. Angular velocity
@@ -1528,10 +1555,10 @@ pub(crate) unsafe fn prepare_host_plan(continuation:u64,requested_h:f32)->Result
     Ok(HostPreparedPlan{dataset:dataset as usize,start_bits:start.to_bits(),continuation,requested_bits:requested_h.to_bits(),newton_root:pending.newton_root_route,controlled:false,scene_event:None,plan})
 }
 pub(crate) unsafe fn advance_host(continuation:u64,budget:u32,allow_cg:bool,allow_fem:bool,prepared:Option<HostPreparedPlan>)->Result<HostAdvanceOutcome,Fatal>{
-    advance_host_impl(continuation,budget,allow_cg,allow_fem,false,prepared,false,None)
+    advance_host_impl(continuation,budget,allow_cg,allow_fem,false,prepared,false,None,None)
 }
 pub(crate) unsafe fn advance_host_swing(continuation:u64,budget:u32,allow_cg:bool,prepared:Option<HostPreparedPlan>)->Result<HostAdvanceOutcome,Fatal>{
-    advance_host_impl(continuation,budget,allow_cg,false,true,prepared,false,None)
+    advance_host_impl(continuation,budget,allow_cg,false,true,prepared,false,None,None)
 }
 pub(crate) fn host_kinematics_retry_scope(playback:f32)->Result<bool,Fatal> {
     let guard=SOLVER.lock().map_err(|_|Fatal::invariant("KINEMATICS_SCOPE: solver lock poisoned"))?;
@@ -1583,10 +1610,10 @@ pub(crate) unsafe fn advance_host_kinematics(
     continuation: u64, budget: u32, allow_cg: bool, prepared: Option<HostPreparedPlan>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
 ) -> Result<HostAdvanceOutcome, Fatal> {
-    advance_host_impl(continuation,budget,allow_cg,false,false,prepared,true,affine_pins)
+    advance_host_impl(continuation,budget,allow_cg,false,false,prepared,true,affine_pins,None)
 }
 pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool,allow_fem:bool,allow_swing:bool,prepared:Option<HostPreparedPlan>,allow_kinematics:bool,
-    affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>)->Result<HostAdvanceOutcome,Fatal>{
+    affine_pins:Option<&crate::scene::AffinePinPrefix<'_>>,soft_pull:Option<&crate::scene::SoftPullSampler<'_>>)->Result<HostAdvanceOutcome,Fatal>{
     let live=SCENE.lock().ok().and_then(|slot|slot.as_ref().map(|s|(s.is_live(),s.dataset,s.param)));
     let Some((true,dataset,param))=live else{return Err(Fatal::invariant("HOST_RETRY: no live scene"));};
     let mut guard=SOLVER.lock().map_err(|_|Fatal::invariant("HOST_RETRY: solver lock poisoned"))?;
@@ -1627,7 +1654,7 @@ pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool
             .then(|| OrdinaryBoundary::capture(device, state)).transpose()?;
         let outcome = step::advance_host(device, &*dataset, param, state,
             controlled || continuation != 0, budget, allow_cg, allow_fem, allow_swing,
-            newton_enabled, prepared.map(|p|p.plan), allow_kinematics, affine_pins)?;
+            newton_enabled, prepared.map(|p|p.plan), allow_kinematics, affine_pins, soft_pull)?;
         if controlled && !outcome.0.success() && accepted_clock() != before_clock {
             return Err(Fatal::invariant("CONTROL_RETRY: refusal changed the accepted clock"));
         }
@@ -1647,6 +1674,7 @@ pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool
         }
         Ok(outcome)
     })?;
+    let prev_material_generation = state.host_retry_pending.as_ref().and_then(|p| p.material_generation);
     state.host_retry_pending=None;
     let actual_pcg_dt=if (newton_enabled || controlled || allow_kinematics) && result.retry_reason==crate::data::RETRY_REASON_PCG_MAX_ITERATIONS {
         pcg_failed_dt.filter(|v|v.is_finite() && *v>0.).ok_or_else(||Fatal::invariant("HOST_RETRY_PCG: invalid actual trial dt"))?
@@ -1665,7 +1693,7 @@ pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool
         let token=NEXT_ADAPTIVE_RETRY_TOKEN.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1))
             .map_err(|_|Fatal::invariant("HOST_RETRY: continuation exhausted"))?;
         let newton_root_route=newton_enabled && newton_root_scope(state,(*param).playback);
-        let material_generation=(newton_root_route || matches!(domain.as_ref(),Some(step::HostDomainRefusal::MaterialSpin(_)))).then(||(state.joints.accepted_material_spin().map(|x|x.generation),state.joints.soft.accepted_material_spin().map(|x|x.generation)));
+        let material_generation=(newton_root_route || matches!(domain.as_ref(),Some(step::HostDomainRefusal::MaterialSpin(_)))).then(||(state.joints.accepted_material_spin().map(|x|x.generation),state.joints.soft.accepted_material_spin().map(|x|x.generation))).or_else(|| if prepared.is_some() { prev_material_generation } else { None });
         let root_generation=if newton_root_route || controlled {state.roots.transaction.as_ref().map(|r|r.hard_epoch().0)} else {None};
         state.host_retry_pending=Some(HostRetryPending{token,dataset:dataset as usize,start_bits:start.to_bits(),failed_h_bits:failed_h.to_bits(),requires_prepared:(domain.is_some() && !matches!(domain.as_ref(),Some(step::HostDomainRefusal::Kinematics(_))))||prepared.is_some(),kinematics_route:allow_kinematics,swing_route:allow_swing,newton_root_route,root_generation,material_generation});token
     }else{0};
@@ -1684,6 +1712,7 @@ pub(crate) unsafe fn advance_host_impl(continuation:u64,budget:u32,allow_cg:bool
 
 unsafe fn advance_entry(
     result: *mut StepResult, retry: Option<(u64, u32)>, route: step::StandardRetryRoute,
+    soft_pull: Option<&crate::scene::SoftPullSampler<'_>>,
 ) -> u64 {
     if result.is_null() {
         return 0;
@@ -1760,7 +1789,7 @@ unsafe fn advance_entry(
         let before = audit.then(|| OrdinaryBoundary::capture(device, state)).transpose()?;
         let requested = (*param).dt;
         let outcome = step::advance_standard(device, &*dataset, param, state,
-            retry.map(|_|(skip_boundary,budget)), route)?;
+            retry.map(|_|(skip_boundary,budget)), route, soft_pull)?;
         if let Some(before) = before {
             let after = OrdinaryBoundary::capture(device, state)?;
             let before_clock = start_clock.expect("ordinary audit clock");
@@ -2229,14 +2258,12 @@ unsafe fn update_rest_shape_core(update: *const RestShapeUpdate) -> Result<(), P
 /// kernels re-read the material every Newton iteration, so overwriting the
 /// tables here drives the material through the step.
 ///
-/// UNLIKE `update_rest_shape` THIS TOUCHES NO HOST STATE. The rest shape has a
-/// host reader (the tet layer reads `rest_excluded` off the live `DataSet`),
-/// so that path writes the scene and then re-stages. Nothing here reads a
-/// material on the host after `allocate()`: every consumer is a kernel reading
-/// a staged buffer, and the collider's own tables are staged separately from a
-/// different mesh. So the staged write IS the update, and adding a write to
-/// the live `DataSet` beside it would create a second authority for the same
-/// values with nothing keeping them in step.
+/// The original DataSet is not a material-update authority. The update
+/// validates prospective pressure coverage before touching live buffers,
+/// then writes the StagedBuffer host mirror and uploads that same record.
+/// Physical shell active/CPU-pressure gates and virtual pressure caps read
+/// the current host mirror, while kernels read its device copy. No duplicate
+/// material state is maintained in the original DataSet.
 ///
 /// # Safety
 /// `update` must point at a live `MaterialParamUpdate` whose four `CVec`s
@@ -2256,13 +2283,22 @@ unsafe fn update_material_params_core(update: *const MaterialParamUpdate) -> Res
     // The scene must be live for the same reason the other per-step entry
     // points require it: a table streamed before `initialize()` has no staged
     // buffer to land in and would be dropped without a word.
-    let _ = require_scene_result()?;
+    let scene_handle = require_scene_result()?;
     let mut guard = prepare_solver()?;
     let state = guard.as_mut().unwrap();
     let faces = scene::slice(&update.face);
     let vertices = scene::slice(&update.vertex);
     let edges = scene::slice(&update.edge);
     let hinges = scene::slice(&update.hinge);
+    // Reject unregistered zero-to-positive and mixed pressure updates BEFORE
+    // any live material table/device buffer is altered. The real Scene
+    // topology is immutable; the prospective face params are authoritative.
+    if !faces.is_empty() && faces.len()!=state.param_face.len() {
+        return Err(Fatal::invariant("effective pressure material update table length mismatch").into());
+    }
+    let live_faces=if faces.is_empty(){state.param_face.host()}else{faces};
+    let data=scene_handle.data();
+    state.shell_pressure_caps.validate_effective(data,state.prop_face.host(),live_faces)?;
             if let Err(fatal) = with_device(|device| {
                 state.restage_material_params(device, faces, vertices, edges, hinges)
             }) {
@@ -2416,6 +2452,89 @@ pub(crate) fn install_force_field(field: &crate::force_field::ForceFieldData, wo
     if let Err(fatal) = with_device(|device| state.field.install(device, field, world_scaling)) {
         drop(guard);
         fatal_exit(fatal);
+    }
+}
+
+/// Install the session's fluid sims, once, after `initialize()`: `rest` holds
+/// the scene's vertices as it places them. A resumed run hands the air its
+/// checkpoint kept, and goes on with it.
+pub(crate) fn install_fluid_sims(
+    scene: &crate::data::DataSet,
+    rest: &nalgebra::Matrix3xX<f32>,
+    data: &crate::fluid_sim::FluidSimData,
+    world_scaling: f32,
+    saved: Option<&fluid_sim::run::SavedSims>,
+) {
+    let rest: Vec<[f32; 3]> = rest.column_iter().map(|p| [p[0], p[1], p[2]]).collect();
+    let Ok(mut guard) = SOLVER.lock() else {
+        fatal_exit(Fatal::invariant(
+            "solver driver: the solver state is poisoned, so an earlier failure went unreported",
+        ));
+    };
+    let Some(state) = guard.as_mut() else {
+        drop(guard);
+        fatal_exit(Fatal::invariant(
+            "solver driver: install_fluid_sims was called before initialize()",
+        ));
+    };
+    let result = with_device(|device| {
+        // Safety: the caller holds the scene for the whole run.
+        unsafe { state.air.install(device, scene, &rest, data, world_scaling) }?;
+        saved.map_or(Ok(()), |saved| state.air.restore(device, saved))
+    });
+    if let Err(fatal) = result {
+        drop(guard);
+        fatal_exit(fatal);
+    }
+}
+
+/// The air of the scene's fluid sims for a frame's file, `None` without any.
+pub(crate) fn fluid_sim_frames() -> Option<Vec<crate::fluid_sim_frame::SimFrame>> {
+    let Ok(mut guard) = SOLVER.lock() else {
+        fatal_exit(Fatal::invariant(
+            "solver driver: the solver state is poisoned, so an earlier failure went unreported",
+        ));
+    };
+    let Some(state) = guard.as_mut() else {
+        drop(guard);
+        fatal_exit(Fatal::invariant(
+            "solver driver: fluid_sim_frames was called before initialize()",
+        ));
+    };
+    let result = with_device(|device| {
+        (!state.air.is_empty()).then(|| state.air.frames(device)).transpose()
+    });
+    match result {
+        Ok(frames) => frames,
+        Err(fatal) => {
+            drop(guard);
+            fatal_exit(fatal);
+        }
+    }
+}
+
+/// The air of the scene's fluid sims for a checkpoint, `None` without any.
+pub(crate) fn fluid_sims_snapshot() -> Option<fluid_sim::run::SavedSims> {
+    let Ok(mut guard) = SOLVER.lock() else {
+        fatal_exit(Fatal::invariant(
+            "solver driver: the solver state is poisoned, so an earlier failure went unreported",
+        ));
+    };
+    let Some(state) = guard.as_mut() else {
+        drop(guard);
+        fatal_exit(Fatal::invariant(
+            "solver driver: fluid_sims_snapshot was called before initialize()",
+        ));
+    };
+    let result = with_device(|device| {
+        (!state.air.is_empty()).then(|| state.air.save(device)).transpose()
+    });
+    match result {
+        Ok(saved) => saved,
+        Err(fatal) => {
+            drop(guard);
+            fatal_exit(fatal);
+        }
     }
 }
 
@@ -2792,6 +2911,12 @@ pub(crate) fn enable_mixed_pcg(precision: crate::args::PcgPrecision) -> FatalRes
     Ok(())
 }
 
+pub(crate) fn install_shell_pressure_caps(caps:Option<&crate::shell_pressure_caps::Caps>,data:&crate::data::DataSet)->FatalResult<()> {
+    let mut guard=SOLVER.lock().map_err(|_|Fatal::invariant("cap install: poisoned solver"))?;
+    let state=guard.as_mut().ok_or_else(||Fatal::invariant("cap install before initialization"))?;
+    with_device(|device|state.shell_pressure_caps.configure(device,caps,data,state.prop_face.host(),state.param_face.host()))
+}
+
 pub(crate) fn install_restoring(curves:&crate::restoring_native::Installed,stitches:usize)->FatalResult<()> {
     let mut guard=SOLVER.lock().map_err(|_|Fatal::invariant("restoring install: poisoned solver"))?;
     let state=guard.as_mut().ok_or_else(||Fatal::invariant("restoring install before initialization"))?;
@@ -3087,6 +3212,8 @@ mod newton_root_transaction_test;
 mod start_link_staging;
 
 mod start_link_transaction;
+
+mod escape_filter;
 
 mod restrict_gather_proof;
 

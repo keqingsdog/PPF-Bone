@@ -93,6 +93,16 @@ def _rigid_matrix(value):
     return a
 
 
+def _frozen_affine_matrix(value):
+    import numpy as np
+    if not isinstance(value, list) or len(value) != 4 or any(not isinstance(r, list) or len(r) != 4 for r in value):
+        fail('invalid bridge frozen matrix')
+    a = np.array([[_real(v) for v in row] for row in value], dtype=np.float64)
+    if not np.isfinite(a).all() or not np.allclose(a[3], [0., 0., 0., 1.], atol=1e-8, rtol=0):
+        fail('bridge frozen matrix must be finite affine 4x4')
+    return a
+
+
 def _control_signature(motion, uid):
     if not isinstance(motion, dict) or motion.get('body_uuid', uid) != uid:
         fail('control trajectory body identity differs')
@@ -136,18 +146,27 @@ def _automatic_anchor_controls(document):
     if not any('automatic_parent_anchor_v1' in row for row in rows):
         return []
     import numpy as np
-    bodies, bones = set(), set()
+    bodies, bones, by_body = set(), set(), {}
     for row in rows:
         body, bone = _uuid(row.get('body_uuid')), _uuid(row.get('bone_uuid'))
         if body in bodies or bone in bones: fail('duplicate original automatic parent owner')
-        bodies.add(body); bones.add(bone)
+        bodies.add(body); bones.add(bone); by_body[body] = row
     parents, anchors = {}, {}
     meta_keys = {'version','anchor_body_uuid','parent_bone_uuid','parent_bone_name',
                  'parent_world_matrix_blender','anchor_proxy_world_matrix_blender','root_motion'}
+    bridge_meta_keys = {'version','anchor_body_uuid','parent_bone_uuid','parent_bone_name',
+                        'parent_world_matrix_blender','anchor_proxy_world_matrix_blender',
+                        'physical_ancestor_bridge_v1'}
+    bridge_keys = {'version','ancestor_bone_uuid','ancestor_body_uuid','ancestor_bone_name',
+                   'ancestor_to_parent_blender','chain'}
+    chain_keys = {'name','parent_name','matrix_basis','matrix_local',
+                  'inherit_scale','use_inherit_rotation'}
     for row in rows:
         if 'automatic_parent_anchor_v1' not in row: continue
         meta = row['automatic_parent_anchor_v1']
-        if (not isinstance(meta, dict) or set(meta) != meta_keys
+        is_bridge = isinstance(meta, dict) and 'physical_ancestor_bridge_v1' in meta
+        expected_keys = bridge_meta_keys if is_bridge else meta_keys
+        if (not isinstance(meta, dict) or set(meta) != expected_keys
                 or type(meta['version']) is not int or meta['version'] != 1):
             fail('invalid automatic parent metadata')
         uid, parent = _uuid(meta['anchor_body_uuid']), _uuid(meta['parent_bone_uuid'])
@@ -164,42 +183,87 @@ def _automatic_anchor_controls(document):
         proxy = _rigid_matrix(meta['anchor_proxy_world_matrix_blender'])
         if not np.allclose(matrix, proxy, atol=1e-8, rtol=0):
             fail('automatic parent proxy differs from parent pose')
-        # Detached local projection supplies the frontend's documented default;
-        # never rewrite the authored document or its full-contract digest.
-        motion = meta['root_motion']
-        allowed = {'body_uuid','mode','authoring','initial_frame','keys','control_events','root_index','fit_tolerance_m'}
-        if not isinstance(motion, dict) or set(motion)-allowed or motion.get('mode') != 'kinematic':
-            fail('invalid automatic parent trajectory')
-        if 'root_index' in motion and (type(motion['root_index']) is not int or motion['root_index'] < 0):
-            fail('invalid automatic parent root index')
-        if 'fit_tolerance_m' in motion and _real(motion['fit_tolerance_m']) <= 0:
-            fail('invalid automatic parent fit tolerance')
-        projected = dict(motion, body_uuid=motion.get('body_uuid',uid))
-        signature = _control_signature(projected,uid)
-        initial = motion.get('initial_frame')
-        if (motion.get('authoring') not in ('object_world_trs','native_frame')
-                or not isinstance(initial, dict) or set(initial) != {'translation_m','quaternion_wxyz'}):
-            fail('invalid automatic parent initial frame')
-        xyz = _vector(initial['translation_m'],3); rotation = _rotation(initial['quaternion_wxyz'])
-        solver = np.array([[1.,0.,0.,0.],[0.,0.,1.,0.],[0.,-1.,0.,0.],[0.,0.,0.,1.]]) @ matrix
-        if (not np.allclose(xyz,solver[:3,3],atol=1e-8,rtol=0)
-                or not np.allclose(rotation,solver[:3,:3],atol=1e-6,rtol=0)):
-            fail('automatic parent initial frame differs from parent pose')
-        first = motion['keys'][0]
-        if (first['center_world_m'] != initial['translation_m']
-                or not np.allclose(_rotation(first['rotation_world_wxyz']),rotation,atol=1e-6,rtol=0)):
-            fail('automatic parent first key differs from initial frame')
+        if is_bridge:
+            bridge = meta['physical_ancestor_bridge_v1']
+            if (not isinstance(bridge, dict) or set(bridge) != bridge_keys
+                    or type(bridge['version']) is not int or bridge['version'] != 1):
+                fail('invalid physical ancestor bridge metadata')
+            anc_body = _uuid(bridge['ancestor_body_uuid'])
+            anc_bone = _uuid(bridge['ancestor_bone_uuid'])
+            anc_name = bridge['ancestor_bone_name']
+            if not isinstance(anc_name, str) or not anc_name:
+                fail('invalid physical ancestor bone name')
+            ancestor = by_body.get(anc_body)
+            if (ancestor is None or ancestor.get('bone_uuid') != anc_bone
+                    or ancestor.get('enabled') is not True
+                    or ancestor.get('bone_name') != anc_name
+                    or ancestor.get('armature_uuid') != row.get('armature_uuid')
+                    or ancestor is row):
+                fail('physical ancestor differs from binding')
+            relation = _rigid_matrix(bridge['ancestor_to_parent_blender'])
+            anc_matrix = _rigid_matrix(ancestor.get('bone_world_matrix_blender'))
+            if not np.allclose(anc_matrix @ relation, matrix, atol=2e-6, rtol=0):
+                fail('physical ancestor bridge relative frame differs from parent pose')
+            chain = bridge['chain']
+            if not isinstance(chain, list) or not chain:
+                fail('invalid physical ancestor bridge chain')
+            previous, seen = anc_name, {anc_name}
+            for item in chain:
+                if not isinstance(item, dict) or set(item) != chain_keys:
+                    fail('invalid physical ancestor bridge chain record')
+                cname = item['name']
+                if (not isinstance(cname, str) or not cname
+                        or cname in seen or item['parent_name'] != previous
+                        or item['inherit_scale'] != 'FULL'
+                        or item['use_inherit_rotation'] is not True):
+                    fail('physical ancestor bridge chain parent/identity/inheritance differs')
+                _frozen_affine_matrix(item['matrix_basis'])
+                _frozen_affine_matrix(item['matrix_local'])
+                previous = cname
+                seen.add(previous)
+            if previous != name:
+                fail('physical ancestor bridge chain terminal parent differs')
+            signature = None
+        else:
+            # Detached local projection supplies the frontend's documented default;
+            # never rewrite the authored document or its full-contract digest.
+            motion = meta['root_motion']
+            allowed = {'body_uuid','mode','authoring','initial_frame','keys','control_events','root_index','fit_tolerance_m'}
+            if not isinstance(motion, dict) or set(motion)-allowed or motion.get('mode') != 'kinematic':
+                fail('invalid automatic parent trajectory')
+            if 'root_index' in motion and (type(motion['root_index']) is not int or motion['root_index'] < 0):
+                fail('invalid automatic parent root index')
+            if 'fit_tolerance_m' in motion and _real(motion['fit_tolerance_m']) <= 0:
+                fail('invalid automatic parent fit tolerance')
+            projected = dict(motion, body_uuid=motion.get('body_uuid',uid))
+            signature = _control_signature(projected,uid)
+            initial = motion.get('initial_frame')
+            if (motion.get('authoring') not in ('object_world_trs','native_frame')
+                    or not isinstance(initial, dict) or set(initial) != {'translation_m','quaternion_wxyz'}):
+                fail('invalid automatic parent initial frame')
+            xyz = _vector(initial['translation_m'],3); rotation = _rotation(initial['quaternion_wxyz'])
+            solver = np.array([[1.,0.,0.,0.],[0.,0.,1.,0.],[0.,-1.,0.,0.],[0.,0.,0.,1.]]) @ matrix
+            if (not np.allclose(xyz,solver[:3,3],atol=1e-8,rtol=0)
+                    or not np.allclose(rotation,solver[:3,:3],atol=1e-6,rtol=0)):
+                fail('automatic parent initial frame differs from parent pose')
+            first = motion['keys'][0]
+            if (first['center_world_m'] != initial['translation_m']
+                    or not np.allclose(_rotation(first['rotation_world_wxyz']),rotation,atol=1e-6,rtol=0)):
+                fail('automatic parent first key differs from initial frame')
         owner = (arm,parent); fingerprint = _json_hash(meta)
         if owner in parents and parents[owner] != (uid,fingerprint):
             fail('same automatic parent declares different anchor or metadata')
         if uid in anchors and anchors[uid][:2] != (owner,fingerprint):
             fail('automatic anchor is claimed by different parent or metadata')
         parents[owner] = (uid,fingerprint); anchors[uid] = (owner,fingerprint,signature)
-    return [entry[2] for entry in anchors.values()]
+    return [entry[2] for entry in anchors.values() if entry[2] is not None]
 
 
 def uploaded_contract(raw):
-    param = _envelope(raw, 'Param', 2)
+    return uploaded_contract_from_param(_envelope(raw, 'Param', 2))
+
+
+def uploaded_contract_from_param(param):
     document = param.get('blender_bones_v1')
     if document is None or 'body_controls_v1' not in document: return None
     if document['body_controls_v1'] is not True: fail('body control request must be true')

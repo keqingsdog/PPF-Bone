@@ -15,6 +15,7 @@ from .statistics import *  # noqa: F401, F403
 from .material_maps import *  # noqa: F401, F403
 from .presets import *  # noqa: F401, F403
 from .force_field import *  # noqa: F401, F403
+from .fluid_sim import *  # noqa: F401, F403
 
 from .bones import *  # noqa: F401, F403
 from .cross_links import *  # noqa: F401, F403

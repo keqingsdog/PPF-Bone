@@ -51,24 +51,24 @@ def targets(context,scope=None):
     from ..ops.bone_proxy import selected_bones
     from ..models.groups import iterate_active_object_groups
     if active_armature(context):
-        arm,bones=selected_bones(context,scope=context.scene.ppf_collision_simple.scope if scope is None else scope)
+        arm,bones=selected_bones(context,scope=context.scene.s1_collision_simple.scope if scope is None else scope)
         for bone in bones:
             validate_proxy_owner(arm,bone)
-            uid=bone.ppf_bone_physics.body_uuid
-            if uid and sum(obj.get('_solver_uuid')==uid for obj in context.scene.objects)>1:
+            uid=bone.s1_bone_physics.body_uuid
+            if uid and sum(obj.get('_s1_solver_uuid')==uid for obj in context.scene.objects)>1:
                 raise ValueError(f'{bone.name}: duplicate body identity')
-        return [(bone.name,bone.ppf_bone_physics) for bone in bones]
+        return [(bone.name,bone.s1_bone_physics) for bone in bones]
     mesh_objects=[obj for obj in context.selected_objects if obj.type=='MESH']
     if not mesh_objects:raise ValueError('Select physical bones or mesh objects')
     active_uuids={a.uuid for group in iterate_active_object_groups(context.scene) for a in group.assigned_objects if a.included}
     result=[]
     for obj in mesh_objects:
-        if obj.get('ppf_bone_proxy_owned'):raise ValueError('Return to the bound bone before applying collision settings')
-        if not obj.get('_solver_uuid') or obj.get('_solver_uuid') not in active_uuids:
+        if obj.get('s1_bone_proxy_owned'):raise ValueError('Return to the bound bone before applying collision settings')
+        if not obj.get('_s1_solver_uuid') or obj.get('_s1_solver_uuid') not in active_uuids:
             raise ValueError(f'{obj.name}: add the mesh to an active PPF group first')
-        if sum(other.get('_solver_uuid')==obj.get('_solver_uuid') for other in context.scene.objects)>1:
+        if sum(other.get('_s1_solver_uuid')==obj.get('_s1_solver_uuid') for other in context.scene.objects)>1:
             raise ValueError(f'{obj.name}: duplicate object identity')
-        result.append((obj.name,obj.ppf_collision_filter))
+        result.append((obj.name,obj.s1_collision_filter))
     return result
 
 _COLLISION_FIELDS=('collision_filter_enabled','collision_group_layers','collision_mask_layers')
@@ -109,7 +109,7 @@ def _apply_collision_snapshot(entries,snapshot,assign=None,fields=_COLLISION_FIE
             raise
 
 class PPF_OT_CollisionSimpleApply(bpy.types.Operator):
-    bl_idname='ppf.collision_simple_apply';bl_label='Apply Collision Group';bl_options={'REGISTER','UNDO'}
+    bl_idname='s1_ppf.collision_simple_apply';bl_label='Apply Collision Group';bl_options={'REGISTER','UNDO'}
     def execute(self,context):
         try:
             from ..models.bone_bindings import active_armature
@@ -117,7 +117,7 @@ class PPF_OT_CollisionSimpleApply(bpy.types.Operator):
             arm=active_armature(context)
             entries=[(name,settings,arm if arm else context.scene.objects[name]) for name,settings in pairs]
             for name,settings,owner in entries:_preflight_editable(name,settings,owner)
-            draft=context.scene.ppf_collision_simple
+            draft=context.scene.s1_collision_simple
             groups,mask=simple_bits(int(draft.slot),draft.within,draft.between)
             snapshot=(bool(draft.enabled),tuple(bool(groups&(1<<i)) for i in range(16)),tuple(bool(mask&(1<<i)) for i in range(16)))
             # The compatibility operator keeps its historical disable-only
@@ -129,17 +129,17 @@ class PPF_OT_CollisionSimpleApply(bpy.types.Operator):
         return {'FINISHED'}
 
 class PPF_OT_CollisionSlotRename(bpy.types.Operator):
-    bl_idname='ppf.collision_slot_rename';bl_label='保存碰撞组名称';bl_options={'REGISTER','UNDO'}
+    bl_idname='s1_ppf.collision_slot_rename';bl_label='保存碰撞组名称';bl_options={'REGISTER','UNDO'}
     bl_description='保存所选编号的碰撞组名称，不改变碰撞组归属和允许关系'
     def execute(self,context):
-        owner=context.scene.ppf_collision_simple
+        owner=context.scene.s1_collision_simple
         while len(owner.labels)<16:owner.labels.add()
         owner.labels[int(owner.slot)].label=owner.label.strip()
         return {'FINISHED'}
 
 class PPF_OT_CollisionCopyActual(bpy.types.Operator):
     """Copy the active target's effective author fields as one atomic batch."""
-    bl_idname='ppf.collision_copy_actual';bl_label='复制活动目标碰撞设置';bl_options={'REGISTER','UNDO'}
+    bl_idname='s1_ppf.collision_copy_actual';bl_label='复制活动目标碰撞设置';bl_options={'REGISTER','UNDO'}
     bl_description='将活动目标的碰撞组、允许组和过滤开关复制到指定范围；可撤销'
     scope:EnumProperty(name='复制范围',items=[('LEGACY','使用原碰撞范围','兼容原面板与调用方'),('SELECTED','选中骨骼',''),('CHAIN','当前骨链',''),('ALL','整个骨架','')],default='LEGACY')
     def execute(self,context):
@@ -149,7 +149,7 @@ class PPF_OT_CollisionCopyActual(bpy.types.Operator):
             if arm:
                 source_bone=active_bone(context)
                 if source_bone is None:raise ValueError('Select an active source bone')
-                source=source_bone.ppf_bone_physics
+                source=source_bone.s1_bone_physics
                 target_pairs=targets(context,scope=None if self.scope=='LEGACY' else self.scope)
                 if source_bone.name not in {name for name,_settings in target_pairs}:
                     raise ValueError('The active source bone must be included in the selected copy scope')
@@ -160,9 +160,9 @@ class PPF_OT_CollisionCopyActual(bpy.types.Operator):
                 entries=[(name,settings,arm) for name,settings in target_pairs]
             else:
                 source_obj=context.active_object
-                if source_obj is None or source_obj.type!='MESH' or source_obj.get('ppf_bone_proxy_owned'):
+                if source_obj is None or source_obj.type!='MESH' or source_obj.get('s1_bone_proxy_owned'):
                     raise ValueError('Make a supported mesh the active source')
-                source=source_obj.ppf_collision_filter
+                source=source_obj.s1_collision_filter
                 target_pairs=targets(context)
                 if source_obj not in context.selected_objects or source_obj.name not in {name for name,_settings in target_pairs}:
                     raise ValueError('The active source mesh must be selected and belong to an active PPF group')
@@ -178,7 +178,7 @@ class PPF_OT_CollisionCopyActual(bpy.types.Operator):
         return {'FINISHED'}
 
 def draw_filter(layout,context,settings):
-    owner=context.scene.ppf_collision_simple
+    owner=context.scene.s1_collision_simple
     layout.prop(settings,'collision_filter_enabled',text='启用碰撞组过滤')
     for key,label in (('collision_group_layers','所属组（可多选）'),('collision_mask_layers','允许碰撞的组')):
         layout.label(text=label)
@@ -188,12 +188,12 @@ def draw_filter(layout,context,settings):
                 # Fixed numeric identifiers keep every layer recognizable in a
                 # narrow panel. Names are shown in the selector and legend below.
                 row.prop(settings,key,index=index,text=f'{index+1:02d}',toggle=True)
-    header,body=layout.panel('ppf_collision_group_names',default_closed=True)
+    header,body=layout.panel('s1_collision_group_names',default_closed=True)
     header.label(text='碰撞组名称与编号')
     if body:
         body.prop(owner,'slot',text='要命名的组')
-        row=body.row(align=True);row.prop(owner,'label',text='名称');row.operator('ppf.collision_slot_rename',text='保存名称')
-        legend,legend_body=body.panel('ppf_collision_group_legend',default_closed=True)
+        row=body.row(align=True);row.prop(owner,'label',text='名称');row.operator('s1_ppf.collision_slot_rename',text='保存名称')
+        legend,legend_body=body.panel('s1_collision_group_legend',default_closed=True)
         legend.label(text='编号对应名称')
         if legend_body:
             for index in range(16):
@@ -203,10 +203,10 @@ def draw_filter(layout,context,settings):
     from ..ops.bone_proxy_editor import editor_active,editor_scope
     unified=bool(active_armature(context) and editor_active(context))
     if active_armature(context) and not unified:layout.prop(owner,'scope',text='复制范围')
-    row=layout.row();op=row.operator('ppf.collision_copy_actual',text='从活动目标复制当前设置')
+    row=layout.row();op=row.operator('s1_ppf.collision_copy_actual',text='从活动目标复制当前设置')
     op.scope=editor_scope(context) if unified else 'LEGACY'
     layout.label(text='双方允许 · 相邻另判',icon='INFO')
-    header,body=layout.panel('ppf_collision_rule_scope',default_closed=True)
+    header,body=layout.panel('s1_collision_rule_scope',default_closed=True)
     header.label(text='规则说明与重新计算')
     if body:
         body.label(text='16层过滤与邻骨排除仅作用于网格')
@@ -222,8 +222,12 @@ def draw_filter(layout,context,settings):
 CLASSES=(PPF_PG_CollisionLabel,PPF_PG_CollisionSimple,PPF_OT_CollisionSimpleApply,PPF_OT_CollisionSlotRename,PPF_OT_CollisionCopyActual)
 def register():
     for cls in CLASSES:_ppf_i18n.register_class(cls)
-    bpy.types.Scene.ppf_collision_simple=PointerProperty(type=PPF_PG_CollisionSimple)
+    bpy.types.Scene.s1_collision_simple=PointerProperty(type=PPF_PG_CollisionSimple)
 def unregister():
-    del bpy.types.Scene.ppf_collision_simple
-    for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)
+    del bpy.types.Scene.s1_collision_simple
+    for cls in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
     _enum_history.clear()

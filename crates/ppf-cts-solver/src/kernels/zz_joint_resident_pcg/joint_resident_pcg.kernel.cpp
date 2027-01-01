@@ -30,6 +30,18 @@
         *status = 2.0f;
         return;
     }
-    *beta = fmath::div(*rz_next, *rz_previous);
-    *rz_previous = *rz_next;
+    const float rz_n = *rz_next;
+    const float rz_p = *rz_previous;
+    if (fmath::isnan(rz_n) || fmath::isinf(rz_n) || rz_n <= 0.0f
+        || fmath::isnan(rz_p) || fmath::isinf(rz_p) || rz_p <= 0.0f) {
+        *status = 2.0f;
+        return;
+    }
+    const float next_beta = fmath::div(rz_n, rz_p);
+    if (fmath::isnan(next_beta) || fmath::isinf(next_beta)) {
+        *status = 2.0f;
+        return;
+    }
+    *beta = next_beta;
+    *rz_previous = rz_n;
 }

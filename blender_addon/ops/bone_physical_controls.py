@@ -10,12 +10,47 @@ from .restoring_curve_operators import read_state,write_state
 # from a property callback, panel draw, or the selection timer.
 _refresh_depth=0
 _refresh_key=None
+_refresh_fast_key=None
+_refresh_gate_key=None
 _AUTO_PREVIEW_LABEL='代理惯量预览'
 _AUTO_MASS_PENDING='等待有效代理惯量'
 
 
+def _invalidate_refresh():
+    global _refresh_key, _refresh_fast_key, _refresh_gate_key
+    _refresh_key = None
+    _refresh_fast_key = None
+    _refresh_gate_key = None
+
+
+def _refresh_structure_key(arm, bone):
+    """Cheap authoring structure cache key for the 2 Hz selection timer.
+
+    PMX connectivity queries parse the armature's stored joint JSON and scan
+    every bone; that work is static while the active bone and its authored
+    settings are unchanged. The timer compares this O(1) fingerprint first.
+    """
+    s = bone.s1_bone_physics
+    parent = bone.parent
+    ps = parent.s1_bone_physics if parent is not None else None
+    raw = arm.get('s1_mmd_joints_v1')
+    return (
+        arm.as_pointer(), bone.as_pointer(), s.bone_uuid, s.joint_uuid,
+        s.enabled, bool(s.proxy), s.proxy.as_pointer() if s.proxy else 0,
+        s.joint_mode, s.use_hierarchy_joint, s.joint_control_mode,
+        s.physical_model, s.pmx_parent_joint_enabled,
+        parent.name if parent is not None else None,
+        (ps.enabled, bool(ps.proxy), ps.proxy.as_pointer() if ps.proxy else 0,
+         ps.use_hierarchy_joint, ps.joint_control_mode, ps.physical_model,
+         ps.body_uuid, ps.pmx_parent_joint_enabled) if ps is not None else None,
+        len(raw) if isinstance(raw, str) else 0,
+        hash(raw) if isinstance(raw, str) else 0,
+        len(arm.data.bones),
+    )
+
+
 def _author_key(context,bone):
-    s=bone.ppf_bone_physics;author=context.scene.ppf_restoring_curves
+    s=bone.s1_bone_physics;author=context.scene.s1_restoring_curves
     return (context.scene.as_pointer(),bone.as_pointer(),s.bone_uuid,s.joint_uuid,
             author.mode,author.document_json,tuple(s.angular_stiffness),tuple(s.angular_damping),
             s.anchor_stiffness,s.angular_restoring_mode,s.mmd_auto_epoch,curves.mmd_automatic_angular_channels(s))
@@ -24,7 +59,7 @@ def _author_key(context,bone):
 def _mmd_auto_channels(context, bone, state):
     if state['mode']=='LEGACY' and state['document'] is not None:
         return ()
-    channels=curves.mmd_automatic_angular_channels(bone.ppf_bone_physics)
+    channels=curves.mmd_automatic_angular_channels(bone.s1_bone_physics)
     if not channels:
         return ()
     from ..models.bone_bindings import active_armature, has_physical_joint_parent
@@ -46,7 +81,7 @@ def _refresh(context,bone,metrics):
     _refresh_depth+=1
     try:
         owner,state=_initialize(context,bone)
-        s=bone.ppf_bone_physics; available=[]; labels=[]; custom=[]
+        s=bone.s1_bone_physics; available=[]; labels=[]; custom=[]
         auto_channels=_mmd_auto_channels(context, bone, state)
         for index,channel in enumerate(CHANNELS):
             saved=_channel_state(state,s.joint_uuid,channel);value=None
@@ -80,42 +115,142 @@ def _refresh(context,bone,metrics):
     finally:_refresh_depth-=1
 
 
+_LAST_ACTIVE_KEY = None
+
+
+def wake_refresh(delay=0.0):
+    """Arm the one-shot author-controls refresh; no timer exists at rest."""
+    from ..core import on_demand
+    on_demand.arm(refresh_active, delay)
+
+
+def note_active_bone(context, bone):
+    """Panel-draw nudge: selection changes redraw the panel, so arm one
+    refresh only when the drawn active bone actually changed."""
+    global _LAST_ACTIVE_KEY
+    key = bone.as_pointer() if bone is not None else 0
+    if key == _LAST_ACTIVE_KEY:
+        return
+    _LAST_ACTIVE_KEY = key
+    if bone is not None:
+        wake_refresh(0.0)
+
+
+def _depsgraph_changed(_scene, _depsgraph):
+    """Authoring edits re-arm a single deferred refresh (event, not polling)."""
+    from ..core.capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
+        return
+    try:
+        context = bpy.context
+        if context is None or context.mode not in {'OBJECT', 'POSE'}:
+            return
+        from ..models.bone_bindings import active_armature, active_bone
+        arm = active_armature(context)
+        bone = active_bone(context) if arm is not None else None
+        if arm is None or bone is None:
+            return
+        s = bone.s1_bone_physics
+        if not s.enabled or not s.proxy or s.joint_mode in {'HINGE', 'D6'}:
+            return
+        wake_refresh(0.1)
+    except (ValueError, RuntimeError, ReferenceError, AttributeError):
+        pass
+
+
+def register():
+    from ..core.handler_utils import register_handler
+    register_handler(bpy.app.handlers.depsgraph_update_post, _depsgraph_changed)
+
+
+def unregister():
+    from ..core.handler_utils import unregister_handler
+    from ..core import on_demand
+    global _LAST_ACTIVE_KEY
+    unregister_handler(bpy.app.handlers.depsgraph_update_post, _depsgraph_changed)
+    on_demand.disarm(refresh_active)
+    _LAST_ACTIVE_KEY = None
+
+
 def refresh_active():
-    """Refresh author controls when the selected joint or cached mass changes."""
-    global _refresh_key
+    """One-shot refresh of author controls when active joint or mass changes."""
+    from ..core import on_demand
+    with on_demand.ui_context():
+        return _refresh_active_body()
+
+
+def _refresh_active_body():
+    global _refresh_key,_refresh_fast_key,_refresh_gate_key
     from ..core import encode_progress
-    context = bpy.context
-    if encode_progress.is_active() or (context.screen is not None and context.screen.is_animation_playing):
+    from ..core.capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
         return .3
+    from ..core.bone_mass import _any_transform_active
+    context = bpy.context
+    if (encode_progress.is_active()
+            or (context.screen is not None and context.screen.is_animation_playing)
+            or _any_transform_active()):
+        return .3
+    # O(1) context gate: outside POSE/OBJECT there is no active joint to
+    # refresh; skip bone/status lookups and stop the timer.
+    if context.mode not in {'OBJECT', 'POSE'}:
+        _invalidate_refresh()
+        return None
     try:
         from ..models.bone_bindings import active_armature,active_bone
         from .bone_chain_presets import _joint_parent_status
-        arm=active_armature(context);bone=active_bone(context)
-        if arm is None or bone is None or context.mode not in {'OBJECT','POSE'}:
-            _refresh_key=None;return .3
-        s=bone.ppf_bone_physics
-        if not s.enabled or not s.proxy or s.joint_mode in {'HINGE','D6'} or not _joint_parent_status(bone, arm)[0]:
-            _refresh_key=None;return .3
         from ..core.bone_physical_units import display_build_key
         from ..models.bone_bindings import has_physical_joint_parent
+        arm=active_armature(context);bone=active_bone(context)
+        if arm is None or bone is None:
+            _invalidate_refresh();return None
+        s=bone.s1_bone_physics
+        if not s.enabled or not s.proxy or s.joint_mode in {'HINGE','D6'}:
+            _invalidate_refresh();return None
+        gate_key=_refresh_structure_key(arm,bone)
+        if _refresh_gate_key is not None and _refresh_gate_key[0]==gate_key:
+            parent_ok=_refresh_gate_key[1]
+        else:
+            parent_ok=bool(_joint_parent_status(bone, arm)[0])
+            _refresh_gate_key=(gate_key,parent_ok)
+        if not parent_ok:
+            _refresh_key=None;_refresh_fast_key=None;return None
         author_key=_author_key(context,bone)
-        if (_refresh_key is not None and _refresh_key[0] == author_key
-                and bone.ppf_bone_restoring_controls.physical_live
-                and angular_mass_pending(context,arm,bone)):
-            return .3
-        key=(author_key,display_build_key(context),has_physical_joint_parent(bone, arm=arm),angular_input_signature(context,arm,bone))
+        owner=bone.s1_bone_restoring_controls
+        if (_refresh_key is not None and _refresh_key[0]==author_key
+                and owner.physical_live):
+            if angular_mass_pending(context,arm,bone):
+                from ..core.bone_mass import ensure_active_mass
+                ensure_active_mass(context)
+                _refresh_fast_key=None
+                return .2
+            build_key=display_build_key(context)
+            angular_sig=angular_input_signature(context,arm,bone)
+            fast_key=(gate_key,build_key,angular_sig)
+            if _refresh_fast_key is not None and _refresh_fast_key==fast_key:
+                return None
+        else:
+            build_key=display_build_key(context)
+            angular_sig=angular_input_signature(context,arm,bone)
+            fast_key=(gate_key,build_key,angular_sig)
+        key=(author_key,build_key,has_physical_joint_parent(bone, arm=arm),angular_sig)
         if key!=_refresh_key:
-            owner=bone.ppf_bone_restoring_controls
             if (not owner.physical_live and owner.physical_draft_loaded
                     and owner.loaded_joint_uuid==s.joint_uuid and owner.loaded_bone_uuid==s.bone_uuid
                     and (any(owner.physical_force_replace)
                          or (owner.physical_loaded_values
                              and _values(owner)!=json.loads(owner.physical_loaded_values)))):
-                return .3
+                return None
             _refresh(context,bone,angular_metrics(context,arm,bone));_refresh_key=key
+            try:
+                from ..core.utils import redraw_all_areas
+                redraw_all_areas(context)
+            except Exception:
+                pass
+        _refresh_fast_key=fast_key
     except (ValueError,RuntimeError,ReferenceError,AttributeError,KeyError,TypeError):
-        _refresh_key=None
-    return .3
+        _invalidate_refresh()
+    return None
 
 
 def direct_commit(context,bone,channel,k,c,*,replace=False,component=None):
@@ -150,12 +285,12 @@ def _direct_commit_many(context,bone,edits,*,replace=False):
     for target_bone in bones:
         rows=_targets_for_bone(arm,target_bone)
         if not rows:skipped.append(target_bone.name);continue
-        settings=target_bone.ppf_bone_physics
+        settings=target_bone.s1_bone_physics
         if not settings.enabled or not settings.proxy or context.scene.objects.get(settings.proxy.name)!=settings.proxy:
             raise ValueError(target_bone.name+': 请先创建并启用物理代理')
         from ..models.bone_bindings import validate_proxy_owner
         validate_proxy_owner(arm,target_bone)
-        prefix=target_bone.path_from_id()+'.ppf_bone_restoring_controls.'
+        prefix=target_bone.path_from_id()+'.s1_bone_restoring_controls.'
         if any(p.startswith(prefix) for p in paths):raise ValueError(target_bone.name+': 恢复参数有动画，不能直接改写')
         matched=[t for t in rows if t['channel'] in converted]
         if not matched:
@@ -185,7 +320,7 @@ def _direct_commit_many(context,bone,edits,*,replace=False):
     if not targets:raise ValueError('当前范围无可写父关节')
     doc=curves.validate_author_map(dict(version=1,tables=tables,bindings=bindings,stitch_pairs=[]))
     author.apply_preset(state,presets.named_preset('物理刚度',doc),[dict(source=t,destination=t) for t in targets],targets,[])
-    owner=context.scene.ppf_restoring_curves
+    owner=context.scene.s1_restoring_curves
     raw=(owner.document_json,owner.mode,owner.requested_mode)
     try:write_state(context.scene,state)
     except Exception:
@@ -203,7 +338,7 @@ def field_changed(owner,context):
     try:
         from .bone_chain_presets import _active_physical_bone
         _arm,bone=_active_physical_bone(context)
-        if bone.ppf_bone_restoring_controls!=owner or owner.loaded_joint_uuid!=bone.ppf_bone_physics.joint_uuid:
+        if bone.s1_bone_restoring_controls!=owner or owner.loaded_joint_uuid!=bone.s1_bone_physics.joint_uuid:
             raise ValueError('活动关节已改变，未写入恢复力')
         changed=[i for i in range(4) if values[i]!=old[i]]
         snapshot=json.loads(owner.physical_channel_snapshot or '{}')
@@ -212,7 +347,7 @@ def field_changed(owner,context):
                 _channel_state(current,owner.loaded_joint_uuid,CHANNELS[i])!=snapshot.get(CHANNELS[i])
                 for i in changed):
             raise ValueError('作者通道已改变，已恢复当前值')
-        settings=bone.ppf_bone_physics
+        settings=bone.s1_bone_physics
         if current['mode']=='LEGACY' and snapshot.get('__legacy_values__')!=[list(settings.angular_stiffness),list(settings.angular_damping),settings.anchor_stiffness]:
             raise ValueError('旧线性作者参数已改变，请等待刷新')
         edits={}
@@ -230,7 +365,7 @@ def field_changed(owner,context):
         owner.physical_channel_snapshot=json.dumps(snapshot,sort_keys=True)
         owner.physical_loaded_values=json.dumps(values)
         owner.physical_status=f'已修改 {count} 个父关节'+('；跳过无父关节：'+', '.join(skipped) if skipped else '')
-        _refresh_key=None
+        _invalidate_refresh()
     except Exception as error:
         for i,(k,c) in enumerate(old):_set_value(owner,i,k,c)
         owner.physical_status='未写入：'+str(error)
@@ -263,7 +398,7 @@ def _last_build(context):
 
 
 def _initialize(context,bone):
-    owner=bone.ppf_bone_restoring_controls;settings=bone.ppf_bone_physics
+    owner=bone.s1_bone_restoring_controls;settings=bone.s1_bone_physics
     owner.physical_live=False
     state=read_state(context.scene)
     owner.loaded_bone_uuid=settings.bone_uuid;owner.loaded_joint_uuid=settings.joint_uuid
@@ -280,10 +415,10 @@ def _initialize(context,bone):
 def load(context,bone):
     # A failed provenance check must preserve existing unapplied author drafts.
     from .restoring_curve_operators import snapshot_rna,restore_rna
-    owner=bone.ppf_bone_restoring_controls;snapshot=snapshot_rna(owner)
+    owner=bone.s1_bone_restoring_controls;snapshot=snapshot_rna(owner)
     old_values=_values(owner)
     old_loaded=owner.physical_loaded_values
-    s=bone.ppf_bone_physics
+    s=bone.s1_bone_physics
     dirty=[]
     if owner.physical_draft_loaded and owner.loaded_bone_uuid==s.bone_uuid and owner.loaded_joint_uuid==s.joint_uuid:
         baseline=json.loads(old_loaded) if old_loaded else old_values
@@ -300,7 +435,7 @@ def load(context,bone):
 
 
 def _load(context,bone):
-    owner,state=_initialize(context,bone);s=bone.ppf_bone_physics
+    owner,state=_initialize(context,bone);s=bone.s1_bone_physics
     last=None;snapshot=None;source=None;sources={};preview_sources={};attempted=False;available=[];has_custom=False;used_build=False;pending_auto=False
     auto_channels=_mmd_auto_channels(context, bone, state)
     metrics=_preview_metrics(context,bone)
@@ -354,7 +489,7 @@ def _load(context,bone):
 
 
 def new_draft(context,bone,channel):
-    owner=bone.ppf_bone_restoring_controls;s=bone.ppf_bone_physics
+    owner=bone.s1_bone_restoring_controls;s=bone.s1_bone_physics
     valid=owner.physical_draft_loaded and owner.loaded_bone_uuid==s.bone_uuid and owner.loaded_joint_uuid==s.joint_uuid
     if not valid:owner,_state=_initialize(context,bone)
     owner.physical_live=False
@@ -377,7 +512,7 @@ def new_draft(context,bone,channel):
 
 
 def apply(context,bone):
-    owner=bone.ppf_bone_restoring_controls;s=bone.ppf_bone_physics
+    owner=bone.s1_bone_restoring_controls;s=bone.s1_bone_physics
     if not (owner.physical_draft_loaded and owner.loaded_bone_uuid==s.bone_uuid and owner.loaded_joint_uuid==s.joint_uuid):
         raise ValueError('先载入数值或为所选轴创建固定刚度草稿')
     values=_values(owner);loaded=json.loads(owner.physical_loaded_values)
@@ -455,7 +590,7 @@ def apply(context,bone):
     doc=curves.validate_author_map(dict(version=1,tables=tables,bindings=bindings,stitch_pairs=[]))
     preset=presets.named_preset('物理刚度',doc)
     author.apply_preset(state,preset,[dict(source=t,destination=t) for t in targets],targets,[])
-    author_owner=context.scene.ppf_restoring_curves
+    author_owner=context.scene.s1_restoring_curves
     raw=(author_owner.document_json,author_owner.mode,author_owner.requested_mode)
     try:write_state(context.scene,state)
     except Exception:
@@ -493,7 +628,7 @@ def custom_changed(owner,context):
     try:
         arm,bone=_active_physical_bone(context)
         state=read_state(context.scene)
-        actual=[bool((v:=_channel_state(state,bone.ppf_bone_physics.joint_uuid,ch)) and state['mode']!='LEGACY' and v['binding']['enabled'] and v['binding']['mode']=='ABSOLUTE_SI') for ch in CHANNELS[:3]]
+        actual=[bool((v:=_channel_state(state,bone.s1_bone_physics.joint_uuid,ch)) and state['mode']!='LEGACY' and v['binding']['enabled'] and v['binding']['mode']=='ABSOLUTE_SI') for ch in CHANNELS[:3]]
         changed=[i for i in range(3) if owner.physical_custom[i]!=actual[i]]
         if not changed:return
         if len(changed)!=1:raise ValueError('请一次切换一个恢复通道')
@@ -506,9 +641,9 @@ def custom_changed(owner,context):
             backups=[]
             for target_bone in scoped:
                 if not _targets_for_bone(arm,target_bone):continue
-                control=target_bone.ppf_bone_restoring_controls
+                control=target_bone.s1_bone_restoring_controls
                 backup=json.loads(control.physical_auto_backup or '{}')
-                backup[channel]=_channel_state(state,target_bone.ppf_bone_physics.joint_uuid,channel)
+                backup[channel]=_channel_state(state,target_bone.s1_bone_physics.joint_uuid,channel)
                 backups.append((control,json.dumps(backup)))
             k,c=_values(owner)[i] if owner.physical_available[i] else (0.,0.)
             direct_commit(context,bone,channel,k,c,replace=True)
@@ -531,7 +666,7 @@ def custom_changed(owner,context):
             for b in bones:
                 rows=[t for t in _targets_for_bone(arm,b) if t['channel']==channel]
                 if not rows:continue
-                control=b.ppf_bone_restoring_controls
+                control=b.s1_bone_restoring_controls
                 saved=json.loads(control.physical_auto_backup or '{}').get(channel)
                 if saved and saved['binding']['mode']=='AUTO_FREQUENCY':
                     table=copy.deepcopy(saved['table']);binding=copy.deepcopy(saved['binding'])
@@ -541,9 +676,9 @@ def custom_changed(owner,context):
                     from .bone_chain_presets import _linear_frequency_document
                     field='twist_strength' if i==0 else 'bend_strength'
                     strength=getattr(control,field)
-                    settings=b.ppf_bone_physics
+                    settings=b.s1_bone_physics
                     if (settings.joint_control_mode == 'NATIVE' and settings.proxy
-                            and not settings.proxy.get('ppf_mmd_source')
+                            and not settings.proxy.get('s1_mmd_source')
                             and not control.is_property_set(field)):
                         from .restoring_curves import NEW_NATIVE_ANGULAR_HZ
                         strength=(NEW_NATIVE_ANGULAR_HZ[channel]/10.)**2
@@ -552,7 +687,7 @@ def custom_changed(owner,context):
             doc=curves.validate_author_map(dict(version=1,tables=tables,bindings=bindings,stitch_pairs=[]))
             author.apply_preset(state,presets.named_preset('自动恢复力',doc),[dict(source=t,destination=t) for t in targets],targets,[])
             write_state(context.scene,state)
-        refresh(context,bone);_refresh_key=None
+        refresh(context,bone);_invalidate_refresh()
     except Exception as error:
         _refresh_depth+=1
         try:
@@ -568,7 +703,7 @@ def _format_auto_angular(value):
 
 def draw_inline(layout, context, bone, owner, physical_loaded, *, show_swing_mode=True):
     """Draw restoring parameters in their original locations."""
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     if show_swing_mode:
         layout.prop(settings, 'angular_restoring_mode', text='摆动恢复')
     cone = show_swing_mode and settings.angular_restoring_mode == 'CONE'

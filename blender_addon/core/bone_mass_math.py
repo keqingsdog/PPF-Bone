@@ -90,10 +90,12 @@ def resolve_mass(mode, density, target_mass_kg, volume_m3):
     raise ValueError('未知的质量输入模式')
 
 
-def _sub(a, b): return tuple(x-y for x, y in zip(a, b))
-def _add(a, b): return tuple(x+y for x, y in zip(a, b))
-def _mul(a, s): return tuple(x*s for x in a)
-def _dot(a, b): return sum(x*y for x, y in zip(a, b))
+# All operands below are validated 3D vectors. Avoid per-pair generator
+# allocation; retain Python sum's accumulation on all supported versions.
+def _sub(a, b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+def _add(a, b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+def _mul(a, s): return (a[0]*s, a[1]*s, a[2]*s)
+def _dot(a, b): return sum((a[0]*b[0], a[1]*b[1], a[2]*b[2]))
 def _cross(a, b): return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
 def _norm(a): return math.sqrt(_dot(a, a))
 
@@ -174,14 +176,19 @@ def _allowed_contact(point, shared, vertices, tol):
 def _candidate_pairs(boxes, axis, tol):
     active = []
     checks = 0
+    lower = [(lo[0]-tol, lo[1]-tol, lo[2]-tol) for lo, _ in boxes]
     for i in sorted(range(len(boxes)), key=lambda i: boxes[i][0][axis]):
-        low, high = boxes[i]
-        active = [j for j in active if boxes[j][1][axis] >= low[axis]-tol]
+        low, high = lower[i], boxes[i][1]
+        cutoff = low[axis]
+        active = [j for j in active if boxes[j][1][axis] >= cutoff]
         for j in active:
             checks += 1
             if checks > MAX_BROAD_PHASE_CHECKS:
                 raise ValueError('代理宽相交检查超过验证预算；请简化代理')
-            if all(boxes[j][1][k] >= low[k]-tol and high[k] >= boxes[j][0][k]-tol for k in range(3)):
+            other_low, other_high = lower[j], boxes[j][1]
+            if (other_high[0] >= low[0] and high[0] >= other_low[0]
+                    and other_high[1] >= low[1] and high[1] >= other_low[1]
+                    and other_high[2] >= low[2] and high[2] >= other_low[2]):
                 yield j, i
         active.append(i)
 

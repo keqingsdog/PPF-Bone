@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import time
 from typing import TYPE_CHECKING, Optional
+from pathlib import Path
 
 import numpy as np
 from tqdm.auto import tqdm
@@ -124,7 +125,7 @@ class SessionExport:
                 path = session.export.shell_command(session.session.param)
                 print(path)
         """
-        from . import _run_directory
+        from . import _run_directory, _solver_path
 
         from . import _r14_product_adapter as r14
         from ._build_contract_ import optional_contract_for
@@ -139,15 +140,34 @@ class SessionExport:
             param.clear("precond")
             param.set("precond", "block-jacobi")
         param.export(self._fixed_session.info.path)
+
+        def require_guidance(executable):
+            # The per-vertex payload is in kg in this mode. An older binary
+            # would silently interpret the same file as spring constants.
+            if any((Path(self._fixed_session.info.path) / "bin").glob("pin-loki-v1-*.bin")):
+                marker = Path(executable).with_name("ppf_static_loki_v1.supported")
+                if not marker.is_file() or marker.read_text(encoding="ascii").strip() != "1":
+                    raise ValueError("LOKI_STATIC: 面密度模式需要配套求解器，请重新传输并从头运行")
+
+        def require_escape(executable):
+            fixed = self._fixed_session.fixed_scene
+            if getattr(fixed, "_ppf_escape_enabled", False):
+                from ._ppf_escape_ import require_solver
+                require_solver(executable, finish_priority=getattr(fixed, "_ppf_escape_finish_priority", False))
+
         which = Utils.platform_which()
         if product is not None:
             # Preserve the original runtime probe/extension stamp gate.
             _run_directory(contract=contract)
+            require_guidance(contract.exe_path)
+            require_escape(contract.exe_path)
             command_path = r14.write_launcher(product, self._fixed_session.info.path,
                                               self._fixed_session.output.path,
                                               solver_mode=mode if os.name == "nt" else None)
         else:
             build_dir = _run_directory(contract=contract)
+            require_guidance(_solver_path(build_dir))
+            require_escape(_solver_path(build_dir))
             command_path = _rust.write_shell_command_script(
                 self._fixed_session.info.path,
                 self._fixed_session.output.path,
@@ -734,6 +754,15 @@ class SessionGet:
             "time": float(record["time"]),
             "objects": objects,
         }
+
+    def fluid_frame(self, n: Optional[int] = None) -> Optional[dict]:
+        """Get the air of every fluid sim at one output frame."""
+        from ._fluid_sim_ import read_session_frame
+
+        output = self._fixed_session.output.path
+        if n is None:
+            n = self.latest_frame()
+        return read_session_frame(self._fixed_session.info.path, output, int(n))
 
     def statistics_series(
         self, name: str, channel: str

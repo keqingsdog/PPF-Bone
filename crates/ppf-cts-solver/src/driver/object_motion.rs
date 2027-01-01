@@ -366,6 +366,10 @@ impl Motion {
         !self.tracks.is_empty()
     }
 
+    pub(super) fn tracked_bodies(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tracks.iter().map(|track| track.body)
+    }
+
     pub fn step_bound(&self, start_s: f64, end_s: f64) -> FatalResult<Option<f64>> {
         let mut bound = end_s;
         for track in &self.tracks {

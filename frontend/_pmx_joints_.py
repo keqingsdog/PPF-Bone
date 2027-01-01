@@ -15,8 +15,9 @@ FEATURE = 'pmx_joints_v1'
 FILE = 'bin/pmx_joints_v1.json'
 KIND = 'ppf.pmx_joints'
 DEFAULT_LIMIT_OMEGA_DT = 32.0
-FIELDS = {'joint_uuid', 'body_a_uuid', 'body_b_uuid', 'frame_a', 'frame_b',
-          'translation', 'rotation', 'linear_spring_N_per_m', 'angular_spring_Nm_per_rad'}
+REQUIRED_FIELDS = {'joint_uuid', 'body_a_uuid', 'body_b_uuid', 'frame_a', 'frame_b',
+                   'translation', 'rotation', 'linear_spring_N_per_m', 'angular_spring_Nm_per_rad'}
+OPTIONAL_FIELDS = {'linear_damping_Ns_per_m', 'angular_damping_Nms_per_rad'}
 
 
 def fail(detail):
@@ -54,7 +55,7 @@ def validate_author(rows, bindings):
     by_body = {row['body_uuid']: row for row in bindings}
     seen = set()
     for row in rows:
-        if not isinstance(row, dict) or set(row) != FIELDS:
+        if not isinstance(row, dict) or not (REQUIRED_FIELDS <= set(row) <= (REQUIRED_FIELDS | OPTIONAL_FIELDS)):
             fail('unexpected or missing joint fields')
         uid = canonical_uuid(row['joint_uuid'], 'PMX joint_uuid')
         if uid in seen:
@@ -76,6 +77,9 @@ def validate_author(rows, bindings):
         _axes(row['rotation'])
         for key in ('linear_spring_N_per_m', 'angular_spring_Nm_per_rad'):
             if not _vector(row[key], 3) or min(row[key]) < 0:
+                fail(f'{uid}: expected nonnegative {key} values')
+        for key in ('linear_damping_Ns_per_m', 'angular_damping_Nms_per_rad'):
+            if key in row and (not _vector(row[key], 3) or min(row[key]) < 0):
                 fail(f'{uid}: expected nonnegative {key} values')
     return by_body
 
@@ -121,6 +125,8 @@ def install(fixed, rows, bindings, receipt):
             proxy_local[:3, :3] = _rotation(_quat(frame['quaternion_wxyz'], 'PMX proxy-local rotation'))
             proxy_local[:3, 3] = frame['translation_m']
             joint[f'frame_{endpoint}'] = local_frame(frame_matrix(native[uid]), S @ proxy @ proxy_local)
+        for key in ('linear_damping_Ns_per_m', 'angular_damping_Nms_per_rad'):
+            joint.setdefault(key, [0.0, 0.0, 0.0])
     fixed._pmx_joints_payload = {'version': 1, 'kind': KIND, 'scene_uuid': fixed._scene_uuid, 'joints': joints}
     receipt['required_features'] = sorted(set(receipt.get('required_features', []) + [FEATURE]))
 

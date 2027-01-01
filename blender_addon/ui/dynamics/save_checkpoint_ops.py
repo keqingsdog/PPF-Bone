@@ -17,7 +17,7 @@ from ...core.utils import redraw_all_areas
 class SCENE_OT_AddSaveCheckpoint(Operator):
     """Add a save checkpoint at the current timeline frame"""
 
-    bl_idname = "scene.add_save_checkpoint"
+    bl_idname = "s1_scene.add_save_checkpoint"
     bl_label = "Add"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -51,7 +51,7 @@ class SCENE_OT_AddSaveCheckpoint(Operator):
 class SCENE_OT_RemoveSaveCheckpoint(Operator):
     """Remove the selected save checkpoint"""
 
-    bl_idname = "scene.remove_save_checkpoint"
+    bl_idname = "s1_scene.remove_save_checkpoint"
     bl_label = "Remove"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -81,4 +81,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

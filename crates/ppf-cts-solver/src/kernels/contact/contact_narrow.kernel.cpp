@@ -906,6 +906,114 @@ enum : unsigned { PE_CACHE_PAIR_WORDS = 8u, PE_CACHE_LIMIT_BITS = 5u };
 // element that touches this vertex disables friction because that element's own
 // contact already carries it. A vertex with no incident edge at all is a free
 // grain, which carries it alone.
+struct ContactPointPointPair {
+    float ghat;
+    float offset;
+    float radius_left;
+    float radius_right;
+    float friction_left;
+    float friction_right;
+    unsigned multiplicity;
+    bool include_friction;
+};
+
+[[seam::device_fn]] inline bool contact_point_point_classify(
+    const Vec3f *x, const Vec3u *face, const Vec2u *edge,
+    const VertexProp *vertex_prop, const unsigned *start_link_index,
+    const unsigned *start_link_offset, unsigned has_start_link,
+    const VertexParam *vertex_param,
+    const unsigned *vertex_edge_index, const unsigned *vertex_edge_offset,
+    unsigned has_vertex_edge,
+    const unsigned *vertex_face_index, const unsigned *vertex_face_offset,
+    unsigned has_vertex_face, unsigned vertex_index, unsigned other,
+    ContactPointPointPair &pair) {
+    if (!(other < vertex_index)) {
+        return false;
+    }
+    const VertexProp vprop_a = vertex_prop[vertex_index];
+    const VertexProp vprop_b = vertex_prop[other];
+    if (!contact_pair_admitted(pair_side_of_vertex(vprop_a, vertex_index),
+                               pair_side_of_vertex(vprop_b, other),
+                               start_link_index, start_link_offset,
+                               has_start_link, vertex_prop)) {
+        return false;
+    }
+    const Vec3f p = x[vertex_index];
+    const Vec3f q = x[other];
+    const Vec3f e = (p - q).cast<float>();
+    const VertexParam vparam_a =
+        vertex_param[vertex_prop[vertex_index].param_index];
+    const VertexParam vparam_b = vertex_param[vertex_prop[other].param_index];
+    const float offset = vparam_a.offset + vparam_b.offset;
+    const float ghat = 0.5f * (vparam_a.ghat + vparam_b.ghat);
+    const float reach = ghat + offset;
+    if (!(e.squaredNorm() < reach * reach)) {
+        return false;
+    }
+    unsigned multiplicity = 0u;
+    bool include_friction = true;
+    const bool has_edges =
+        has_vertex_edge != 0u &&
+        vertex_edge_offset[other + 1] > vertex_edge_offset[other];
+    if (has_edges) {
+        for (unsigned j = vertex_edge_offset[other];
+             j < vertex_edge_offset[other + 1]; ++j) {
+            const Vec2u g = edge[vertex_edge_index[j]];
+            if (g[0] == vertex_index || g[1] == vertex_index) {
+                ++multiplicity;
+                include_friction = false;
+                continue;
+            }
+            const Vec3f g0 = x[g[0]];
+            const Vec3f g1 = x[g[1]];
+            const Vec2f gc =
+                proximity::point_edge_distance_coeff<float, float>(
+                    p, g0, g1);
+            if (gc.maxCoeff() < 1.0f && gc.minCoeff() > 0.0f) {
+                continue;
+            }
+            ++multiplicity;
+        }
+        if (has_vertex_face != 0u &&
+            vertex_face_offset[other + 1] > vertex_face_offset[other]) {
+            for (unsigned j = vertex_face_offset[other];
+                 j < vertex_face_offset[other + 1]; ++j) {
+                const Vec3u g = face[vertex_face_index[j]];
+                if (g[0] == vertex_index || g[1] == vertex_index ||
+                    g[2] == vertex_index) {
+                    ++multiplicity;
+                    include_friction = false;
+                    continue;
+                }
+                const Vec3f g0 = x[g[0]];
+                const Vec3f g1 = x[g[1]];
+                const Vec3f g2 = x[g[2]];
+                const Vec3f gc =
+                    proximity::point_triangle_distance_coeff<float, float>(
+                        p, g0, g1, g2);
+                if (gc.maxCoeff() < 1.0f && gc.minCoeff() > 0.0f) {
+                    continue;
+                }
+                ++multiplicity;
+            }
+        }
+    } else {
+        multiplicity = 1u;
+    }
+    if (multiplicity == 0u) {
+        return false;
+    }
+    pair.ghat = ghat;
+    pair.offset = offset;
+    pair.radius_left = vparam_a.offset;
+    pair.radius_right = vparam_b.offset;
+    pair.friction_left = vparam_a.friction;
+    pair.friction_right = vparam_b.friction;
+    pair.multiplicity = multiplicity;
+    pair.include_friction = include_friction;
+    return true;
+}
+
 [[seam::device_fn]] inline bool contact_point_point_at(
     const Vec3f *x0, const Vec3f *x,
     const Vec3u *face, const Vec2u *edge,
@@ -974,84 +1082,20 @@ enum : unsigned { PE_CACHE_PAIR_WORDS = 8u, PE_CACHE_LIMIT_BITS = 5u };
     }
     const unsigned vertex_index = first_index;
     const unsigned other = second_index;
-    if (!(other < vertex_index)) {
+    ContactPointPointPair pair;
+    if (!contact_point_point_classify(x, face, edge, vertex_prop,
+            start_link_index, start_link_offset, has_start_link, vertex_param,
+            vertex_edge_index, vertex_edge_offset, has_vertex_edge,
+            vertex_face_index, vertex_face_offset, has_vertex_face,
+            vertex_index, other, pair)) {
         return false;
     }
-    const VertexProp vprop_a = vertex_prop[vertex_index];
-    const VertexProp vprop_b = vertex_prop[other];
-    if (!contact_pair_admitted(pair_side_of_vertex(vprop_a, vertex_index),
-                               pair_side_of_vertex(vprop_b, other),
-                               start_link_index, start_link_offset,
-                               has_start_link, vertex_prop)) {
-        return false;
-    }
-    const Vec3f p = x[vertex_index];
-    const Vec3f q = x[other];
-    const Vec3f e = (p - q).cast<float>();
-    const VertexParam vparam_a =
-        vertex_param[vertex_prop[vertex_index].param_index];
-    const VertexParam vparam_b = vertex_param[vertex_prop[other].param_index];
-    const float offset = vparam_a.offset + vparam_b.offset;
-    const float ghat = 0.5f * (vparam_a.ghat + vparam_b.ghat);
+    const float ghat = pair.ghat;
+    const float offset = pair.offset;
     const float friction = combine_friction_values(
-        vparam_a.friction, vparam_b.friction, friction_mode);
-    const float reach = ghat + offset;
-    if (!(e.squaredNorm() < reach * reach)) {
-        return false;
-    }
-    unsigned multiplicity = 0u;
-    bool include_friction = true;
-    const bool has_edges =
-        has_vertex_edge != 0u &&
-        vertex_edge_offset[other + 1] > vertex_edge_offset[other];
-    if (has_edges) {
-        for (unsigned j = vertex_edge_offset[other];
-             j < vertex_edge_offset[other + 1]; ++j) {
-            const Vec2u g = edge[vertex_edge_index[j]];
-            if (g[0] == vertex_index || g[1] == vertex_index) {
-                ++multiplicity;
-                include_friction = false;
-                continue;
-            }
-            const Vec3f g0 = x[g[0]];
-            const Vec3f g1 = x[g[1]];
-            const Vec2f gc =
-                proximity::point_edge_distance_coeff<float, float>(
-                    p, g0, g1);
-            if (gc.maxCoeff() < 1.0f && gc.minCoeff() > 0.0f) {
-                continue;
-            }
-            ++multiplicity;
-        }
-        if (has_vertex_face != 0u &&
-            vertex_face_offset[other + 1] > vertex_face_offset[other]) {
-            for (unsigned j = vertex_face_offset[other];
-                 j < vertex_face_offset[other + 1]; ++j) {
-                const Vec3u g = face[vertex_face_index[j]];
-                if (g[0] == vertex_index || g[1] == vertex_index ||
-                    g[2] == vertex_index) {
-                    ++multiplicity;
-                    include_friction = false;
-                    continue;
-                }
-                const Vec3f g0 = x[g[0]];
-                const Vec3f g1 = x[g[1]];
-                const Vec3f g2 = x[g[2]];
-                const Vec3f gc =
-                    proximity::point_triangle_distance_coeff<float, float>(
-                        p, g0, g1, g2);
-                if (gc.maxCoeff() < 1.0f && gc.minCoeff() > 0.0f) {
-                    continue;
-                }
-                ++multiplicity;
-            }
-        }
-    } else {
-        multiplicity = 1u;
-    }
-    if (multiplicity == 0u) {
-        return false;
-    }
+        pair.friction_left, pair.friction_right, friction_mode);
+    const unsigned multiplicity = pair.multiplicity;
+    const bool include_friction = pair.include_friction;
     unsigned index[4];
     index[0] = vertex_index;
     index[1] = other;
@@ -1062,9 +1106,7 @@ enum : unsigned { PE_CACHE_PAIR_WORDS = 8u, PE_CACHE_LIMIT_BITS = 5u };
     weight[1] = -1.0f;
     // THE ONLY PAIR TYPE A SAND GRAIN TAKES PART IN, because a grain is a
     // point. The slip substitution is gated on TWO things: at least one
-    // endpoint being a grain, and the friction being included. A pass that
-    // counted pairs before computing them would owe a third gate on being past
-    // that counting pass; this narrow phase walks once and has none.
+    // endpoint being a grain, and the friction being included.
     const bool grain_left = grain_inv_inertia[vertex_index] > 0.0f;
     const bool grain_right = grain_inv_inertia[other] > 0.0f;
     const bool has_grain = (grain_left || grain_right) && include_friction;
@@ -1074,8 +1116,8 @@ enum : unsigned { PE_CACHE_PAIR_WORDS = 8u, PE_CACHE_LIMIT_BITS = 5u };
     // has, and subscripting it by a vertex id reads past its end on any scene
     // with more vertices than distinct materials. The two records were already
     // resolved through `param_index` above, so the radius is read off those.
-    const float radius_left = vparam_a.offset;
-    const float radius_right = vparam_b.offset;
+    const float radius_left = pair.radius_left;
+    const float radius_right = pair.radius_right;
     Vec3f spin_displacement = Vec3f::Zero();
     if (has_grain) {
         // The normal is formed the way the pair function forms it, from the

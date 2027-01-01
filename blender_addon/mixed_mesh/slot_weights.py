@@ -75,7 +75,7 @@ def restore(slot, rows):
 
 
 class PPFMIX_OT_slot_weight(bpy.types.Operator):
-    bl_idname = "ppf_mix.slot_weight"
+    bl_idname = "s1_mix.slot_weight"
     bl_label = "编辑本槽材质权重"
     bl_description = "为当前物理槽添加、移除参数映射，或添加、移除 Shell 权重采样"
     bl_options = {"REGISTER", "UNDO"}
@@ -93,7 +93,7 @@ class PPFMIX_OT_slot_weight(bpy.types.Operator):
 
     def execute(self, context):
         from .slot_data import active, parameter_owner
-        cfg = context.active_object.ppfmix_settings
+        cfg = context.active_object.s1mix_settings
         slot = active(cfg)
         if not slot or slot.uid != self.uid or slot.kind not in _TYPES:
             self.report({"ERROR"}, "请先选中原网格对应的 Shell 或 Solid 槽")
@@ -110,7 +110,7 @@ class PPFMIX_OT_slot_weight(bpy.types.Operator):
             row.parameter = key
             if key == "young-mod":
                 owner = parameter_owner(cfg, slot)
-                row.target_value = owner.ppfmix_young if row.solid else owner.ppfmix_shell_young
+                row.target_value = owner.s1mix_young if row.solid else owner.s1mix_shell_young
             vg = context.active_object.vertex_groups.active
             if vg is not None:
                 row.source_name = vg.name
@@ -148,7 +148,7 @@ def draw(body, slot):
     obj = slot.id_data
 
     def button(row, action, icon, i=-1, j=-1, text=""):
-        op = row.operator("ppf_mix.slot_weight", text=text, icon=icon)
+        op = row.operator("s1_mix.slot_weight", text=text, icon=icon)
         op.uid, op.action, op.index, op.sample = slot.uid, action, i, j
 
     def source(row, item):
@@ -261,7 +261,7 @@ def encode(context, obj, features, fps, start_frame, *, uv_only=False):
     used = {kind: set(features[kind.lower() + "_ids"]) for kind in _TYPES}
     payload = {}
     cache = {}
-    for slot in obj.ppfmix_settings.material_slots:
+    for slot in obj.s1mix_settings.material_slots:
         if slot.kind not in _TYPES or slot.uid not in used[slot.kind]:
             continue
         rows = {}

@@ -12,10 +12,11 @@ from bpy.app.handlers import persistent
 from ..models.groups import _ADDON_NAMESPACE, get_addon_data
 from .utils import resolve_local_path
 
-_MARKER = '_ppf_user_defaults_v1'
+_MARKER = '_s1_user_defaults_v1'
 _FIELDS = {'win32': ('WIN_NATIVE', 'win_native_path'),
            'darwin': ('MAC_NATIVE', 'mac_native_path')}
 _seen_scenes = set()
+_scene_ptrs = ()
 _normalizing = False
 _initial_scan = True
 
@@ -81,6 +82,10 @@ def initialize_scene(scene, legacy_loaded=False):
     if not initialized:
         if legacy_loaded and not has_current and not has_legacy:
             state.use_scene_fps = False
+        if not legacy_loaded and not state.is_property_set('mmd_mode_enabled'):
+            prefs = _preferences()
+            if prefs is not None and bool(getattr(prefs, 'default_mmd_mode', False)):
+                state.mmd_mode_enabled = True
         state[_MARKER] = True
     initialize_native_default(scene)
 
@@ -103,9 +108,23 @@ def preference_changed(prefs, context):
 
 
 @persistent
-def _defaults_load_post(_unused):
+def _defaults_load_post(*_args):
     _seen_scenes.clear()
     _initialize_new_scenes(legacy_loaded=bool(bpy.data.filepath))
+    _rearm_timer()
+
+
+@persistent
+def _defaults_depsgraph_watch(_scene, _depsgraph):
+    """Only a new scene list (File > New Scene, append) needs initialization."""
+    global _scene_ptrs
+    try:
+        current = tuple(scene.as_pointer() for scene in bpy.data.scenes)
+    except (ReferenceError, RuntimeError):
+        return
+    if current != _scene_ptrs:
+        _scene_ptrs = current
+        _rearm_timer()
 
 
 def _initialize_new_scenes(legacy_loaded=False):
@@ -119,31 +138,43 @@ def _initialize_new_scenes(legacy_loaded=False):
     _seen_scenes.intersection_update(present)
 
 
+def _rearm_timer():
+    """Schedule one deferred initialization pass (one-shot, self-terminating)."""
+    from . import on_demand
+    on_demand.arm(_defaults_tick, 0.0)
+
+
 def _defaults_tick():
-    global _initial_scan
+    """One-shot deferred initialization; never reschedules itself."""
+    global _initial_scan, _scene_ptrs
+    try:
+        _scene_ptrs = tuple(scene.as_pointer() for scene in bpy.data.scenes)
+    except (ReferenceError, RuntimeError):
+        _scene_ptrs = ()
     _initialize_new_scenes(legacy_loaded=_initial_scan and bool(bpy.data.filepath))
     _initial_scan = False
-    return 1.0
+    return None
 
 
 def register():
-    global _initial_scan
+    global _initial_scan, _scene_ptrs
+    from .handler_utils import register_handler
+    from . import on_demand
     _initial_scan = True
     _seen_scenes.clear()
-    for old in list(bpy.app.handlers.load_post):
-        if getattr(old, '__name__', '') == '_defaults_load_post':
-            bpy.app.handlers.load_post.remove(old)
-    bpy.app.handlers.load_post.append(_defaults_load_post)
-    # Add-on registration runs under _RestrictData; defer scene access.
-    if not bpy.app.timers.is_registered(_defaults_tick):
-        bpy.app.timers.register(_defaults_tick, first_interval=0.0, persistent=True)
+    _scene_ptrs = ()
+    register_handler(bpy.app.handlers.load_post, _defaults_load_post)
+    register_handler(bpy.app.handlers.depsgraph_update_post, _defaults_depsgraph_watch)
+    # Add-on registration runs under _RestrictData; defer scene access once.
+    on_demand.arm(_defaults_tick, 0.0)
 
 
 def unregister():
-    if bpy.app.timers.is_registered(_defaults_tick):
-        bpy.app.timers.unregister(_defaults_tick)
-    for old in list(bpy.app.handlers.load_post):
-        if getattr(old, '__name__', '') == '_defaults_load_post':
-            bpy.app.handlers.load_post.remove(old)
+    from .handler_utils import unregister_handler
+    from . import on_demand
+    on_demand.disarm(_defaults_tick)
+    unregister_handler(bpy.app.handlers.load_post, _defaults_load_post)
+    unregister_handler(bpy.app.handlers.depsgraph_update_post, _defaults_depsgraph_watch)
     _seen_scenes.clear()
+    _scene_ptrs = ()
 

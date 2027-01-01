@@ -43,7 +43,7 @@ from ...core.pc2 import (
     read_pc2_n_verts,
     strip_modifiers_above_cache,
 )
-from ...core.utils import get_id_fcurves, redraw_all_areas, set_linear_interpolation
+from ...core.utils import get_id_fcurves, redraw_all_areas, redraw_progress_ui, set_linear_interpolation
 from ...models.collection_utils import safe_update_index
 from ..state import iterate_active_object_groups
 from .utils import cleanup_group_references_for_object, get_group_from_index, reset_object_display
@@ -141,6 +141,61 @@ def bake_progress_snapshot() -> tuple[int, int, str, int]:
 def _is_bakeable(obj) -> bool:
     """True when *obj* has PC2 simulation animation that can be baked."""
     return obj is not None and obj.type in ("MESH", "CURVE") and has_mesh_cache(obj)
+
+
+def _hair_curves_left_on_cache(context, group_index: int | None = None) -> list:
+    """Names of the Hair Curves objects in scope that carry a solve.
+
+    A bake turns a solve into keyframes Blender plays without the add-on: shape
+    keys on a mesh, control-point keys on a curve. Hair Curves points take
+    neither, so a bake has nothing to turn their solve into, and they stay on
+    the solver cache. The operators name them rather than pass over them.
+
+    The scope is the one ``_build_queue`` takes: the selected object of one
+    group, or every object of every active group.
+    """
+    from ...core.uuid_registry import resolve_assigned
+
+    def carries_solve(assigned):
+        obj = resolve_assigned(assigned)
+        return obj is not None and obj.type == "CURVES" and has_mesh_cache(obj)
+
+    if group_index is not None:
+        group = get_group_from_index(context.scene, group_index)
+        if group is None:
+            return []
+        idx = group.assigned_objects_index
+        if not (0 <= idx < len(group.assigned_objects)):
+            return []
+        assigned = group.assigned_objects[idx]
+        return [assigned.name] if carries_solve(assigned) else []
+    return [
+        assigned.name
+        for group in iterate_active_object_groups(context.scene)
+        for assigned in group.assigned_objects
+        if carries_solve(assigned)
+    ]
+
+
+def _report_hair_curves_left_on_cache(operator, names) -> None:
+    """Tell the artist which Hair Curves objects a bake of everything left."""
+    if not names:
+        return
+    operator.report(
+        {"WARNING"},
+        iface_(
+            "{count} Hair Curves object(s) were not baked and keep their "
+            "solver cache: {names}"
+        ).format(count=len(names), names=", ".join(names)),
+    )
+
+
+def _hair_curves_cannot_bake(name) -> str:
+    """The refusal for a bake asked of one Hair Curves object by name."""
+    return iface_(
+        "'{name}' is a Hair Curves object and cannot be baked: Blender keeps "
+        "no keyframes for hair points. Its animation stays on the solver cache."
+    ).format(name=name)
 
 
 def _has_animated_objects(context) -> bool:
@@ -584,7 +639,7 @@ def _check_mesh_shape_keys(queue: list) -> list[str]:
 def _single_channel_muted(curve):
     """A layered Action group's mute flag does not prove evaluation is muted."""
     return (curve.mute or (curve.group is not None and curve.group.mute
-                           and not getattr(curve.id_data, "is_action_layered", False)))
+                           and not getattr(curve.id_data, "is_action_layered", bool(getattr(curve.id_data, "layers", ())))))
 
 
 def _single_animation_channels(id_block):
@@ -1280,7 +1335,7 @@ def _finalize_job_steps(context):
             suspend_object(obj)
             # Retain the exact input cache/modifiers for explicit recovery.
             # Disable their display after sampling; never unlink Undo inputs.
-            for name in upstream + ["ContactSolverCache"]:
+            for name in upstream + ["SHOWER1ContactSolverCache"]:
                 modifier=obj.modifiers.get(name)
                 if modifier is not None:
                     modifier.show_viewport=False;modifier.show_render=False
@@ -2189,7 +2244,7 @@ class _ModalBakeBase:
                 self._bake_steps = self._prepare_job(context)
             try:
                 next(self._bake_steps)
-                redraw_all_areas(context)
+                redraw_progress_ui(context)
                 return {"RUNNING_MODAL"}
             except StopIteration as completed:
                 result = completed.value
@@ -2210,7 +2265,7 @@ class _ModalBakeBase:
                     _bake_job["status"] = next(self._bake_steps)
                     if time.perf_counter() >= deadline:
                         break
-                redraw_all_areas(context)
+                redraw_progress_ui(context)
                 return {"RUNNING_MODAL"}
             except StopIteration:
                 self._bake_steps = None
@@ -2223,12 +2278,12 @@ class _ModalBakeBase:
             self.report({"INFO"}, iface_("Animation bake complete"))
             return {"FINISHED"}
         try:
-            more = _tick_job(budget_ms=20)
+            more = _tick_job(budget_ms=40)
         except Exception as exc:
             _abort_job();self._teardown(context);self.report({"ERROR"}, str(exc));return {"CANCELLED"}
         if not more and not _bake_job["aborted"]:
             _bake_job.update(phase="finalizing", status=iface_("Finalizing baked animation..."))
-        redraw_all_areas(context)
+        redraw_progress_ui(context)
         return {"RUNNING_MODAL"}
 
     def cancel(self, context):
@@ -2275,7 +2330,7 @@ class _ModalBakeBase:
 class OBJECT_OT_BakeAnimation(_ModalBakeBase, Operator):
     """Bake animation for the selected object and remove it from the group"""
 
-    bl_idname = "object.bake_animation"
+    bl_idname = "s1_object.bake_animation"
     bl_label = "Bake Animation"
     bl_options = {"UNDO"}
 
@@ -2346,7 +2401,7 @@ class OBJECT_OT_BakeAnimation(_ModalBakeBase, Operator):
 class OBJECT_OT_BakeSingleFrame(Operator):
     """Bake current frame as Frame 1 and remove object from the group"""
 
-    bl_idname = "object.bake_single_frame"
+    bl_idname = "s1_object.bake_single_frame"
     bl_label = "Bake Single Frame"
     bl_options = {"UNDO"}
 
@@ -2399,6 +2454,9 @@ class OBJECT_OT_BakeSingleFrame(Operator):
         from ...core.uuid_registry import resolve_assigned
         obj = resolve_assigned(assigned)
         obj_name = assigned.name
+        if obj is not None and obj.type == "CURVES":
+            self.report({"ERROR"}, _hair_curves_cannot_bake(obj_name))
+            return {"CANCELLED"}
         if not obj or obj.type not in ("MESH", "CURVE"):
             self.report({"ERROR"}, iface_("Object '{name}' not found").format(name=obj_name))
             return {"CANCELLED"}
@@ -2420,7 +2478,7 @@ class OBJECT_OT_BakeSingleFrame(Operator):
                 self.report({"ERROR"}, "请先恢复或结束已有单帧恢复记录。")
                 return {"CANCELLED"}
             try:
-                scene["ppf_single_bake_session_stale"] = True
+                scene["s1_single_bake_session_stale"] = True
                 cleanup_mesh_cache(obj, keep_baked_pose=True)
                 scene.frame_set(_resolve_bake_start_frame())
                 _apply_curve_pose(obj.data, captured_pose)
@@ -2445,7 +2503,7 @@ class OBJECT_OT_BakeSingleFrame(Operator):
             if 'tx' in locals(): single_bake_restore.discard_uncommitted(tx)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        scene["ppf_single_bake_session_stale"] = True
+        scene["s1_single_bake_session_stale"] = True
 
         apply_object_overlays()
         self.report({"INFO"}, iface_("Baked frame {frame} as Frame 1 for '{name}'").format(frame=scene.frame_current, name=obj_name))
@@ -2460,7 +2518,7 @@ class OBJECT_OT_BakeSingleFrame(Operator):
 class SOLVER_OT_BakeAllAnimation(_ModalBakeBase, Operator):
     """Bake animation for all objects and remove them from their groups"""
 
-    bl_idname = "solver.bake_all_animation"
+    bl_idname = "s1_solver.bake_all_animation"
     bl_label = "Bake Animation"
     bl_options = {"UNDO"}
     bake_soft_static: _ppf_props.BoolProperty(name="Bake soft STATIC meshes", default=False, options={'SKIP_SAVE'})  # pyright: ignore
@@ -2539,7 +2597,7 @@ def _single_all_with_curves_legacy(op, context, captured):
             raise
     except (ValueError,RuntimeError,AttributeError) as exc:
         op.report({"ERROR"},str(exc));return {"CANCELLED"}
-    if bone_entry is not None or captured:scene['ppf_single_bake_session_stale']=True
+    if bone_entry is not None or captured:scene['s1_single_bake_session_stale']=True
     try:
         scene.frame_set(_resolve_bake_start_frame());count=0
         for group in iterate_active_object_groups(scene):
@@ -2567,7 +2625,7 @@ def _single_all_with_curves_legacy(op, context, captured):
 class SOLVER_OT_BakeAllSingleFrame(Operator):
     """Bake meshes to first frame; bone poses key on the current frame, preserving parent animation"""
 
-    bl_idname = "solver.bake_all_single_frame"
+    bl_idname = "s1_solver.bake_all_single_frame"
     bl_label = "Bake Single Frame"
     bl_options = {"UNDO"}
 
@@ -2658,7 +2716,7 @@ class SOLVER_OT_BakeAllSingleFrame(Operator):
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         if bone_entry is not None or captured:
-            scene["ppf_single_bake_session_stale"] = True
+            scene["s1_single_bake_session_stale"] = True
         # Every ordinary pose was validated and frozen before bone baking.
 
         # Keep group membership and source caches intact; the reversible
@@ -2681,7 +2739,7 @@ class SOLVER_OT_BakeAllSingleFrame(Operator):
 class SOLVER_OT_BakeAbort(Operator):
     """Abort the running bake and revert any partially-inserted keyframes"""
 
-    bl_idname = "solver.bake_abort"
+    bl_idname = "s1_solver.bake_abort"
     bl_label = "Abort"
     bl_options = {"INTERNAL"}
 
@@ -2706,18 +2764,20 @@ classes = (
 
 
 def register():
+    from ...core.handler_utils import register_handler
     for cls in classes:
         _ppf_i18n.register_class(cls)
     for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.load_pre):
-        if cancel_bake_before_file_change not in handlers:
-            handlers.append(cancel_bake_before_file_change)
+        register_handler(handlers, cancel_bake_before_file_change)
 
 
 def unregister():
+    from ...core.handler_utils import unregister_handler
     cancel_bake_before_file_change()
     for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.load_pre):
-        for handler in list(handlers):
-            if getattr(handler, "__name__", "") == "cancel_bake_before_file_change":
-                handlers.remove(handler)
+        unregister_handler(handlers, cancel_bake_before_file_change)
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

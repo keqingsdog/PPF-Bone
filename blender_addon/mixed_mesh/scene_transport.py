@@ -25,7 +25,7 @@ def can_share_motion(context):
 
 def _motion(context, obj, features, start, count, captured=None, *, motion_jobs=None):
     """Schedule only uncaptured tracks; direct callers consume the same sampler."""
-    cfg = obj.ppfmix_settings
+    cfg = obj.s1mix_settings
     nodes = {"owner": obj}
     # Frame offsets only, matching the normal Scene contract: the frame
     # rate and time scale come from Param, even for Update Params.
@@ -36,7 +36,7 @@ def _motion(context, obj, features, start, count, captured=None, *, motion_jobs=
         capture["group_4"] = np.union1d(capture["group_4"], captured)
     for i, (name, key) in enumerate(zip(drivers.NAMES, drivers.SLOTS)):
         ids = drivers._group(obj, name)
-        driver = getattr(cfg, "ppfmix_drive_" + key, None)
+        driver = getattr(cfg, "s1mix_drive_" + key, None)
         if driver is None and not len(ids):
             continue
         if not len(ids) or not driver or driver.type != "EMPTY" or driver.name not in context.view_layer.objects:
@@ -163,24 +163,67 @@ def _pins(group, obj, uid, features, *, weighted_out=None):
 def _open_slots(obj, features):
     # Only explicit, assigned Solid slots may opt into generated volume bases.
     used = set(features["solid_ids"])
-    return sorted(int(s.uid) for s in obj.ppfmix_settings.material_slots
+    return sorted(int(s.uid) for s in obj.s1mix_settings.material_slots
                   if s.kind == "SOLID" and s.solid_open_base and s.uid in used)
+
+
+def _shell_open_slots(obj, features):
+    # Stable authoring preferences only for edge-connected components with
+    # actual boundary edges; closed shells keep the previous Scene/Param wire.
+    # Pressure is deliberately absent from this topology test: the worker
+    # generates no lid until positive pressure, and a normal parameter Build
+    # may then reuse the same transferred rim. No triangulation here.
+    ids = np.asarray(features["shell_ids"])
+    used = set(ids)
+    selected = {int(s.uid) for s in obj.s1mix_settings.material_slots
+                if s.kind == "SHELL" and s.shell_open_base and s.uid in used}
+    faces = np.asarray(features["shell_faces"], dtype=np.int64).reshape(-1,3)
+    if not selected or not len(faces):
+        return []
+    edges = np.sort(np.concatenate([faces[:,[0,1]], faces[:,[1,2]], faces[:,[2,0]]]), axis=1)
+    _, inverse, count = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
+    if not np.any(count == 1):
+        return []
+    faces_by_edge = np.tile(np.arange(len(faces)), 3)[np.argsort(inverse, kind="stable")]
+    parent = list(range(len(faces)))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    boundary_rows = []
+    start = 0
+    for n in count:
+        n = int(n)
+        first = int(faces_by_edge[start])
+        if n == 1:
+            boundary_rows.append(first)
+        else:
+            for k in faces_by_edge[start+1:start+n]:
+                a,b = find(first),find(int(k))
+                if a != b:
+                    parent[b] = a
+        start += n
+    open_roots = {find(i) for i in boundary_rows}
+    open_slots = {int(ids[i]) for i in range(len(faces)) if find(i) in open_roots}
+    return sorted(selected & open_slots)
 
 
 def _domain_settings(obj, slots):
     # Geometry is versioned in both Scene and Param. An old receiver rejects
     # extra envelope keys, rather than accepting only a legacy planar lid.
     return {str(s.uid): {"mode": s.solid_base_mode, "depth": float(s.solid_base_depth)}
-            for s in obj.ppfmix_settings.material_slots if s.uid in slots}
+            for s in obj.s1mix_settings.material_slots if s.uid in slots}
 
 
 def _rigid_open_base(obj, features):
     return len(features["rigid_faces"]) > 0 and any(
-        s.rigid_open_base for s in obj.ppfmix_settings.material_slots if s.kind == "RIGID")
+        s.rigid_open_base for s in obj.s1mix_settings.material_slots if s.kind == "RIGID")
 
 
 def encode_object(context, obj, group, uid, matrix, start, count, *, motion_jobs=None):
-    if not uid or getattr(obj, "ppfmix_source", None):
+    if not uid or getattr(obj, "s1mix_source", None):
         raise ValueError(f"{obj.name}: 随心配需传输带 UUID 的原网格，不是派生解算表面")
     # Features and topology must come from the same live BMesh copy.
     # Drop Blender's temporary mesh before any animation/depsgraph callbacks.
@@ -197,6 +240,9 @@ def encode_object(context, obj, group, uid, matrix, start, count, *, motion_jobs
         desc["solid_domain_v2"] = _domain_settings(obj, open_slots)
     if _rigid_open_base(obj, features):
         desc["rigid_open_base_v1"] = 1
+    shell_open_slots = _shell_open_slots(obj, features)
+    if shell_open_slots:
+        desc["shell_open_base_v1"] = shell_open_slots
     weighted_ids = []
     pins = _pins(group, obj, uid, features, weighted_out=weighted_ids)
     # Geometry (including slot assignment) and motion require Transfer. Slot
@@ -293,12 +339,17 @@ def encode_materials(groups, world_scaling=1., *, context=None, fps=None, start_
                 if "material_slots_v2" not in rows:
                     rows = {"material_slots_v2": rows}
                 rows["rigid_open_base_v1"] = 1
+            shell_open_slots = _shell_open_slots(obj, features)
+            if shell_open_slots:
+                if "material_slots_v2" not in rows:
+                    rows = {"material_slots_v2": rows}
+                rows["shell_open_base_v1"] = shell_open_slots
             if weighted:
                 if "material_slots_v2" not in rows:
                     rows = {"material_slots_v2": rows}
                 # Old receivers reject this wrapped record, not silently hard-pin.
                 rows["participation_pin_v1"] = 1
-            if any(m.enabled for s in obj.ppfmix_settings.material_slots for m in s.material_maps):
+            if any(m.enabled for s in obj.s1mix_settings.material_slots for m in s.material_maps):
                 if context is None or fps is None or start_frame is None:
                     raise ValueError("物理槽权重需要场景起始帧与解算帧率")
                 from . import slot_weights

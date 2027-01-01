@@ -59,6 +59,12 @@ def _advisory_only(path):
 
 def _rename_noreplace(source, target):
     """Fail rather than overwrite a destination created by another writer."""
+    try:
+        from .pc2 import close_live_pc2_writer
+        close_live_pc2_writer(source)
+        close_live_pc2_writer(target)
+    except Exception:
+        pass
     if os.name == 'nt':
         os.rename(source, target)  # Windows rename refuses an existing target.
         return
@@ -152,6 +158,11 @@ def discard_cache_copy(entry):
     path, identity = entry
     try:
         if _cache_copy_identity(path) == identity:
+            try:
+                from .pc2 import close_live_pc2_writer
+                close_live_pc2_writer(path)
+            except Exception:
+                pass
             os.unlink(path)
     except FileNotFoundError:
         pass

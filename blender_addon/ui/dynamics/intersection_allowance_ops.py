@@ -47,7 +47,7 @@ def _resolve(self, context):
 class OBJECT_OT_AddIntersectionAllowanceObjects(Operator):
     """Narrow this allowance to the selected objects"""
 
-    bl_idname = "object.add_intersection_allowance_objects"
+    bl_idname = "s1_object.add_intersection_allowance_objects"
     bl_label = "Add Selected Objects"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -109,7 +109,7 @@ class OBJECT_OT_AddIntersectionAllowanceObjects(Operator):
 class OBJECT_OT_RemoveIntersectionAllowanceObject(Operator):
     """Remove the selected object from this allowance"""
 
-    bl_idname = "object.remove_intersection_allowance_object"
+    bl_idname = "s1_object.remove_intersection_allowance_object"
     bl_label = "Remove"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -138,7 +138,7 @@ class OBJECT_OT_RemoveIntersectionAllowanceObject(Operator):
 class OBJECT_OT_ClearIntersectionAllowanceObjects(Operator):
     """Remove every object from this allowance"""
 
-    bl_idname = "object.clear_intersection_allowance_objects"
+    bl_idname = "s1_object.clear_intersection_allowance_objects"
     bl_label = "Remove All"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -173,4 +173,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

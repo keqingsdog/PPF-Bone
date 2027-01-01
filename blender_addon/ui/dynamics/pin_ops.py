@@ -54,7 +54,7 @@ def pin_already_exists(group, obj_uuid: str, vg_name: str) -> bool:
 class OBJECT_OT_CreatePinVertexGroup(Operator):
     """Create a vertex group from selected vertices and add it to the pin list"""
 
-    bl_idname = "object.create_pin_vertex_group"
+    bl_idname = "s1_object.create_pin_vertex_group"
     bl_label = "Create"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -91,6 +91,13 @@ class OBJECT_OT_CreatePinVertexGroup(Operator):
                         has_selected = True
                         break
             if not has_selected:
+                return False
+        elif context.mode == "EDIT_CURVES":
+            obj = context.edit_object
+            if obj is None or obj.type != "CURVES":
+                return False
+            from ...core.hair_curves import selected_point_mask
+            if not selected_point_mask(obj).any():
                 return False
         else:
             return False
@@ -171,6 +178,16 @@ class OBJECT_OT_CreatePinVertexGroup(Operator):
                         if p.select:
                             selected.append(idx)
                         idx += 1
+        elif obj.type == "CURVES":
+            from ...core.hair_curves import (
+                selected_point_mask,
+                selected_point_weights,
+            )
+            hair_mask = selected_point_mask(obj)
+            # A selection painted in Sculpt Mode is a weight per point, which
+            # the pin keeps: partly selected points become partly held ones.
+            hair_weights = selected_point_weights(obj)
+            selected = [int(i) for i in hair_mask.nonzero()[0]]
         else:
             selected = []
 
@@ -198,6 +215,21 @@ class OBJECT_OT_CreatePinVertexGroup(Operator):
             # Store as custom property for curves (no native vertex group support)
             key = f"_pin_{name}"
             obj[key] = json.dumps(selected)
+        elif obj.type == "CURVES":
+            # A Hair Curves pin is a point attribute, which Blender carries
+            # through edits to the groom the way it carries a vertex group
+            # through edits to a mesh: a boolean one for a plain selection,
+            # a float one for a selection that carries weights.
+            from ...core.hair_curves import store_pin, store_pin_weights
+            try:
+                if hair_weights is not None:
+                    store_pin_weights(obj, name, hair_weights)
+                else:
+                    store_pin(obj, name, hair_mask)
+            except ValueError as e:
+                bpy.ops.object.mode_set(mode="EDIT")
+                self.report({"ERROR"}, str(e))
+                return {"CANCELLED"}
 
         # Add to pin list
         from ...core.uuid_registry import get_or_create_object_uuid, compute_vg_hash
@@ -227,7 +259,7 @@ class OBJECT_OT_CreatePinVertexGroup(Operator):
 class OBJECT_OT_AddPinVertexGroup(Operator):
     """Add selected vertex group to pin list"""
 
-    bl_idname = "object.add_pin_vertex_group"
+    bl_idname = "s1_object.add_pin_vertex_group"
     bl_label = "Add"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -289,7 +321,7 @@ class OBJECT_OT_AddPinVertexGroup(Operator):
 class OBJECT_OT_RemovePinVertexGroup(Operator):
     """Remove selected vertex group from pin list"""
 
-    bl_idname = "object.remove_pin_vertex_group"
+    bl_idname = "s1_object.remove_pin_vertex_group"
     bl_label = "Remove"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -320,7 +352,7 @@ class OBJECT_OT_MovePinVertexGroup(Operator):
     in the list takes precedence for the shared vertices.
     """
 
-    bl_idname = "object.move_pin_vertex_group"
+    bl_idname = "s1_object.move_pin_vertex_group"
     bl_label = "Move Pin"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -345,7 +377,7 @@ class OBJECT_OT_MovePinVertexGroup(Operator):
 class OBJECT_OT_RenamePinVertexGroup(Operator):
     """Rename a pin vertex group"""
 
-    bl_idname = "object.rename_pin_vertex_group"
+    bl_idname = "s1_object.rename_pin_vertex_group"
     bl_label = "Rename Pin"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -491,6 +523,13 @@ class OBJECT_OT_RenamePinVertexGroup(Operator):
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
             del obj[key_old]
+        elif obj.type == "CURVES":
+            from ...core.hair_curves import rename_pin
+            try:
+                rename_pin(obj, old_vg, new_vg)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
         else:
             self.report({"ERROR"}, iface_("Pin rename requires a mesh or curve object"))
             return {"CANCELLED"}
@@ -547,6 +586,9 @@ def _pin_select(operator, context, select):
         key = f"_pin_{vg_name}"
         raw = obj.get(key)
         pin_indices = set(json.loads(raw)) if raw else set()
+    elif obj.type == "CURVES":
+        from ...core.hair_curves import pin_indices as hair_pin_indices
+        pin_indices = set(hair_pin_indices(obj, vg_name))
     else:
         vg = obj.vertex_groups.get(vg_name)
         if not vg:
@@ -574,6 +616,9 @@ def _pin_select(operator, context, select):
                         p.select = select
                         count += 1
                     idx += 1
+    elif obj.type == "CURVES":
+        from ...core.hair_curves import set_point_selection
+        count = set_point_selection(obj, pin_indices, select)
     else:
         bm = bmesh.from_edit_mesh(obj.data)
         bm.verts.ensure_lookup_table()
@@ -592,14 +637,14 @@ def _pin_select(operator, context, select):
 class OBJECT_OT_SelectPinVertices(Operator):
     """Select vertices in the active pin vertex group"""
 
-    bl_idname = "object.select_pin_vertices"
+    bl_idname = "s1_object.select_pin_vertices"
     bl_label = "Select"
 
     group_index: _ppf_props.IntProperty(options={'HIDDEN'})  # pyright: ignore
 
     @classmethod
     def poll(cls, context):
-        return context.mode in ("EDIT_MESH", "EDIT_CURVE")
+        return context.mode in ("EDIT_MESH", "EDIT_CURVE", "EDIT_CURVES")
 
     def execute(self, context):
         return _pin_select(self, context, select=True)
@@ -608,14 +653,14 @@ class OBJECT_OT_SelectPinVertices(Operator):
 class OBJECT_OT_DeselectPinVertices(Operator):
     """Deselect vertices in the active pin vertex group"""
 
-    bl_idname = "object.deselect_pin_vertices"
+    bl_idname = "s1_object.deselect_pin_vertices"
     bl_label = "Deselect"
 
     group_index: _ppf_props.IntProperty(options={'HIDDEN'})  # pyright: ignore
 
     @classmethod
     def poll(cls, context):
-        return context.mode in ("EDIT_MESH", "EDIT_CURVE")
+        return context.mode in ("EDIT_MESH", "EDIT_CURVE", "EDIT_CURVES")
 
     def execute(self, context):
         return _pin_select(self, context, select=False)
@@ -624,7 +669,7 @@ class OBJECT_OT_DeselectPinVertices(Operator):
 class OBJECT_OT_MakePinKeyframe(Operator):
     """Insert a positional keyframe for vertices in the selected pin vertex group"""
 
-    bl_idname = "object.make_pin_keyframe"
+    bl_idname = "s1_object.make_pin_keyframe"
     bl_label = "Make Keyframe"
     bl_options = {"UNDO"}
 
@@ -657,11 +702,11 @@ class OBJECT_OT_MakePinKeyframe(Operator):
             return {"CANCELLED"}
 
         obj = get_object_by_uuid(pin_item.object_uuid)
-        if not obj or obj.type not in ("MESH", "CURVE"):
+        if not obj or obj.type not in ("MESH", "CURVE", "CURVES"):
             self.report({"ERROR"}, iface_("Pin object not found"))
             return {"CANCELLED"}
 
-        if obj.type == "CURVE":
+        if obj.type in ("CURVE", "CURVES"):
             self.report({"INFO"}, iface_("Keyframing not supported for curve pins"))
             return {"FINISHED"}
 
@@ -777,7 +822,7 @@ class OBJECT_OT_MakePinKeyframe(Operator):
 class OBJECT_OT_DeletePinKeyframes(Operator):
     """Delete all positional keyframes for vertices in the selected pin vertex group"""
 
-    bl_idname = "object.delete_pin_keyframes"
+    bl_idname = "s1_object.delete_pin_keyframes"
     bl_label = "Delete All Keyframes"
     bl_options = {"UNDO"}
 
@@ -810,11 +855,11 @@ class OBJECT_OT_DeletePinKeyframes(Operator):
             return {"CANCELLED"}
 
         obj = get_object_by_uuid(pin_item.object_uuid)
-        if not obj or obj.type not in ("MESH", "CURVE"):
+        if not obj or obj.type not in ("MESH", "CURVE", "CURVES"):
             self.report({"ERROR"}, iface_("Pin object not found"))
             return {"CANCELLED"}
 
-        if obj.type == "CURVE":
+        if obj.type in ("CURVE", "CURVES"):
             self.report({"INFO"}, iface_("Keyframe deletion not applicable for curve pins"))
             return {"FINISHED"}
 
@@ -909,7 +954,7 @@ def _remove_embedded_move_ops(pin_item) -> int:
 
 class OBJECT_OT_AddPinOperation(Operator):
     """Add an operation to the selected pin"""
-    bl_idname = "object.add_pin_operation"
+    bl_idname = "s1_object.add_pin_operation"
     bl_label = "Add Operation"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -975,7 +1020,7 @@ class OBJECT_OT_AddPinOperation(Operator):
 
 class OBJECT_OT_RemovePinOperation(Operator):
     """Remove the selected operation from the pin"""
-    bl_idname = "object.remove_pin_operation"
+    bl_idname = "s1_object.remove_pin_operation"
     bl_label = "Remove Operation"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1003,7 +1048,7 @@ class OBJECT_OT_RemovePinOperation(Operator):
 
 class OBJECT_OT_MovePinOperation(Operator):
     """Move the selected operation up or down"""
-    bl_idname = "object.move_pin_operation"
+    bl_idname = "s1_object.move_pin_operation"
     bl_label = "Move Operation"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1036,19 +1081,19 @@ def _commit_selected_pin_center(operator, context, vertex):
     import math
     obj = context.edit_object
     if context.mode != "EDIT_MESH" or obj is None or obj.type != "MESH":
-        operator.report({"ERROR"}, "Pick Center requires Mesh Edit Mode")
+        operator.report({"ERROR"}, iface_("Pick Center requires Mesh Edit Mode"))
         return {"CANCELLED"}
     if len(context.objects_in_mode) != 1:
-        operator.report({"ERROR"}, "Pick Center requires a single edit object")
+        operator.report({"ERROR"}, iface_("Pick Center requires a single edit object"))
         return {"CANCELLED"}
     if operator.target not in {"spin", "scale"}:
-        operator.report({"ERROR"}, "Invalid center target")
+        operator.report({"ERROR"}, iface_("Invalid center target"))
         return {"CANCELLED"}
     if not context.preferences.edit.use_global_undo:
-        operator.report({"ERROR"}, "Pick Center requires Global Undo; no changes were made")
+        operator.report({"ERROR"}, iface_("Pick Center requires Global Undo; no changes were made"))
         return {"CANCELLED"}
     if not context.scene.is_editable or not obj.is_editable or not obj.data.is_editable:
-        operator.report({"ERROR"}, "Pick Center requires editable scene, object and mesh")
+        operator.report({"ERROR"}, iface_("Pick Center requires editable scene, object and mesh"))
         return {"CANCELLED"}
     group = get_group_from_index(context.scene, operator.group_index)
     if group is None or not 0 <= group.pin_vertex_groups_index < len(group.pin_vertex_groups):
@@ -1058,28 +1103,28 @@ def _commit_selected_pin_center(operator, context, vertex):
         return {"CANCELLED"}
     op = pin.operations[pin.operations_index]
     if op.op_type != {"spin": "SPIN", "scale": "SCALE"}[operator.target]:
-        operator.report({"ERROR"}, "Selected operation does not match center target")
+        operator.report({"ERROR"}, iface_("Selected operation does not match center target"))
         return {"CANCELLED"}
     if vertex:
         from ...core.uuid_registry import get_object_uuid
         obj_uuid = get_object_uuid(obj)
         if not obj_uuid or obj_uuid != pin.object_uuid:
-            operator.report({"ERROR"}, "Pick Vertex requires the pin object's mesh")
+            operator.report({"ERROR"}, iface_("Pick Vertex requires the pin object's mesh"))
             return {"CANCELLED"}
         from ...core.uuid_registry import get_object_by_uuid, UUIDOwnershipError
         try:
             owner = get_object_by_uuid(pin.object_uuid)
         except UUIDOwnershipError as exc:
-            operator.report({"ERROR"}, "Pick Vertex refused: " + str(exc))
+            operator.report({"ERROR"}, iface_("Pick Vertex refused: ") + str(exc))
             return {"CANCELLED"}
         if owner is not obj:
-            operator.report({"ERROR"}, "Pick Vertex requires the proven pin object owner")
+            operator.report({"ERROR"}, iface_("Pick Vertex requires the proven pin object owner"))
             return {"CANCELLED"}
     bm = bmesh.from_edit_mesh(obj.data)
     bm.verts.index_update()
     selected = [v for v in bm.verts if v.select]
     if not selected or (vertex and len(selected) != 1):
-        operator.report({"WARNING"}, "Select exactly one vertex" if vertex else "No vertices selected")
+        operator.report({"WARNING"}, iface_("Select exactly one vertex") if vertex else iface_("No vertices selected"))
         return {"CANCELLED"}
     if vertex:
         value = selected[0].index
@@ -1087,7 +1132,7 @@ def _commit_selected_pin_center(operator, context, vertex):
         points = [obj.matrix_world @ v.co for v in selected]
         value = tuple(sum(p[i] for p in points) / len(points) for i in range(3))
         if not all(math.isfinite(x) for x in value):
-            operator.report({"ERROR"}, "Selected center must be finite")
+            operator.report({"ERROR"}, iface_("Selected center must be finite"))
             return {"CANCELLED"}
     field = operator.target + ("_center_vertex" if vertex else "_center")
     old_value = getattr(op, field)
@@ -1108,7 +1153,7 @@ def _commit_selected_pin_center(operator, context, vertex):
             raise RuntimeError("Could not enter Object Mode")
     except Exception as exc:
         recovery = restore_edit()
-        operator.report({"ERROR"}, "Pick Center cancelled before author changes: " + str(exc)
+        operator.report({"ERROR"}, iface_("Pick Center cancelled before author changes: ") + str(exc)
                         + ("; " + recovery if recovery else ""))
         return {"CANCELLED"}
     try:
@@ -1127,19 +1172,19 @@ def _commit_selected_pin_center(operator, context, vertex):
             if recovery:
                 recovery_errors.append(recovery)
         if recovery_errors:
-            operator.report({"ERROR"}, "Pick Center failed; recovery incomplete: "
+            operator.report({"ERROR"}, iface_("Pick Center failed; recovery incomplete: ")
                             + "; ".join(recovery_errors) + "; original error: " + str(exc))
             return {"FINISHED"}  # Retain global Undo if compensation was incomplete.
-        operator.report({"ERROR"}, "Pick Center failed; author value restored: " + str(exc))
+        operator.report({"ERROR"}, iface_("Pick Center failed; author value restored: ") + str(exc))
         return {"CANCELLED"}
-    operator.report({"INFO"}, "Center set; Object Mode retained for complete Undo")
+    operator.report({"INFO"}, iface_("Center set; Object Mode retained for complete Undo"))
     return {"FINISHED"}
 
 
 class OBJECT_OT_PickCenterFromSelected(Operator):
     """Set the absolute center from the centroid of selected vertices"""
 
-    bl_idname = "object.pick_center_from_selected"
+    bl_idname = "s1_object.pick_center_from_selected"
     bl_label = "Pick from Selected"
     bl_options = {"UNDO"}
 
@@ -1170,7 +1215,7 @@ class OBJECT_OT_PickCenterFromSelected(Operator):
 class OBJECT_OT_PickVertexCenter(Operator):
     """Set the center vertex from a single selected vertex in Edit Mode"""
 
-    bl_idname = "object.pick_vertex_center"
+    bl_idname = "s1_object.pick_vertex_center"
     bl_label = "Pick Vertex"
     bl_options = {"UNDO"}
 
@@ -1222,4 +1267,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -162,9 +162,24 @@ def _shell_data(m, desc, d, extras, uv_slots=()):
         directional[ids == uid] = bool(
             uid in uv_slots or terms.get("model") == "baraff-witkin" or terms.get("bend-warp", 0.)
             or terms.get("bend-weft", 0.) or terms.get("shrink-x", 1.) != terms.get("shrink-y", 1.))
-    _pressure_check(m.x, source, pressure)
-    if not np.array_equal(faces, source):
-        _pressure_check(m.x, faces, pressure)
+    enabled = desc.get("shell_open_base_v1", [])
+    if enabled:
+        from ._shell_pressure_caps_ import build_pressure_caps
+        if not all(any(np.array_equal(a, np.roll(b, shift)) for shift in range(3))
+                   for a, b in zip(faces, source)):
+            raise ValueError("Shell 虚拟封盖不能改变原始面的有向顶点顺序")
+        # The cap follows the actual final physical triangle orientation.
+        m.pressure_caps = build_pressure_caps(m.x, faces, ids, enabled, pressure)
+        remaining = np.ones(len(ids), dtype=bool)
+        for component in m.pressure_caps:
+            remaining[component["shell_rows"]] = False
+        _pressure_check(m.x, source[remaining], pressure[remaining])
+        if not np.array_equal(faces, source):
+            _pressure_check(m.x, faces[remaining], pressure[remaining])
+    else:
+        _pressure_check(m.x, source, pressure)
+        if not np.array_equal(faces, source):
+            _pressure_check(m.x, faces, pressure)
     if not directional.any():
         return
     authored = np.asarray(desc.get("shell_uv_v2", []), dtype=np.float32)
@@ -308,6 +323,8 @@ class Mixed:
     artist_uv: object = None
     deformation: object = None
     cap_preview: object = None
+    pressure_caps: object = None
+    native_shell_start: object = None
     weight_fields: object = None
     weight_times: tuple = ()
 
@@ -398,7 +415,7 @@ def _without_volume_bases(topology, faces):
     return replace(topology, surface=topology.surface[~remove], shell_surface_rows=remap[rows])
 
 
-def _cap_preview_rows(uid, name, vertices, topology, specs):
+def _cap_preview_rows(uid, name, vertices, topology, specs, pressure_caps=()):
     """Publish accepted solver geometry only; never construct another lid here."""
     out = []
     def emit(kind, rows, slots=(), rigid=False, **meta):
@@ -452,6 +469,8 @@ def _cap_preview_rows(uid, name, vertices, topology, specs):
             groups.setdefault((tuple(sorted(names)),i in rigid),[]).append(i)
         for (names,isrigid),indices in groups.items():
             emit("SHARED",seams[indices],names,isrigid)
+    for component in pressure_caps or ():
+        emit("SHELL", component["triangles"], shell_slots=[int(i) for i in component["slot_ids"]])
     # Presence distinguishes a successfully built closed/no-cap object from
     # a stale server, failed build or a mesh not yet transferred.
     if not out:
@@ -463,6 +482,14 @@ def prepare(obj, materials, fps, *, rest_scaling=1.):
     data = obj["mixed_mesh_v1"]
     desc = dict(data["description"], vertices=obj["vert"], faces=obj["face"])
     params = materials.get(obj["uuid"])
+    key = "shell_open_base_v1"
+    def checked_flags(value):
+        if not isinstance(value, (list, tuple)) or any(type(i) is not int or i <= 0 for i in value) or len(set(value)) != len(value):
+            raise ValueError("Shell 充气虚拟封盖槽编号无效")
+        return list(value)
+    shell_enabled = checked_flags(desc.get(key, []))
+    if shell_enabled != checked_flags(params.get(key, []) if isinstance(params, dict) else []):
+        raise ValueError("Shell 充气虚拟封盖设置已改变，请重新传输原网格")
     if isinstance(params, dict) and not np.array_equal(
             params.get("solid_open_base_v1", []), desc.get("solid_open_base_v1", [])):
         raise ValueError("Solid 临时封底设置已改变，请重新传输原网格")
@@ -513,6 +540,7 @@ def prepare(obj, materials, fps, *, rest_scaling=1.):
     slots.pop("solid_open_base_v1", None)
     slots.pop("solid_domain_v2", None)
     slots.pop("rigid_open_base_v1", None)
+    slots.pop("shell_open_base_v1", None)
     version = slots.pop("static_deform_version", None)
     captured = "static_deform_animation" in data
     if ((version is not None) != captured or (captured and
@@ -526,6 +554,9 @@ def prepare(obj, materials, fps, *, rest_scaling=1.):
         raise ValueError("随心配权重需要配套的物理槽表")
     maps = slots.pop("material_maps_v1", None)
     slots, extras = _slot_records(slots)
+    for uid in shell_enabled:
+        if uid not in d["shell_face_ids"] or slots.get(str(uid), {}).get("kind") != "SHELL":
+            raise ValueError("Shell 充气虚拟封盖必须使用已分配的 Shell 物理槽")
     static = _indices(data["static_points_v2" if captured else "static"], len(source))
     fixed = _indices(data["fixed"], len(source))
     if np.intersect1d(static, fixed).size:
@@ -561,9 +592,9 @@ def prepare(obj, materials, fps, *, rest_scaling=1.):
         "density": ("rod_density", 100.), "young-mod": ("rod_young", 10000.)})
     mixed = Mixed(x, source, plan, topology.elastic_tets, d["rods"], shell, solid,
                   rod, pinned, soft, strength, drives, carrier, deformation=deformation)
-    if extras or maps is not None:
+    if extras or maps is not None or shell_enabled:
         _apply_slots(mixed, desc, d, slots, extras, maps)
-    mixed.cap_preview = _cap_preview_rows(obj['uuid'], obj['name'], x, d, desc.get('solid_domain_v2', {}))
+    mixed.cap_preview = _cap_preview_rows(obj['uuid'], obj['name'], x, d, desc.get('solid_domain_v2', {}), mixed.pressure_caps)
     return mixed
 
 
@@ -620,6 +651,7 @@ def append_elements(mixed, objects, maps, stats, rods, faces, tets, rod_c, face_
         ids = maps[uid]
         info = roster[uid]
         start, count = info["face_range"]
+        m.native_shell_start = int(start)
         if count != m.shell_count:
             raise ValueError("随心配 Shell 行数与宿主组装结果不一致")
         if count:
@@ -706,6 +738,22 @@ def finish(fixed, mixed, maps):
         payload.append(row)
         seals.append(dict(runtime_body_index=bindings[uid],
                           **{k: v for k, v in seal.items() if k != "version"}))
+    pressure_components = []
+    for uid, m in mixed.items():
+        for component in m.pressure_caps or ():
+            rows = np.asarray(component["shell_rows"], dtype=np.int64) + m.native_shell_start
+            caps = np.asarray(maps[uid])[component["triangles"]]
+            if np.any(rows < 0) or np.any(rows >= fixed._shell_count):
+                raise ValueError("Shell 虚拟封盖所属面超出原生 Shell 范围")
+            original = np.asarray(maps[uid])[m.plan.surface[component["shell_rows"]]]
+            actual = fixed._tri[rows]
+            if not all(any(np.array_equal(a, np.roll(b, shift)) for shift in range(3))
+                       for a, b in zip(actual, original)):
+                raise ValueError("Shell 虚拟封盖最终原生面方向不一致")
+            pressure_components.append(dict(shell_faces=rows.tolist(), caps=caps.tolist()))
+    fixed._shell_pressure_caps_v1 = (dict(version=1, components=pressure_components)
+                                    if pressure_components else None)
+    validate_pressure_caps_plan(fixed)
     if not seals:
         return
     if len(bindings) == 1:
@@ -756,6 +804,8 @@ def require_solver(contract, fixed):
     import os
     import subprocess
     features = set()
+    if getattr(fixed, "_shell_pressure_caps_v1", None):
+        features.add("mixed-shell-pressure-caps")
     if any(getattr(p, "additive_goal", False) for p in getattr(fixed, "_pin", ())):
         features.add("mixed-additive-goal")
     if getattr(fixed, "_mixed_welds", None):
@@ -779,6 +829,152 @@ def require_solver(contract, fixed):
     missing = [key for key in sorted(features) if lines.count(key + ": 1") != 1]
     if missing:
         raise ValueError("此求解器未验证随心配功能，请使用配套版本：" + ", ".join(missing))
+
+
+def validate_pressure_caps_plan(fixed):
+    """Independently derive all required components from final native rows.
+
+    Every physical shell face, not merely entries discovered by the mixed
+    preparation pass, participates. The cap topology is frozen for the
+    entire material schedule: zero pressure removes force, not CSR rows.
+    """
+    payload = getattr(fixed, "_shell_pressure_caps_v1", None)
+    count = int(fixed._shell_count)
+    faces = np.asarray(fixed._tri[:count], dtype=np.int64).reshape(-1, 3)
+    if len(faces) != count:
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: invalid native shell prefix")
+    params = fixed._tri_param
+    first = np.asarray(params.get("pressure", np.zeros(count)), dtype=np.float64)
+    rows = (first, *getattr(fixed, "_tri_param_anim", {}).get("pressure", ()))
+    active = np.zeros(count, dtype=bool)
+    pressure = []
+    for row in rows:
+        a = np.asarray(row, dtype=np.float64)
+        if a.ndim != 1 or len(a) < count or not np.isfinite(a[:count]).all() or np.any(a[:count] < 0):
+            raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: invalid pressure material row")
+        p = a[:count]
+        pressure.append(p)
+        active |= p > 0
+    declared = {}
+    if payload is not None:
+        if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("components"), list):
+            raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: malformed component payload")
+        for component in payload["components"]:
+            indices, caps = component.get("shell_faces"), component.get("caps")
+            if (not isinstance(indices, list) or not indices or
+                    any(type(i) is not int or i < 0 or i >= count for i in indices) or
+                    len(set(indices)) != len(indices) or not isinstance(caps,list) or not caps or
+                    any(not isinstance(t,list) or len(t)!=3 or
+                        any(type(v) is not int or v < 0 for v in t) for t in caps)):
+                raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: invalid declared shell component")
+            key = frozenset(indices)
+            if key in declared:
+                raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: duplicate component")
+            declared[key] = caps
+    if not active.any():
+        if declared:
+            raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: all-zero pressure must not generate caps")
+        return
+    # Real native vertex incidence, independent of the authored cap planner.
+    from ._mixed_cells_ import _edges
+    incidences = _edges(faces)
+    parent = list(range(count))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for incident in incidences.values():
+        for j, _ in incident[1:]:
+            a,b = find(incident[0][0]),find(j)
+            if a != b:
+                parent[b] = a
+    components = {}
+    for i in range(count):
+        components.setdefault(find(i), []).append(i)
+    rim = {}
+    for edge, incident in incidences.items():
+        key = find(incident[0][0])
+        if len(incident) != 2:
+            rim.setdefault(key, []).append((edge, len(incident)))
+    required = set()
+    for key, boundary in rim.items():
+        members = components[key]
+        if not active[members].any():
+            continue
+        if any(n > 2 for _,n in boundary):
+            raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: non-manifold pressured component")
+        for p in pressure:
+            if np.any(p[members] != p[members[0]]):
+                raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: nonuniform component pressure schedule")
+        member_key = frozenset(members)
+        required.add(member_key)
+        if member_key in declared:
+            rim_vertices = {v for edge,_ in boundary for v in edge}
+            if any(v not in rim_vertices for tri in declared[member_key] for v in tri):
+                raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: cap maps outside native rim")
+    if required != set(declared):
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: incomplete or extra global pressure cap components; rebuild required")
+
+
+def _read_pressure_caps(path):
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: unreadable sidecar") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: invalid sidecar")
+    return payload
+
+
+def validate_preserved_pressure_caps(fixed, root):
+    """Preflight before deleting/re-exporting any preserved session input."""
+    validate_pressure_caps_plan(fixed)
+    payload = getattr(fixed, "_shell_pressure_caps_v1", None)
+    before = _read_pressure_caps(Path(root) / "bin/shell_pressure_caps_v1.json")
+    if before != payload:
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: preserved checkpoint cap topology changed or missing; fresh Build required")
+
+
+def export_shell_pressure_caps(fixed, bin_path):
+    validate_pressure_caps_plan(fixed)
+    path = Path(bin_path) / "shell_pressure_caps_v1.json"
+    payload = getattr(fixed, "_shell_pressure_caps_v1", None)
+    if payload:
+        path.write_text(json.dumps(payload, allow_nan=False, sort_keys=True), encoding="utf-8")
+    elif path.exists():
+        path.unlink()
+
+
+def require_pressure_caps_command(fixed, root, command):
+    validate_pressure_caps_plan(fixed)
+    payload = getattr(fixed, "_shell_pressure_caps_v1", None)
+    present = _read_pressure_caps(Path(root) / "bin/shell_pressure_caps_v1.json")
+    if present != payload:
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: sidecar does not exactly match the final scene plan")
+    path = Path(command)
+    raw = path.read_bytes()
+    if not payload:
+        if b"--require-shell-pressure-caps-v1" in raw:
+            raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: stale command marker")
+        return
+    lines = raw.splitlines(keepends=True)
+    found = 0
+    flag = b"--require-shell-pressure-caps-v1"
+    for i, line in enumerate(lines):
+        if b"--path " not in line:
+            continue
+        found += 1
+        if flag not in line:
+            body = line.rstrip(b"\r\n")
+            lines[i] = body + b" " + flag + line[len(body):]
+    if found != 1:
+        raise ValueError("SHELL_PRESSURE_CAPS_REQUIRED: 无法封装求解器启动命令")
+    result = b"".join(lines)
+    if result != raw:
+        path.write_bytes(result)
 
 
 def export_map(fixed, root):

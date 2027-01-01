@@ -18,8 +18,8 @@ def _selected_bone_uuids(context, arm):
     """Current authors only; bone selection is not list batch selection."""
     from ..core.bone_selection_parameters import resolve_selected_authors
     try:
-        return frozenset(b.ppf_bone_physics.bone_uuid for a,b in resolve_selected_authors(context)
-                         if a == arm and b.ppf_bone_physics.bone_uuid)
+        return frozenset(b.s1_bone_physics.bone_uuid for a,b in resolve_selected_authors(context)
+                         if a == arm and b.s1_bone_physics.bone_uuid)
     except (ValueError, ReferenceError):
         return frozenset()
 
@@ -35,15 +35,20 @@ def _focus_for_selection(context):
     if arm is None or context.mode not in {'OBJECT','POSE'}:
         _focus_selection=None
         return
+    # No links means there is no row to focus; resolving every selected bone
+    # every 0.25 s only wasted CPU on large MMD rigs.
+    if not arm.s1_cross_links:
+        _focus_selection=None
+        return
     selected=_selected_bone_uuids(context,arm)
-    draft=arm.ppf_cross_link_draft
+    draft=arm.s1_cross_link_draft
     query=draft.search_text.strip().casefold()
     signature=(arm.session_uid,tuple(sorted(selected)),query)
     if signature==_focus_selection:return
     _focus_selection=signature
     if not selected:return
-    names={b.ppf_bone_physics.bone_uuid:b.name for b in arm.data.bones if b.ppf_bone_physics.bone_uuid}
-    for index,row in enumerate(arm.ppf_cross_links):
+    names={b.s1_bone_physics.bone_uuid:b.name for b in arm.data.bones if b.s1_bone_physics.bone_uuid}
+    for index,row in enumerate(arm.s1_cross_links):
         label=names.get(row.bone_a_uuid,row.bone_a_name)+' '+names.get(row.bone_b_uuid,row.bone_b_name)
         if _related(row,selected) and (not query or query in label.casefold()):
             if draft.active_index!=index:draft.active_index=index
@@ -51,11 +56,14 @@ def _focus_for_selection(context):
 
 
 def _focus_timer():
+    """One-shot: follows a changed bone selection once, then stops."""
+    context = bpy.context
     try:
-        _focus_for_selection(bpy.context)
+        if context.mode in {'OBJECT', 'POSE'} and active_armature(context) is not None:
+            _focus_for_selection(context)
     except (AttributeError, ReferenceError, RuntimeError):
         pass
-    return 0.25
+    return None
 
 
 @persistent
@@ -71,13 +79,13 @@ def _arm(context):
 
 
 class PPF_OT_CrossLinksCreate(bpy.types.Operator):
-    bl_idname='ppf.cross_links_create'
+    bl_idname='s1_ppf.cross_links_create'
     bl_label='创建链间弹簧'
     bl_options={'REGISTER','UNDO'}
 
     def execute(self,context):
         try:
-            arm=_arm(context);draft=arm.ppf_cross_link_draft
+            arm=_arm(context);draft=arm.s1_cross_link_draft
             names=[p.name for p in arm.pose.bones if pose_bone_selected(p)]
             ids=author.create(context,arm,names,mode=draft.mode,diagonals=draft.diagonals,use_mass_defaults=draft.use_mass_defaults,stiffness_N_per_m=draft.stiffness_N_per_m,damping_Ns_per_m=draft.damping_Ns_per_m,tension_enabled=draft.tension_enabled,compression_enabled=draft.compression_enabled,tension_stiffness_N_per_m=draft.tension_stiffness_N_per_m,compression_stiffness_N_per_m=draft.compression_stiffness_N_per_m,exclude_collision=draft.exclude_collision,exclude_direct_only=draft.exclude_direct_only,preview_color_custom=draft.preview_color_custom,preview_color=tuple(draft.preview_color))
             self.report({'INFO'},f'新增 {len(ids)} 条链间弹簧；已有骨对保持原参数')
@@ -86,7 +94,7 @@ class PPF_OT_CrossLinksCreate(bpy.types.Operator):
 
 
 class PPF_OT_CrossLinksEdit(bpy.types.Operator):
-    bl_idname='ppf.cross_links_edit'
+    bl_idname='s1_ppf.cross_links_edit'
     bl_label='批量修改链间弹簧'
     bl_options={'REGISTER','UNDO'}
     action: EnumProperty(items=[('SET','应用参数',''),('SET_TENSION','应用拉伸',''),('SET_COMPRESSION','应用压缩',''),('SET_DAMPING','应用阻尼',''),('SET_COLLISION','应用碰撞排除',''),('DELETE','删除',''),('RECAPTURE','重记作者参考',''),('DEFAULTS','按质量重置默认',''),('ENABLE','启用',''),('DISABLE','停用','')])
@@ -103,26 +111,26 @@ class PPF_OT_CrossLinksEdit(bpy.types.Operator):
 
     def execute(self,context):
         try:
-            arm=_arm(context);draft=arm.ppf_cross_link_draft
+            arm=_arm(context);draft=arm.s1_cross_link_draft
             if self.action=='DELETE' and self.delete_link_uuids:
                 try:ids=json.loads(self.delete_link_uuids)
                 except (ValueError,TypeError):raise ValueError('删除目标记录无效，操作已取消')
-                matching=[o for o in context.scene.objects if o.type=='ARMATURE' and o.ppf_armature_uuid==self.delete_arm_uuid]
+                matching=[o for o in context.scene.objects if o.type=='ARMATURE' and o.s1_armature_uuid==self.delete_arm_uuid]
                 if (not self.delete_arm_uuid or len(matching)!=1 or matching[0]!=arm
                         or arm.name!=self.delete_arm_name or not isinstance(ids,list)
                         or not ids or any(not isinstance(uid,str) or not uid for uid in ids)
                         or len(set(ids))!=len(ids)):
                     raise ValueError('原删除骨架或目标不再有效，操作已取消')
-                counts={uid:sum(row.link_uuid==uid for row in arm.ppf_cross_links) for uid in ids}
+                counts={uid:sum(row.link_uuid==uid for row in arm.s1_cross_links) for uid in ids}
                 if any(count!=1 for count in counts.values()):
                     raise ValueError('原删除连接已不存在或不唯一，操作已取消')
             else:
                 ids=author.selected_link_ids(arm)
                 if self.action=='DELETE':
-                    if not ids or not arm.ppf_armature_uuid:raise ValueError('请明确选择连接 UUID')
-                    matching=[o for o in context.scene.objects if o.type=='ARMATURE' and o.ppf_armature_uuid==arm.ppf_armature_uuid]
+                    if not ids or not arm.s1_armature_uuid:raise ValueError('请明确选择连接 UUID')
+                    matching=[o for o in context.scene.objects if o.type=='ARMATURE' and o.s1_armature_uuid==arm.s1_armature_uuid]
                     if len(matching)!=1 or matching[0]!=arm:raise ValueError('骨架身份不唯一，操作已取消')
-                    self.delete_arm_uuid=arm.ppf_armature_uuid;self.delete_arm_name=arm.name
+                    self.delete_arm_uuid=arm.s1_armature_uuid;self.delete_arm_name=arm.name
                     self.delete_link_uuids=json.dumps(ids,separators=(',',':'))
             action=self.action;params={}
             if action=='SET':params=dict(tension_enabled=draft.tension_enabled,compression_enabled=draft.compression_enabled,tension_stiffness_N_per_m=draft.tension_stiffness_N_per_m,compression_stiffness_N_per_m=draft.compression_stiffness_N_per_m,damping_Ns_per_m=draft.damping_Ns_per_m)
@@ -137,18 +145,18 @@ class PPF_OT_CrossLinksEdit(bpy.types.Operator):
 
 
 class PPF_OT_CrossLinksSelect(bpy.types.Operator):
-    bl_idname='ppf.cross_links_select'
+    bl_idname='s1_ppf.cross_links_select'
     bl_label='选择链间弹簧'
     action: EnumProperty(items=[('ALL','全选',''),('NONE','取消选择','')])
 
     def execute(self,context):
         arm=_arm(context)
-        for row in arm.ppf_cross_links:row.selected=self.action=='ALL'
+        for row in arm.s1_cross_links:row.selected=self.action=='ALL'
         return {'FINISHED'}
 
 
 class PPF_OT_CrossLinksExport(bpy.types.Operator,ExportHelper):
-    bl_idname='ppf.cross_links_export'
+    bl_idname='s1_ppf.cross_links_export'
     bl_label='保存链间弹簧网络预设'
     filename_ext='.json'
     filter_glob:StringProperty(default='*.json',options={'HIDDEN'})
@@ -159,7 +167,7 @@ class PPF_OT_CrossLinksExport(bpy.types.Operator,ExportHelper):
 
 
 class PPF_OT_CrossLinksImport(bpy.types.Operator,ImportHelper):
-    bl_idname='ppf.cross_links_import'
+    bl_idname='s1_ppf.cross_links_import'
     bl_label='载入链间弹簧网络预设'
     bl_options={'REGISTER','UNDO'}
     filename_ext='.json'
@@ -172,7 +180,7 @@ class PPF_OT_CrossLinksImport(bpy.types.Operator,ImportHelper):
 
 
 class PPF_OT_CrossLinksExcludePair(bpy.types.Operator):
-    bl_idname='ppf.cross_links_exclude_pair'
+    bl_idname='s1_ppf.cross_links_exclude_pair'
     bl_label='保存选中骨对碰撞排除'
     bl_description='记录两个选中物理骨骼的碰撞排除，不修改已有弹簧参数；重新传输并构建后用于模拟'
     bl_options={'REGISTER','UNDO'}
@@ -183,9 +191,9 @@ class PPF_OT_CrossLinksExcludePair(bpy.types.Operator):
             names=[p.name for p in arm.pose.bones if pose_bone_selected(p)]
             if len(names)!=2:raise ValueError('请选中恰好两个不同物理骨骼')
             author.require_ready(context,arm)
-            uids={arm.data.bones[n].ppf_bone_physics.bone_uuid for n in names}
+            uids={arm.data.bones[n].s1_bone_physics.bone_uuid for n in names}
             for uid in uids:author.endpoint(context,arm,uid)
-            existing=[r.link_uuid for r in arm.ppf_cross_links if {r.bone_a_uuid,r.bone_b_uuid}==uids]
+            existing=[r.link_uuid for r in arm.s1_cross_links if {r.bone_a_uuid,r.bone_b_uuid}==uids]
             if existing:author.edit(context,arm,existing,'SET',exclude_collision=True)
             else:author.create(context,arm,names,use_mass_defaults=False,tension_enabled=False,compression_enabled=False,exclude_collision=True)
             self.report({'INFO'},'已记录碰撞排除；请重新传输并构建')
@@ -194,7 +202,7 @@ class PPF_OT_CrossLinksExcludePair(bpy.types.Operator):
 
 
 class PPF_OT_CrossLinkToggleCollision(bpy.types.Operator):
-    bl_idname='ppf.cross_link_toggle_collision'
+    bl_idname='s1_ppf.cross_link_toggle_collision'
     bl_label='排除连接骨对碰撞'
     bl_description='切换此连接的碰撞排除；重新传输后生效'
     bl_options={'REGISTER','UNDO'}
@@ -203,7 +211,7 @@ class PPF_OT_CrossLinkToggleCollision(bpy.types.Operator):
     def execute(self,context):
         try:
             arm=_arm(context)
-            matches=[r for r in arm.ppf_cross_links if r.link_uuid==self.link_uuid]
+            matches=[r for r in arm.s1_cross_links if r.link_uuid==self.link_uuid]
             if len(matches)!=1:raise ValueError('连接不存在或标识不唯一')
             author.edit(context,arm,[self.link_uuid],'SET',exclude_collision=not matches[0].exclude_collision)
             return {'FINISHED'}
@@ -213,9 +221,9 @@ class PPF_OT_CrossLinkToggleCollision(bpy.types.Operator):
 class PPF_UL_CrossLinks(bpy.types.UIList):
     def filter_items(self,context,data,propname):
         links=getattr(data,propname)
-        index={b.ppf_bone_physics.bone_uuid:b.name for b in data.data.bones if b.ppf_bone_physics.bone_uuid}
+        index={b.s1_bone_physics.bone_uuid:b.name for b in data.data.bones if b.s1_bone_physics.bone_uuid}
         selected=_selected_bone_uuids(context,data)
-        query=data.ppf_cross_link_draft.search_text.strip().casefold()
+        query=data.s1_cross_link_draft.search_text.strip().casefold()
         flags=[self.bitflag_filter_item if not query or query in (index.get(r.bone_a_uuid,r.bone_a_name)+' '+index.get(r.bone_b_uuid,r.bone_b_name)).casefold() else 0 for r in links]
         indices=sorted(range(len(links)),key=lambda i:not (links[i].bone_a_uuid in selected or links[i].bone_b_uuid in selected))
         order=[0]*len(indices)
@@ -227,14 +235,14 @@ class PPF_UL_CrossLinks(bpy.types.UIList):
         arm=data;label,error=author.status(context,arm,item,getattr(PPF_UL_CrossLinks,'_bone_index',None),getattr(PPF_UL_CrossLinks,'_proxy_counts',None),getattr(PPF_UL_CrossLinks,'_owner_lookup',None))
         selected=_selected_bone_uuids(context,arm)
         related=_related(item,selected)
-        any_related=any(_related(row,selected) for row in arm.ppf_cross_links) if selected else False
+        any_related=any(_related(row,selected) for row in arm.s1_cross_links) if selected else False
         row=layout.row(align=True);row.alert=bool(error)
         row.prop(item,'selected',text='')
         row.label(text='',icon='BONE_DATA' if related else 'BLANK1')
         label_row=row.row(align=True)
         label_row.active=bool(error or related or not any_related)
         label_row.label(text=label,icon='ERROR' if error else 'LINKED' if item.enabled else 'UNLINKED')
-        row.operator('ppf.cross_link_toggle_collision',text='',icon='CHECKBOX_HLT' if item.exclude_collision else 'CHECKBOX_DEHLT',emboss=False).link_uuid=item.link_uuid
+        row.operator('s1_ppf.cross_link_toggle_collision',text='',icon='CHECKBOX_HLT' if item.exclude_collision else 'CHECKBOX_DEHLT',emboss=False).link_uuid=item.link_uuid
 
 
 @contextmanager
@@ -253,21 +261,21 @@ def _list_index_scope(bone_index, proxy_counts, owner_lookup):
 
 
 class PPF_PT_CrossLinks(bpy.types.Panel):
-    bl_idname='PPF_PT_CrossLinks'
+    bl_idname='S1_PPF_PT_CrossLinks'
     bl_label='链间弹簧'
-    bl_parent_id='PPF_PT_BonePhysics'
+    bl_parent_id='S1_PPF_PT_BonePhysics'
     bl_space_type='VIEW_3D'
     bl_region_type='UI'
     bl_options={'DEFAULT_CLOSED'}
 
     @classmethod
-    def poll(cls,context):return hasattr(context.scene, 'ppf_bone_display')
+    def poll(cls,context):return hasattr(context.scene, 's1_bone_display')
 
     def draw(self,context):
         layout=self.layout
         from ..ui import bone_display_context
         bone_display_context.remember(context)
-        display=context.scene.ppf_bone_display
+        display=context.scene.s1_bone_display
         gpu=layout.box();gpu.label(text='链间弹簧 GPU 显示')
         for key,title in (('enabled','GPU 总闸'),('cross_links','显示连接'),('cross_link_color','默认颜色'),('cross_link_width','线宽'),('cross_link_in_front','连接透视')):
             gpu.prop(display,key,text=title)
@@ -281,6 +289,15 @@ class PPF_PT_CrossLinks(bpy.types.Panel):
                 context = display_context
                 arm = active_armature(context)
                 frozen = True
+        if arm is not None:
+            # Selection changes redraw the panel; arm one deferred focus pass
+            # instead of a resident 0.25 s polling timer.
+            try:
+                if len(arm.s1_cross_links):
+                    from ..core import on_demand
+                    on_demand.arm(_focus_timer, 0.0)
+            except (AttributeError, ReferenceError):
+                pass
         if arm is None:
             disabled=layout.column();disabled.enabled=False
             disabled.label(text='列表显示结构绑定状态；传输时另行检查当前姿态',icon='INFO')
@@ -292,25 +309,25 @@ class PPF_PT_CrossLinks(bpy.types.Panel):
             create.label(text='使用质量默认值  —')
             create.label(text='同时排除骨对碰撞  —')
             create.label(text='自定义颜色  —')
-            create.operator('ppf.cross_links_create',icon='ADD',text='创建链间弹簧')
-            create.operator('ppf.cross_links_exclude_pair',text='仅保存选中骨对碰撞排除')
+            create.operator('s1_ppf.cross_links_create',icon='ADD',text='创建链间弹簧')
+            create.operator('s1_ppf.cross_links_exclude_pair',text='仅保存选中骨对碰撞排除')
             disabled.label(text='搜索  —',icon='VIEWZOOM')
             empty_list=disabled.box()
             for _ in range(3):empty_list.label(text=' ')
             row=disabled.row(align=True)
-            row.operator('ppf.cross_links_select',text='全选').action='ALL'
-            row.operator('ppf.cross_links_select',text='取消').action='NONE'
+            row.operator('s1_ppf.cross_links_select',text='全选').action='ALL'
+            row.operator('s1_ppf.cross_links_select',text='取消').action='NONE'
             from .cross_link_presets import draw_presets
             draw_presets(disabled,context,None)
             row=disabled.row(align=True)
-            row.operator('ppf.cross_links_export',text='导出网络')
-            row.operator('ppf.cross_links_import',text='载入网络')
+            row.operator('s1_ppf.cross_links_export',text='导出网络')
+            row.operator('s1_ppf.cross_links_import',text='载入网络')
             return
         from ..core.bone_selection_parameters import resolve_selected_authors
         content=layout.column()
         content.enabled=bool(not frozen and context.mode in {'OBJECT','POSE'} and resolve_selected_authors(context))
         layout=content
-        draft=arm.ppf_cross_link_draft
+        draft=arm.s1_cross_link_draft
         layout.label(text='列表显示结构绑定状态；传输时另行检查当前姿态',icon='INFO')
         layout.label(text='以模拟起始姿态为零力参考')
         if arm.mode=='EDIT':layout.label(text='请退出骨骼编辑模式后修改',icon='INFO')
@@ -329,60 +346,60 @@ class PPF_PT_CrossLinks(bpy.types.Panel):
             create.prop(draft,'exclude_direct_only',text='仅排除直接相邻')
         create.prop(draft,'preview_color_custom',text='自定义颜色')
         if draft.preview_color_custom:create.prop(draft,'preview_color',text='颜色')
-        create.operator('ppf.cross_links_create',icon='ADD',text='创建链间弹簧')
-        create.operator('ppf.cross_links_exclude_pair',text='仅保存选中骨对碰撞排除')
+        create.operator('s1_ppf.cross_links_create',icon='ADD',text='创建链间弹簧')
+        create.operator('s1_ppf.cross_links_exclude_pair',text='仅保存选中骨对碰撞排除')
         names=[p.name for p in arm.pose.bones if pose_bone_selected(p)]
         if len(names)==2:
-            uids={arm.data.bones[n].ppf_bone_physics.bone_uuid for n in names}
-            matched=next((r for r in arm.ppf_cross_links if {r.bone_a_uuid,r.bone_b_uuid}==uids),None)
+            uids={arm.data.bones[n].s1_bone_physics.bone_uuid for n in names}
+            matched=next((r for r in arm.s1_cross_links if {r.bone_a_uuid,r.bone_b_uuid}==uids),None)
             state='已保存排除（作者）；需重新传输' if matched and matched.exclude_collision else '作者未排除碰撞'
             if matched and matched.exclude_collision and not matched.enabled:state='已保存排除但连接停用，不会传输'
             create.label(text=' ↔ '.join(names)+'：'+state,icon='INFO')
-        bone_index={};proxy_counts={}
-        for bone in arm.data.bones:
-            uid=bone.ppf_bone_physics.bone_uuid
-            if uid:bone_index.setdefault(uid,[]).append(bone)
-            proxy=bone.ppf_bone_physics.proxy
-            if proxy:proxy_counts[proxy.as_pointer()]=proxy_counts.get(proxy.as_pointer(),0)+1
         layout.label(text='左侧勾选用于批量编辑；右侧为碰撞排除',icon='INFO')
         layout.prop(draft,'search_text',text='',icon='VIEWZOOM')
-        # Cache only for this draw; binding edits are reflected next draw.
-        from ..models.bone_bindings import _owned_group
-        from collections import Counter
-        arms_by_data={}
-        arms_by_uuid={}
-        for obj in bpy.data.objects:
-            if obj.type=='ARMATURE':
-                arms_by_data.setdefault(obj.data.as_pointer(),[]).append(obj)
-                arms_by_uuid.setdefault(obj.ppf_armature_uuid,[]).append(obj)
-        body_counts = {
-            scene.as_pointer(): Counter(
-                uid for obj in scene.objects
-                if isinstance(uid := obj.get('_solver_uuid'), str)
-            )
-            for scene in bpy.data.scenes
-        }
-        snapshot = {
-            'proxy_counts': proxy_counts,
-            'arms_by_data': arms_by_data,
-            'arms_by_uuid': arms_by_uuid,
-            'body_counts': body_counts,
-        }
-        owners={}
+        bone_index={};proxy_counts={};owners={}
+        if len(arm.s1_cross_links):
+            for bone in arm.data.bones:
+                uid=bone.s1_bone_physics.bone_uuid
+                if uid:bone_index.setdefault(uid,[]).append(bone)
+                proxy=bone.s1_bone_physics.proxy
+                if proxy:proxy_counts[proxy.as_pointer()]=proxy_counts.get(proxy.as_pointer(),0)+1
+            # Cache only for this draw; binding edits are reflected next draw.
+            from ..models.bone_bindings import _owned_group
+            from collections import Counter
+            arms_by_data={}
+            arms_by_uuid={}
+            for obj in bpy.data.objects:
+                if obj.type=='ARMATURE':
+                    arms_by_data.setdefault(obj.data.as_pointer(),[]).append(obj)
+                    arms_by_uuid.setdefault(obj.s1_armature_uuid,[]).append(obj)
+            body_counts = {
+                scene.as_pointer(): Counter(
+                    uid for obj in scene.objects
+                    if isinstance(uid := obj.get('_s1_solver_uuid'), str)
+                )
+                for scene in bpy.data.scenes
+            }
+            snapshot = {
+                'proxy_counts': proxy_counts,
+                'arms_by_data': arms_by_data,
+                'arms_by_uuid': arms_by_uuid,
+                'body_counts': body_counts,
+            }
         def owner_lookup(settings, object_type):
             key=(settings.as_pointer(),object_type)
             if key not in owners:owners[key]=_owned_group(settings,object_type,snapshot=snapshot)
             return owners[key]
         with _list_index_scope(bone_index,proxy_counts,owner_lookup):
-            layout.template_list('PPF_UL_CrossLinks','',arm,'ppf_cross_links',draft,'active_index',rows=3,maxrows=6)
+            layout.template_list('SHOWER1_PPF_UL_CrossLinks','',arm,'s1_cross_links',draft,'active_index',rows=3,maxrows=6)
         row=layout.row(align=True)
-        row.operator('ppf.cross_links_select',text='全选').action='ALL';row.operator('ppf.cross_links_select',text='取消').action='NONE'
+        row.operator('s1_ppf.cross_links_select',text='全选').action='ALL';row.operator('s1_ppf.cross_links_select',text='取消').action='NONE'
         target_ids=author.selected_link_ids(arm)
         link=author.display_link(arm)
         if link is not None and not target_ids:
             layout.label(text='当前连接被搜索隐藏；清空搜索后编辑',icon='INFO')
         if link is not None:
-            actual=arm.ppf_cross_link_actual;box=layout.box()
+            actual=arm.s1_cross_link_actual;box=layout.box()
             box.enabled=bool(target_ids)
             label,error=author.status(context,arm,link,bone_index,proxy_counts,owner_lookup)
             box.label(text=label)
@@ -403,23 +420,28 @@ class PPF_PT_CrossLinks(bpy.types.Panel):
             if error:box.label(text=error,icon='ERROR')
             row=box.row(align=True)
             row.operator_context='INVOKE_DEFAULT'
-            row.operator('ppf.cross_links_edit',text='删除',icon='TRASH').action='DELETE'
+            row.operator('s1_ppf.cross_links_edit',text='删除',icon='TRASH').action='DELETE'
             row.operator_context='EXEC_DEFAULT'
-            row.operator('ppf.cross_links_edit',text='质量默认').action='DEFAULTS'
-            row.operator('ppf.cross_links_edit',text='重记参考').action='RECAPTURE'
+            row.operator('s1_ppf.cross_links_edit',text='质量默认').action='DEFAULTS'
+            row.operator('s1_ppf.cross_links_edit',text='重记参考').action='RECAPTURE'
         from .cross_link_presets import draw_presets
         draw_presets(layout,context,arm)
         row=layout.row(align=True)
-        row.operator('ppf.cross_links_export',text='导出网络');row.operator('ppf.cross_links_import',text='载入网络')
+        row.operator('s1_ppf.cross_links_export',text='导出网络');row.operator('s1_ppf.cross_links_import',text='载入网络')
 
 
 CLASSES=(PPF_OT_CrossLinksExcludePair,PPF_OT_CrossLinksCreate,PPF_OT_CrossLinksEdit,PPF_OT_CrossLinksSelect,PPF_OT_CrossLinksExport,PPF_OT_CrossLinksImport,PPF_OT_CrossLinkToggleCollision,PPF_UL_CrossLinks,PPF_PT_CrossLinks)
 def register():
     for cls in CLASSES:_ppf_i18n.register_class(cls)
     if _clear_focus not in bpy.app.handlers.load_pre:bpy.app.handlers.load_pre.append(_clear_focus)
-    if not bpy.app.timers.is_registered(_focus_timer):bpy.app.timers.register(_focus_timer,first_interval=0.25,persistent=True)
+    # No resident focus timer: panel redraws arm a one-shot _focus_timer.
 def unregister():
-    if bpy.app.timers.is_registered(_focus_timer):bpy.app.timers.unregister(_focus_timer)
+    from ..core import on_demand
+    on_demand.disarm(_focus_timer)
     if _clear_focus in bpy.app.handlers.load_pre:bpy.app.handlers.load_pre.remove(_clear_focus)
     _clear_focus()
-    for cls in reversed(CLASSES):bpy.utils.unregister_class(cls)
+    for cls in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

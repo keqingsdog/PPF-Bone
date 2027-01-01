@@ -27,7 +27,7 @@ def mmd_automatic_angular_channels(settings):
     """Default channels on an imported, generated compliant joint."""
     if (settings.physical_model != 'RIGID' or settings.joint_mode != 'SOFT'
             or settings.root_mode != 'FREE'
-            or not settings.proxy or not settings.proxy.get('ppf_mmd_source')
+            or not settings.proxy or not settings.proxy.get('s1_mmd_source')
             or settings.is_property_set('angular_stiffness')
             or settings.is_property_set('angular_damping')):
         return ()
@@ -296,7 +296,7 @@ def export_author(state=None):
 
 def state_from_scene(scene):
     """Read persisted RNA without mutation; no migration of an old scene."""
-    owner=getattr(scene,'ppf_restoring_curves',None)
+    owner=getattr(scene,'s1_restoring_curves',None)
     if owner is None or owner.mode=='LEGACY':return new_state()
     def pairs(items):
         value={}
@@ -326,7 +326,7 @@ def export_scene(scene, ordered_pair_ids=None, active_joint_ids=None, *,
     The projection is read-only: it never retires or rewrites author records.
     """
     state=state_from_scene(scene)
-    owner=getattr(scene, 'ppf_restoring_curves', None)
+    owner=getattr(scene, 's1_restoring_curves', None)
     if state['mode']=='LEGACY' and (not mmd_automatic_channels or getattr(owner, 'document_json', '')):
         return None
     # Strictly validate every authored record, including inactive library

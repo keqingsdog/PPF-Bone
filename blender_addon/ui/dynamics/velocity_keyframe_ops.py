@@ -37,7 +37,7 @@ def _get_selected_assigned(group):
 class OBJECT_OT_AddVelocityKeyframe(Operator):
     """Add a velocity keyframe at the current frame"""
 
-    bl_idname = "object.add_velocity_keyframe"
+    bl_idname = "s1_object.add_velocity_keyframe"
     bl_label = "Add"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -74,7 +74,7 @@ class OBJECT_OT_AddVelocityKeyframe(Operator):
 class OBJECT_OT_RemoveVelocityKeyframe(Operator):
     """Remove the selected velocity keyframe"""
 
-    bl_idname = "object.remove_velocity_keyframe"
+    bl_idname = "s1_object.remove_velocity_keyframe"
     bl_label = "Remove"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -106,7 +106,7 @@ class OBJECT_OT_RemoveVelocityKeyframe(Operator):
 class OBJECT_OT_CopyVelocityKeyframes(Operator):
     """Copy velocity keyframes of the selected object to clipboard"""
 
-    bl_idname = "object.copy_velocity_keyframes"
+    bl_idname = "s1_object.copy_velocity_keyframes"
     bl_label = "Copy Velocity Keyframes"
 
     group_index: _ppf_props.IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -125,9 +125,9 @@ class OBJECT_OT_CopyVelocityKeyframes(Operator):
         wm = context.window_manager
         _copy_velocity_keyframes_collection(
             assigned.velocity_keyframes,
-            wm.velocity_keyframes_clipboard.velocity_keyframes,
+            wm.s1_velocity_keyframes_clipboard.velocity_keyframes,
         )
-        wm.velocity_keyframes_clipboard_valid = True
+        wm.s1_velocity_keyframes_clipboard_valid = True
         self.report(
             {"INFO"}, iface_("Copied {count} velocity keyframe(s)").format(count=len(assigned.velocity_keyframes))
         )
@@ -137,7 +137,7 @@ class OBJECT_OT_CopyVelocityKeyframes(Operator):
 class OBJECT_OT_PasteVelocityKeyframes(Operator):
     """Paste velocity keyframes from clipboard, replacing existing ones"""
 
-    bl_idname = "object.paste_velocity_keyframes"
+    bl_idname = "s1_object.paste_velocity_keyframes"
     bl_label = "Paste Velocity Keyframes"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -145,7 +145,7 @@ class OBJECT_OT_PasteVelocityKeyframes(Operator):
 
     @classmethod
     def poll(cls, context):
-        return getattr(context.window_manager, "velocity_keyframes_clipboard_valid", False)
+        return getattr(context.window_manager, "s1_velocity_keyframes_clipboard_valid", False)
 
     def execute(self, context):
         group = get_group_from_index(context.scene, self.group_index)
@@ -160,7 +160,7 @@ class OBJECT_OT_PasteVelocityKeyframes(Operator):
 
         wm = context.window_manager
         _copy_velocity_keyframes_collection(
-            wm.velocity_keyframes_clipboard.velocity_keyframes,
+            wm.s1_velocity_keyframes_clipboard.velocity_keyframes,
             assigned.velocity_keyframes,
         )
         assigned.velocity_keyframes_index = sort_keyframes_by_frame(
@@ -189,16 +189,19 @@ def register():
     # existing VelocityKeyframe schema — any future VelocityKeyframe
     # field flows through copy/paste via bl_rna introspection.
     from ..state_types import AssignedObject
-    bpy.types.WindowManager.velocity_keyframes_clipboard = PointerProperty(type=AssignedObject)
-    bpy.types.WindowManager.velocity_keyframes_clipboard_valid = BoolProperty(default=False)
+    bpy.types.WindowManager.s1_velocity_keyframes_clipboard = PointerProperty(type=AssignedObject)
+    bpy.types.WindowManager.s1_velocity_keyframes_clipboard_valid = BoolProperty(default=False)
 
 
 def unregister():
     for attr in (
-        "velocity_keyframes_clipboard",
-        "velocity_keyframes_clipboard_valid",
+        "s1_velocity_keyframes_clipboard",
+        "s1_velocity_keyframes_clipboard_valid",
     ):
         if hasattr(bpy.types.WindowManager, attr):
             delattr(bpy.types.WindowManager, attr)
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

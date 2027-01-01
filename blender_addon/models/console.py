@@ -57,7 +57,7 @@ class Console:
             area.spaces.active.top = max(0, len(console_text.lines) - last_lines)
 
     def write(self, message, timestamp=True):
-        """Add a message to the queue."""
+        """Add a message to the queue and wake the one-shot console drain."""
         with self.lock:
             if timestamp:
                 timestamp_str = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
@@ -66,6 +66,11 @@ class Console:
                         self.messages.append(f"{timestamp_str} {line}")
             else:
                 self.messages.append(message)
+        try:
+            from ..ui.console import wake as _wake_console
+            _wake_console()
+        except Exception:
+            pass
 
     def process_messages(self):
         """Write messages to the console text."""

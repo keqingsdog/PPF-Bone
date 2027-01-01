@@ -4,8 +4,8 @@ This identifies a current named VG, not a persistent VG lifetime. Native numeric
 positions. Invalid events clear only this picker selection, not stored Pins.
 """
 FIELD = 'pin_vertex_group_items'
-UUID_KEY = '_ppf_pin_vertex_group_object_uuid_v1'
-VG_KEY = '_ppf_pin_vertex_group_name_v1'
+UUID_KEY = '_s1_pin_vertex_group_object_uuid_v1'
+VG_KEY = '_s1_pin_vertex_group_name_v1'
 METADATA_KEYS = (FIELD, UUID_KEY, VG_KEY)
 
 
@@ -35,14 +35,19 @@ def eligible(group):
         if not uid or memberships.get(uid) != 1 or len(matches) != 1:
             continue
         obj = matches[0]
-        if obj.type != 'MESH':
+        if obj.type == 'CURVES' and group.object_type == 'ROD':
+            from .hair_curves import pin_names
+            names = pin_names(obj)
+        elif obj.type == 'MESH':
+            names = [vg.name for vg in obj.vertex_groups]
+        else:
             continue
-        for vg in obj.vertex_groups:
+        for name in names:
             try:
-                identifier = encode_pin_pair(obj.name, vg.name)
+                identifier = encode_pin_pair(obj.name, name)
             except PinReferenceError:
                 continue
-            result.append((obj, uid, vg.name, identifier))
+            result.append((obj, uid, name, identifier))
     return result
 
 

@@ -870,6 +870,7 @@ def _regions(x, f, owners, solid_ids, rigid, fixed, open_slots, specs, basis, ba
 
     additions = defaultdict(list)
     interfaces, hidden, hidden_slots, disks, rigid_lids = [], [], [], [], []
+    rigid_lid_slot_by_row = {}
     volume_source = f[np.unique(np.concatenate(tuple(result.values())))] if result else _EMPTY
 
     # The original patches own any exact common interface. Solve them before
@@ -911,7 +912,16 @@ def _regions(x, f, owners, solid_ids, rigid, fixed, open_slots, specs, basis, ba
                 rigid_lid=_new_lid(x,ring,volume_source,[*interfaces,*rigid_lids])
             except ValueError as exc:
                 raise MixedBoundaryError(f"{title} 刚体临时封底失败：{exc}",outline) from exc
+            base = sum(len(chunk) for chunk in rigid_lids)
             rigid_lids.append(rigid_lid)
+            # additions[0] already starts with shared interfaces; record the
+            # exact rows this virtual rigid lid will occupy in that stack.
+            start = len(result[0]) + sum(len(chunk) for chunk in additions[key])
+            for offset in range(len(rigid_lid)):
+                row = start + offset
+                if row in rigid_lid_slot_by_row:
+                    raise ValueError("刚体体积封盖在闭合刚体中出现重复行")
+                rigid_lid_slot_by_row[row] = base + offset
             additions[key].append(rigid_lid)
         elif key==1 and not explicit:
             # A single missing patch on an already handled shell (e.g.
@@ -928,6 +938,8 @@ def _regions(x, f, owners, solid_ids, rigid, fixed, open_slots, specs, basis, ba
                 f"{title} 外壳未闭合，未找到完整共用接口或未启用开口临时封底。"
                 "请检查分区与未焊接顶点。",outline)
     rigid_lid=np.vstack(rigid_lids) if rigid_lids else _EMPTY
+    if len(rigid_lid_slot_by_row) != len(rigid_lid):
+        raise ValueError("刚体体积封盖未能与闭合刚体唯一匹配")
     applied, source_intersections = set(), []
     # These are actual unmatched boundary half-edges, not topological handles.
     # All shared interfaces and rigid caps have already been resolved. Assign
@@ -1011,6 +1023,24 @@ def _regions(x, f, owners, solid_ids, rigid, fixed, open_slots, specs, basis, ba
         pieces = list(_closed_components(x, faces, role(key)))
         if key == 0 and len(pieces) != 1:
             raise ValueError("目前一个随心配物体只支持一个连通动态刚体")
+        if key == 0 and len(rigid_lid) > 0:
+            # _closed_components supplies the outward winding; publish that
+            # exact orientation for the virtual rigid lid used by preview and
+            # weld_plan instead of the raw pre-orientation triangles.
+            piece, order, _ = pieces[0]
+            oriented_lid = np.empty_like(rigid_lid)
+            filled = np.zeros(len(rigid_lid), dtype=bool)
+            for face_row, orig_idx in zip(piece, order):
+                slot = rigid_lid_slot_by_row.get(int(orig_idx))
+                if slot is None:
+                    continue
+                if filled[slot]:
+                    raise ValueError("刚体体积封盖在闭合刚体中出现重复行")
+                oriented_lid[slot] = face_row
+                filled[slot] = True
+            if not bool(filled.all()):
+                raise ValueError("刚体体积封盖未能与闭合刚体唯一匹配")
+            rigid_lid = oriented_lid
         for piece, order, volume in pieces:
             seeds = {tuple(sorted(face)): labels[i] for face, i in zip(piece.tolist(), order)}
             if key == 1 and domains:

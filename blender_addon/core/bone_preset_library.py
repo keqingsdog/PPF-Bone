@@ -29,7 +29,7 @@ def clean_name(name):
 
 def preset_directory():
     import bpy
-    path=bpy.utils.user_resource('SCRIPTS',path='presets/ppf_bone_physics',create=True)
+    path=bpy.utils.user_resource('SCRIPTS',path='presets/s1_bone_physics',create=True)
     if not path:raise OSError('无法创建Blender用户预设目录')
     return Path(path)
 

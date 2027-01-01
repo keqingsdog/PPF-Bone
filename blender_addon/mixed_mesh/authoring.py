@@ -12,7 +12,7 @@ _RIGHT="ppf_region_b"
 
 
 class PPFMIX_OT_tag_cells(bpy.types.Operator):
-    bl_idname="ppf_mix.tag_cells"
+    bl_idname="s1_mix.tag_cells"
     bl_label="标记所选面的两侧区域"
     bl_options={'REGISTER','UNDO'}
 
@@ -28,7 +28,7 @@ class PPFMIX_OT_tag_cells(bpy.types.Operator):
         if not selected:
             self.report({'ERROR'},"请先选面")
             return {'CANCELLED'}
-        a,b=mode.settings(ctx).ppfmix_region_a,mode.settings(ctx).ppfmix_region_b
+        a,b=mode.settings(ctx).s1mix_region_a,mode.settings(ctx).s1mix_region_b
         if a==b and a!=0:
             self.report({'ERROR'},"接口两侧不能是同一区域")
             return {'CANCELLED'}
@@ -44,19 +44,19 @@ class PPFMIX_OT_tag_cells(bpy.types.Operator):
 
 
 class PPFMIX_OT_build_cells(bpy.types.Operator):
-    bl_idname="ppf_mix.build_cells"
+    bl_idname="s1_mix.build_cells"
     bl_label="生成体网格与解算表面"
     bl_options={'REGISTER','UNDO'}
 
     @classmethod
     def poll(cls,ctx):
         return (mode.editable(ctx) and bool(ctx.object and ctx.object.type=='MESH' and ctx.mode=='OBJECT')
-                and mode.settings(ctx).ppfmix_cell_mesher!='EXTERNAL')
+                and mode.settings(ctx).s1mix_cell_mesher!='EXTERNAL')
 
     def execute(self,ctx):
         src=ctx.object
         mesh=src.data
-        path=mode.settings(ctx).ppfmix_cells
+        path=mode.settings(ctx).s1mix_cells
         try:
             if not path:
                 raise ValueError("先选择要新建的 .npz 文件")
@@ -76,9 +76,9 @@ class PPFMIX_OT_build_cells(bpy.types.Operator):
             o=(np.array([[q.value for q in p.data] for p in (a,b)],dtype=np.int64).T[ids]
                if have_regions else np.zeros((len(f),2),dtype=np.int64))
             # A welded shell or rod needs no dummy Solid and no Gmsh.
-            if np.any(o) and mode.settings(ctx).ppfmix_cell_mesher=='CONSTRAINED':
+            if np.any(o) and mode.settings(ctx).s1mix_cell_mesher=='CONSTRAINED':
                 from .constrained_cells import mesh_constrained_cells
-                lib=mode.settings(ctx).ppfmix_gmsh_library
+                lib=mode.settings(ctx).s1mix_gmsh_library
                 result=mesh_constrained_cells(x,f,o,bpy.path.abspath(lib) if lib else "")
             else:
                 result=mesh_convex_cells(x,f,o)
@@ -120,7 +120,7 @@ class PPFMIX_OT_build_cells(bpy.types.Operator):
             lock_groups={g.index for g in src.vertex_groups if g.name=="PPF Fixed"}
             locked=[p.index for p in mesh.vertices if any(
                 g.group in lock_groups and g.weight>=.999 for g in p.groups)]
-            plan=weld_plan(result.vertices,topology,f[rigid_flags],rods,mode.settings(ctx).ppfmix_rigid_density,locked)
+            plan=weld_plan(result.vertices,topology,f[rigid_flags],rods,mode.settings(ctx).s1mix_rigid_density,locked)
             v=np.unique(np.r_[result.visible_faces.ravel(),rods.ravel()])
             ff=np.searchsorted(v,result.visible_faces)
             visible_tri_indices=np.flatnonzero((o!=0).sum(axis=1)!=2)
@@ -130,7 +130,7 @@ class PPFMIX_OT_build_cells(bpy.types.Operator):
             material_data = {}
             if mode.integrated():
                 from . import slot_data
-                slot_data.validate_registry(src.ppfmix_settings)
+                slot_data.validate_registry(src.s1mix_settings)
                 material_data = slot_data.tet_materials(mesh, slot_data.sides(mesh), result)
                 shell_ids = slot_data.indices(mesh, "SHELL")[visible_polys]
                 rod_ids = slot_data.indices(mesh, "ROD")[rod_flags]
@@ -181,7 +181,7 @@ class PPFMIX_OT_build_cells(bpy.types.Operator):
                 # Identity child: Blender evaluates the animated owner every
                 # frame. Fetch cancels this matrix once, at the matching time.
                 obj.parent=src
-                obj.ppfmix_source=src
+                obj.s1mix_source=src
                 # Preserve all authored region domains for Object Mode overlay
                 # on the generated surface, after removing internal boundaries.
                 for name,values in (("ppf_region_a",o[:,0]),("ppf_region_b",o[:,1])):

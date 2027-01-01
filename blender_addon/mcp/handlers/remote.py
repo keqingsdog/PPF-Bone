@@ -37,7 +37,7 @@ def install_paramiko():
     if get_installing_status() is not False:
         raise MCPError("Cannot install Paramiko: another installation in progress")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.ssh.install_paramiko()
+    bpy.ops.s1_ssh.install_paramiko()
     return "Paramiko installation initiated"
 
 
@@ -49,7 +49,7 @@ def install_docker():
     if get_installing_status() is not False:
         raise MCPError("Cannot install Docker-Py: another installation in progress")
     # Use bpy.ops for the modal timer loop
-    bpy.ops.ssh.install_docker()
+    bpy.ops.s1_ssh.install_docker()
     return "Docker-Py installation initiated"
 
 

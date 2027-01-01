@@ -283,6 +283,7 @@ class UploadPipelineComplete(Event):
     upstream event (BuildPipelineRequested vs UploadOnlyRequested)
     initiated the upload."""
     expected_connection_ticket: Any = field(default=None, repr=False)
+    upload_id: str = ""
 
 
 @dataclass(frozen=True)

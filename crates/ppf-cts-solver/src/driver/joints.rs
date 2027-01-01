@@ -1189,6 +1189,9 @@ impl View {
         &self, encoder: &mut dyn Encoder, input: Handle, output: Handle, status: Handle, row_parallel: bool,
     ) -> Result<(), Fault> {
         if let Some(soft) = self.soft { soft.encode_krylov_batch8(encoder,input,output,status,row_parallel)?; }
+        if self.count == 0 {
+            return Ok(());
+        }
         let (tangent_cache,tangent_epoch,epoch)=self.frozen_angular_tangent
             .map(|f|(f.factors,f.published,f.epoch)).unwrap_or((input,output,0));
         let isotropic = JointAngularApplyArgs {

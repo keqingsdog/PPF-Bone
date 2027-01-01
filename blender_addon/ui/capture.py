@@ -38,7 +38,7 @@ Typical usage (inside Blender, e.g. via ``blender_addon/debug/main.py exec``)::
     cap.screenshot(baseline)
 
     loc = cap.WidgetLocator(baseline, '/tmp/shots')
-    rect = loc.widget_rect('SSH_PT_SolverPanel', 'Transfer')
+    rect = loc.widget_rect('S1_SSH_PT_SolverPanel', 'Transfer')
 
     cap.annotate_image(
         baseline,
@@ -287,7 +287,7 @@ def introspect_panel(panel_idname: str) -> list:
               {"type": 24, "draw_string": "", ...},            # separator
               {"type": "LAYOUT_ROW", "items": [
                 {"type": 1, "draw_string": "Transfer",
-                 "operator": "bpy.ops.solver.transfer()", ...},
+                 "operator": "bpy.ops.s1_solver.transfer()", ...},
                 ...
               ]},
               ...
@@ -566,7 +566,7 @@ def find_widget_leaf(
 def find_widget_by_operator(
     tree: list, op_idname: str,
 ) -> tuple[dict, list[int]] | None:
-    """Locate a widget leaf by its operator idname (e.g. ``"ssh.save_profile"``).
+    """Locate a widget leaf by its operator idname (e.g. ``"s1_ssh.save_profile"``).
 
     Useful for icon-only buttons whose ``draw_string`` is empty.
     """
@@ -593,7 +593,7 @@ def find_widget_by_operator(
 
 def _operator_idname_of(leaf: dict) -> str | None:
     """Return the Blender operator bl_idname referenced by this widget leaf
-    (e.g. ``"solver.transfer"``), or None if the leaf isn't an operator."""
+    (e.g. ``"s1_solver.transfer"``), or None if the leaf isn't an operator."""
     op_str = leaf.get("operator") or ""
     if not op_str.startswith("bpy.ops."):
         return None
@@ -624,7 +624,7 @@ def swap_property_value(obj, attr: str, new_value):
 
     Example::
 
-        state = bpy.context.scene.zozo_contact_solver.state
+        state = bpy.context.scene.shower1_contact_solver.state
         with swap_property_value(state, "use_scene_fps",
                                   not state.use_scene_fps):
             screenshot(swap_png)
@@ -784,7 +784,7 @@ def swap_operator_label(op_idname: str, marker_label: str):
     if orig_annotations:
         attrs["__annotations__"] = dict(orig_annotations)
     Replacement = type(
-        "CaptureReplacement_" + op_idname.replace(".", "_"),
+        "SHOWER1_CaptureReplacement_" + op_idname.replace(".", "_"),
         (bpy.types.Operator,), attrs,
     )
 
@@ -1106,8 +1106,8 @@ class WidgetLocator:
 
         Example::
 
-            with loc.auto_expand_sections("SSH_PT_ObjectGroupsManager"):
-                rect = loc.widget_rect("SSH_PT_ObjectGroupsManager",
+            with loc.auto_expand_sections("S1_SSH_PT_ObjectGroupsManager"):
+                rect = loc.widget_rect("S1_SSH_PT_ObjectGroupsManager",
                                        "Strength: 1.000")
         """
         tree = self.introspect(panel_idname)
@@ -1545,7 +1545,7 @@ class WidgetLocator:
         """Pixel rect of the widget labeled ``draw_string`` in
         ``panel_idname``.
 
-        Pass ``op_idname`` (e.g. ``"ssh.save_profile"``) instead of
+        Pass ``op_idname`` (e.g. ``"s1_ssh.save_profile"``) instead of
         ``draw_string`` to locate icon-only operator buttons whose
         ``draw_string`` is empty.
 

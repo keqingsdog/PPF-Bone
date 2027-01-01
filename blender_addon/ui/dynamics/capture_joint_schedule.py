@@ -119,6 +119,15 @@ class JointCapture:
         if self.restored:
             raise RuntimeError("Combined capture frame was already restored")
         try:
+            from ...core.encoder.sampling_scope import sampling_fast_scope
+            with sampling_fast_scope(self.context):
+                return self._tick_scoped(budget_ms)
+        except BaseException:
+            self.close()
+            raise
+
+    def _tick_scoped(self, budget_ms):
+        try:
             if self.bone_watch is not None:
                 self.bone_watch.require_current()
                 from ...core.encoder.captured_bone_motion import evaluating
@@ -277,3 +286,5 @@ class JointCapture:
             self._capture_sampling_targets = None
             self._frame_reader = None
             self.bone_sampling = None
+            from ...core.utils import redraw_all_windows
+            redraw_all_windows('VIEW_3D')

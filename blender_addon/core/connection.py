@@ -241,7 +241,7 @@ class _Disk:
     @staticmethod
     def read_marker(directory):
         try:
-            with open(os.path.join(directory, _BACKEND_MARKER)) as handle:
+            with open(os.path.join(directory, _BACKEND_MARKER), encoding="utf-8") as handle:
                 return handle.read().strip()
         except OSError:
             return None
@@ -438,6 +438,9 @@ def probe_gpu_build(server_binary, root, *, product_profile=None, product_base_e
             [solver, "--probe"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
             timeout=_PROBE_TIMEOUT_S,
             env=env,
             cwd=str(product_profile.runtime_dir) if product_profile is not None else None,

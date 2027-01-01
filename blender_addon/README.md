@@ -1,10 +1,10 @@
-# ZOZO's Contact Solver - Blender Addon
+# PPF-Bone 1.1.0 for Blender
 
-A Blender 5.0+ addon for physics-based contact simulation. Spawns the `ppf-cts-server` Rust binary (locally or on a remote host) and talks to it as a subprocess over TCP, transferring scene geometry and material parameters as CBOR envelopes (schema in `crates/ppf-cts-formats`), driving simulations, and fetching animation results back into Blender.
+This Blender 4.2+ extension connects to `ppf-cts-server`, transfers scene geometry and material parameters as CBOR messages, runs the simulation and fetches animation data. The matching Windows x64 runtime is included in the [full release](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.1.0). See the [build instructions](wheels/README.md) to create an installable extension from source.
 
-**Package ID:** `ppf_contact_solver`
+**Package ID:** `shower1_contact_solver`
 **License:** Apache-2.0 + No-Claude Addendum (`LICENSE` is stock Apache-2.0; the no-Claude terms are in `ADDENDUM-NO-CLAUDE.md`)
-**GitHub:** https://github.com/st-tech/ppf-contact-solver
+**Project** [PPF-Bone](https://github.com/keqingsdog/PPF-Bone) · [Upstream](https://github.com/st-tech/ppf-contact-solver)
 
 ---
 
@@ -674,7 +674,7 @@ At registration time:
    - Generates Blender properties: int->IntProperty, float->FloatProperty, bool->BoolProperty, others->StringProperty (JSON-encoded)
    - `execute()` method extracts properties, JSON-decodes complex types, calls handler wrapper
 4. Registers `state_ops` operators
-5. The addon's Python API is exposed as `bl_ext.user_default.ppf_contact_solver.ops.api`; user scripts use `from bl_ext.user_default.ppf_contact_solver.ops.api import solver`. (Earlier versions injected `api` into `sys.modules["zozo_contact_solver"]` to support `from zozo_contact_solver import solver`, but Blender 5's extension policy disallows extensions from claiming top-level module names, so that injection has been removed.)
+5. The addon's Python API is exposed as `bl_ext.user_default.shower1_contact_solver.ops.api`; user scripts use `from bl_ext.user_default.shower1_contact_solver.ops.api import solver`. (Earlier versions injected `api` into `sys.modules["zozo_contact_solver"]` to support `from zozo_contact_solver import solver`, but Blender 5's extension policy disallows extensions from claiming top-level module names, so that injection has been removed.)
 
 #### `ops/api.py` - High-Level Python API
 
@@ -891,7 +891,7 @@ Pre-bundled Python packages (not addon source code):
 ## Python Scripting API
 
 ```python
-from bl_ext.user_default.ppf_contact_solver.ops.api import solver
+from bl_ext.user_default.shower1_contact_solver.ops.api import solver
 
 # Scene parameters
 solver.param.frame_count = 180

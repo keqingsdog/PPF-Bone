@@ -5,7 +5,7 @@
 # License: Apache v2.0
 #
 # Convert a closed solid MESH into a "particle mesh": a faceless mesh of
-# N loose vertices (grain centers) plus a Geometry-Nodes "Particle Mesh"
+# N loose vertices (grain centers) plus a Geometry-Nodes "SHOWER1 Particle Mesh"
 # modifier that renders each vertex as a sphere (Mesh to Points). This is
 # the SAND group's input representation. The seeding logic (BVH
 # closest-surface erosion) mirrors the validated prototype.
@@ -178,26 +178,19 @@ def _build_sand_material():
     if mat is not None:
         return mat
     mat = bpy.data.materials.new("Sand")
-    mat.use_nodes = True
+    if bpy.app.version < (5, 0) and hasattr(mat, "use_nodes"):
+        mat.use_nodes = True
     nt = mat.node_tree
     bsdf = nt.nodes.get("Principled BSDF")
     if bsdf is None:
         return mat
     bsdf.inputs["Roughness"].default_value = 0.85
 
-    # Point Info > Random -> Color Ramp -> Base Color drives per-grain
+    # Object Info > Random -> Color Ramp -> Base Color drives per-grain
     # color variation so the cloud does not look like a flat blob.
-    pinfo = nt.nodes.new("GeometryNodePointInfo") if hasattr(
-        bpy.types, "GeometryNodePointInfo"
-    ) else None
-    if pinfo is None:
-        # Point Info is a geometry-node-only node; in the shader graph the
-        # equivalent per-instance random is an Object Info > Random output.
-        # Fall back to that so the material still varies per grain.
-        pinfo = nt.nodes.new("ShaderNodeObjectInfo")
-        random_socket = pinfo.outputs.get("Random")
-    else:
-        random_socket = pinfo.outputs.get("Random")
+    # (Point Info is geometry-node-only and raises RuntimeError in ShaderNodeTree.)
+    pinfo = nt.nodes.new("ShaderNodeObjectInfo")
+    random_socket = pinfo.outputs.get("Random")
     ramp = nt.nodes.new("ShaderNodeValToRGB")
     el = ramp.color_ramp.elements
     el[0].color = (0.72, 0.55, 0.32, 1.0)
@@ -240,7 +233,7 @@ def build_and_commit_particle_mesh(obj, radius, extra_spacing=0.0, rng_seed=0):
     locked source of truth for both the rendered sphere and the contact skin;
     ``extra_spacing`` is the gap added beyond touching (0 = densest). The grain
     count is whatever fills the volume at that separation. Replaces ``obj.data``
-    with a faceless mesh of N loose vertices, adds the "Particle Mesh"
+    with a faceless mesh of N loose vertices, adds the "SHOWER1 Particle Mesh"
     geometry-nodes modifier, and stamps the ``particle_mesh`` /
     ``seed_count`` / ``grain_radius`` custom properties. Returns N.
     """
@@ -300,7 +293,7 @@ class OBJECT_OT_ConvertToParticleMesh(Operator):
     (grain centers) plus a render-only Particle Mesh modifier. Destructive:
     the original faces are discarded."""
 
-    bl_idname = "ppf.convert_to_particle_mesh"
+    bl_idname = "s1_ppf.convert_to_particle_mesh"
     bl_label = "Convert To Solid Particle Mesh"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -397,4 +390,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

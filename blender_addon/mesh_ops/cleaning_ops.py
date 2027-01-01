@@ -363,7 +363,8 @@ def is_particle_mesh(obj) -> bool:
     )
 
 
-def scan_object(obj, *, merge_threshold: float, area_eps: float) -> dict:
+def scan_object(obj, *, merge_threshold: float, area_eps: float,
+                membership_index: dict[str, int] | None = None) -> dict:
     """Build the defect report for one mesh object. Never mutates the mesh."""
     from ..core.encoder.mesh import (
         detect_hanging_stitch_vertices,
@@ -471,7 +472,7 @@ def scan_object(obj, *, merge_threshold: float, area_eps: float) -> dict:
         # Resolved HERE rather than at draw time: it walks every group's pins
         # and lazy-loads the capture cache from disk, which would be a file
         # open on every mouse move if the panel computed it.
-        "dependents": vertex_count_dependents(obj),
+        "dependents": vertex_count_dependents(obj, membership_index=membership_index),
     }
 
 
@@ -480,7 +481,40 @@ def scan_object(obj, *, merge_threshold: float, area_eps: float) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def vertex_count_dependents(obj) -> list[str]:
+def _active_group_pin_index(scene) -> dict[str, int]:
+    """Map resolved object name -> total pin-group count across active groups.
+
+    The group-to-object membership is static for the whole scan, so it is
+    resolved ONCE here instead of re-walked and re-resolved per mesh object.
+    Without this, a scan over M meshes walks G active groups' assigned
+    objects M times, an O(M*G) UUID-resolution storm.
+
+    A group listing the same object twice still contributes its pin count
+    once for that group, matching the original membership test.
+    """
+    from ..core.uuid_registry import resolve_assigned
+    from ..models.groups import iterate_object_groups
+
+    pin_count: dict[str, int] = {}
+    for group in iterate_object_groups(scene):
+        if not group.active:
+            continue
+        n_pins = len(group.pin_vertex_groups)
+        if n_pins <= 0:
+            continue
+        seen: set[str] = set()
+        for assigned in group.assigned_objects:
+            resolved = resolve_assigned(assigned)
+            if resolved is None:
+                continue
+            if resolved.name in seen:
+                continue
+            seen.add(resolved.name)
+            pin_count[resolved.name] = pin_count.get(resolved.name, 0) + n_pins
+    return pin_count
+
+
+def vertex_count_dependents(obj, *, membership_index: dict[str, int] | None = None) -> list[str]:
     """Names of what a vertex-count change on *obj* affects.
 
     Two different kinds of consequence, and conflating them would mislead:
@@ -497,10 +531,12 @@ def vertex_count_dependents(obj) -> list[str]:
 
     The panel names these before such a repair runs, rather than letting the
     mismatch surface at the next Transfer.
+
+    ``membership_index`` is the optional one-shot group pin index built by
+    :func:`_active_group_pin_index`. Standalone callers omit it and keep the
+    original per-object behavior.
     """
     from ..core.pc2 import get_static_deform_cache
-    from ..core.uuid_registry import resolve_assigned
-    from ..models.groups import iterate_object_groups
 
     dependents: list[str] = []
 
@@ -515,18 +551,9 @@ def vertex_count_dependents(obj) -> list[str]:
         # report; treat it as absent.
         pass
 
-    n_pins = 0
-    for group in iterate_object_groups(bpy.context.scene):
-        if not group.active:
-            continue
-        in_group = False
-        for assigned in group.assigned_objects:
-            resolved = resolve_assigned(assigned)
-            if resolved is not None and resolved.name == obj.name:
-                in_group = True
-                break
-        if in_group:
-            n_pins += len(group.pin_vertex_groups)
+    if membership_index is None:
+        membership_index = _active_group_pin_index(bpy.context.scene)
+    n_pins = membership_index.get(obj.name, 0)
     if n_pins:
         dependents.append(
             iface_("{count} pin group(s): membership may shift").format(
@@ -875,7 +902,7 @@ class MESH_OT_PPFScanMeshes(Operator):
     chokes on, and report what was found. Reads the meshes only, nothing is
     modified. Adjust the thresholds with Adjust Last Operation (F9)"""
 
-    bl_idname = "object.scan_mesh_defects"
+    bl_idname = "s1_object.scan_mesh_defects"
     bl_label = "Scan Selected Meshes"
     bl_options = {"REGISTER"}
 
@@ -916,11 +943,16 @@ class MESH_OT_PPFScanMeshes(Operator):
             return {"CANCELLED"}
 
         n_dirty = 0
+        # Resolve group-to-object membership once for the whole batch; the
+        # scan does not mutate the scene, so the index stays valid for every
+        # mesh reported here.
+        pin_index = _active_group_pin_index(context.scene)
         for obj in objects:
             report = scan_object(
                 obj,
                 merge_threshold=self.merge_threshold,
                 area_eps=self.area_eps,
+                membership_index=pin_index,
             )
             _scan_cache[obj.name] = report
             # Only error-class findings count as needing attention; an open
@@ -955,7 +987,7 @@ class MESH_OT_PPFMergeByDistance(_CountChangingRepair):
     mass/gap^2 stiffness destroy the conditioning of the solver's fp32 Newton
     matrix. Changes the vertex count"""
 
-    bl_idname = "object.merge_by_distance"
+    bl_idname = "s1_object.merge_by_distance"
     bl_label = "Merge by Distance"
     report_verb = "Merged"
 
@@ -988,7 +1020,7 @@ class MESH_OT_PPFRemoveLooseVertices(_CountChangingRepair):
     incident faces and aborts when a vertex has none. Pinned vertices are
     kept, since a pin holds them regardless. Changes the vertex count"""
 
-    bl_idname = "object.remove_loose_vertices"
+    bl_idname = "s1_object.remove_loose_vertices"
     bl_label = "Remove Loose Vertices"
     report_verb = "Removed"
 
@@ -1025,7 +1057,7 @@ class MESH_OT_PPFDissolveDegenerate(_CountChangingRepair):
     has no defined normal, so the contact normal and the bending hinge built
     on it are both undefined. Changes the vertex count"""
 
-    bl_idname = "object.dissolve_degenerate"
+    bl_idname = "s1_object.dissolve_degenerate"
     bl_label = "Dissolve Degenerate"
     report_verb = "Dissolved"
 
@@ -1064,7 +1096,7 @@ class MESH_OT_PPFDeleteDuplicateFaces(_RepairBase):
     aborts, and the encoder already refuses to transfer them. Leaves the
     vertex count unchanged, so pins and caches survive"""
 
-    bl_idname = "object.delete_duplicate_faces"
+    bl_idname = "s1_object.delete_duplicate_faces"
     bl_label = "Delete Duplicate Faces"
     report_verb = "Deleted"
 
@@ -1089,7 +1121,7 @@ class MESH_OT_PPFTriangulate(_RepairBase):
     between the displayed surface and the simulated one. Leaves the vertex
     count unchanged, so pins and caches survive"""
 
-    bl_idname = "object.triangulate_for_solver"
+    bl_idname = "s1_object.triangulate_for_solver"
     bl_label = "Triangulate"
     report_verb = "Triangulated"
 
@@ -1106,7 +1138,7 @@ class MESH_OT_PPFRecalcNormals(_RepairBase):
     consistently wound surface to tell inside from outside. Leaves the vertex
     count unchanged, so pins and caches survive"""
 
-    bl_idname = "object.recalc_normals_outside"
+    bl_idname = "s1_object.recalc_normals_outside"
     bl_label = "Recalculate Outside"
     report_verb = "Rewound"
 
@@ -1177,7 +1209,7 @@ def _draw_near_duplicates(box, defect, report):
     )
     _fix_button(
         box,
-        "object.merge_by_distance",
+        "s1_object.merge_by_distance",
         "Merge by Distance",
         "AUTOMERGE_ON",
         report,
@@ -1195,7 +1227,7 @@ def _draw_surface(box, defect, report):
             icon="ERROR",
         )
         box.operator(
-            "object.recalc_normals_outside",
+            "s1_object.recalc_normals_outside",
             text="Recalculate Outside",
             icon="NORMALS_FACE",
         )
@@ -1235,7 +1267,7 @@ def _draw_resplittable(box, defect, report):
     )
     sub.label(text="Blender may split these differently than the simulation.")
     box.operator(
-        "object.triangulate_for_solver",
+        "s1_object.triangulate_for_solver",
         text="Triangulate",
         icon="MOD_TRIANGULATE",
     )
@@ -1280,7 +1312,7 @@ _DEFECT_ROWS = (
         _simple_row(
             "{count} isolated vertex(es), in no face",
             "ERROR",
-            "object.remove_loose_vertices",
+            "s1_object.remove_loose_vertices",
             "Remove Loose Vertices",
             "X",
         ),
@@ -1291,7 +1323,7 @@ _DEFECT_ROWS = (
         _simple_row(
             "{count} hanging seam vertex(es)",
             "ERROR",
-            "object.remove_loose_vertices",
+            "s1_object.remove_loose_vertices",
             "Remove Loose Vertices",
             "X",
         ),
@@ -1302,7 +1334,7 @@ _DEFECT_ROWS = (
         _simple_row(
             "{count} duplicate face(s)",
             "ERROR",
-            "object.delete_duplicate_faces",
+            "s1_object.delete_duplicate_faces",
             "Delete Duplicate Faces",
             "X",
         ),
@@ -1313,7 +1345,7 @@ _DEFECT_ROWS = (
         _simple_row(
             "{count} degenerate (zero-area) face(s)",
             "ERROR",
-            "object.dissolve_degenerate",
+            "s1_object.dissolve_degenerate",
             "Dissolve Degenerate",
             "X",
             pass_threshold=True,
@@ -1378,7 +1410,7 @@ def draw_mesh_cleaning(layout, context):
     col = box.column()
     col.enabled = can_clean(context)
     col.operator(
-        "object.scan_mesh_defects",
+        "s1_object.scan_mesh_defects",
         text="Scan Selected Meshes",
         icon="VIEWZOOM",
     )
@@ -1430,5 +1462,8 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
     clear_scan_report()

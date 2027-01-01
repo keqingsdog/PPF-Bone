@@ -53,6 +53,9 @@ def validate_pin_name_for_write(obj, name):
         capacity = bpy.types.VertexGroup.bl_rna.properties["name"].length_max - 1
         if capacity <= 0 or len(name.encode("utf-8")) > capacity:
             raise PinReferenceError("Pin vertex group name exceeds the supported UTF-8 byte capacity")
+    elif obj.type == "CURVES":
+        if len(name.encode("utf-8")) > 63:
+            raise PinReferenceError("Hair pin attribute name exceeds 63 UTF-8 bytes")
     elif obj.type == "CURVE":
         # IDProperty name limit on the supported Blender runtime; includes prefix.
         if len(("_pin_" + name).encode("utf-8")) > 63:

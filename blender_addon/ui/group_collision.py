@@ -18,12 +18,27 @@ def _group(scene, uid):
 
 def _members(context, uid):
     """Resolve current included members without creating/reassigning identities."""
-    from ..core.uuid_registry import get_object_by_uuid
-    from ..core.bone_selection_parameters import _proxy_owner
     from ..models.bone_bindings import validate_proxy_owner
     group = _group(context.scene, uid)
     entries = []
     seen = set()
+    # One O(N) object index and one O(armature*bone) proxy-owner index per
+    # panel draw, instead of a full bpy.data.objects scan and a full
+    # armature/bone walk for every member. A large group's expanded collision
+    # panel used to repeat O(M*N + M*A*B) RNA scans on every redraw.
+    objects_by_uid: dict[str, list] = {}
+    for obj in bpy.data.objects:
+        obj_uid = obj.get('_s1_solver_uuid')
+        if obj_uid:
+            objects_by_uid.setdefault(str(obj_uid), []).append(obj)
+    proxy_owners: dict[object, list] = {}
+    for arm in context.scene.objects:
+        if arm.type != 'ARMATURE':
+            continue
+        for bone in arm.data.bones:
+            proxy = bone.s1_bone_physics.proxy
+            if proxy is not None:
+                proxy_owners.setdefault(proxy, []).append((arm, bone))
     for assigned in group.assigned_objects:
         if not assigned.included:
             continue
@@ -33,23 +48,24 @@ def _members(context, uid):
         seen.add(body_uid)
         # Even a hot registry owner cannot make a duplicated author ID safe
         # for a group-wide edit. Do not repair duplicate IDs during drawing.
-        matches = [obj for obj in bpy.data.objects if obj.get('_solver_uuid') == body_uid]
+        matches = objects_by_uid.get(body_uid, [])
         if len(matches) != 1:
             raise ValueError(assigned.name + '：对象UUID失效或冲突')
-        obj = get_object_by_uuid(body_uid)
-        if obj is None or context.scene.objects.get(obj.name) != obj or obj.type != 'MESH':
+        obj = matches[0]
+        if context.scene.objects.get(obj.name) != obj or obj.type != 'MESH':
             raise ValueError(assigned.name + '：参与成员必须是当前场景的有效网格')
-        owners = [(arm, bone) for arm in context.scene.objects if arm.type == 'ARMATURE'
-                  for bone in arm.data.bones if bone.ppf_bone_physics.proxy == obj]
-        if obj.get('ppf_bone_proxy_owned') or owners:
-            arm, bone = _proxy_owner(context.scene, obj)
+        owners = proxy_owners.get(obj)
+        if obj.get('s1_bone_proxy_owned') or owners:
+            if len(owners or ()) != 1:
+                raise ValueError(obj.name + '：代理绑定不唯一')
+            arm, bone = owners[0]
             validate_proxy_owner(arm, bone)
-            settings = bone.ppf_bone_physics
+            settings = bone.s1_bone_physics
             if not settings.enabled or settings.proxy != obj or settings.body_uuid != body_uid:
                 raise ValueError(obj.name + '：骨骼代理绑定未参与解算或身份失效')
             entries.append((bone.name, settings, arm))
         else:
-            entries.append((obj.name, obj.ppf_collision_filter, obj))
+            entries.append((obj.name, obj.s1_collision_filter, obj))
     if not entries:
         raise ValueError('此组没有参与解算的成员')
     return group, entries
@@ -76,16 +92,23 @@ def _idle():
         raise ValueError('请先结束当前烘焙或捕获作业，再修改碰撞层')
 
 
-def read_group_state(context, group_uuid):
-    """Read-only tri-state summary: None denotes a mixed field/bit."""
+def _read_group_with_entries(context, group_uuid):
+    """Resolve the group once and return (summary, group, entries)."""
     _group_row, entries = _members(context, group_uuid)
     def common(values):
         values = tuple(values)
         return values[0] if all(value == values[0] for value in values) else None
-    return dict(count=len(entries),
+    state = dict(count=len(entries),
                 enabled=common(bool(settings.collision_filter_enabled) for _, settings, _ in entries),
                 groups=[common(bool(settings.collision_group_layers[i]) for _, settings, _ in entries) for i in range(16)],
                 mask=[common(bool(settings.collision_mask_layers[i]) for _, settings, _ in entries) for i in range(16)])
+    return state, _group_row, entries
+
+
+def read_group_state(context, group_uuid):
+    """Read-only tri-state summary: None denotes a mixed field/bit."""
+    state, _group_row, _entries = _read_group_with_entries(context, group_uuid)
+    return state
 
 
 def edit_group_collision(context, group_uuid, field, value, index=-1, *, assign=None):
@@ -143,7 +166,7 @@ def edit_group_collision(context, group_uuid, field, value, index=-1, *, assign=
 
 
 class PPF_OT_GroupCollisionEdit(bpy.types.Operator):
-    bl_idname = 'ppf.group_collision_edit'
+    bl_idname = 's1_ppf.group_collision_edit'
     bl_label = '统一组成员碰撞层'
     bl_description = '应用到本动力学组所有参与成员；只改此开关或此位，其他位保持；混合位点击统一开启'
     bl_options = {'REGISTER', 'UNDO'}
@@ -170,8 +193,7 @@ def draw_group_collision(layout, context, group, actual_index):
     if body is None:
         return
     try:
-        state = read_group_state(context, group.uuid)
-        row, entries = _members(context, group.uuid)
+        state, row, entries = _read_group_with_entries(context, group.uuid)
         _editable(context, row, entries)
         _idle()
     except (ValueError, RuntimeError) as error:
@@ -204,4 +226,7 @@ def register():
 
 
 def unregister():
-    bpy.utils.unregister_class(PPF_OT_GroupCollisionEdit)
+    try:
+        bpy.utils.unregister_class(PPF_OT_GroupCollisionEdit)
+    except RuntimeError:
+        pass

@@ -990,7 +990,7 @@ mod tests {
     fn rigid_cross_scope_rejects_fem_angular_and_incomplete_bindings() {
         let mut row:crate::soft_joint_gpu::FemJointGpu=unsafe{std::mem::zeroed()};
         row.enabled=1;row.a.kind=crate::soft_joint_gpu::FEM_PDRD;row.b.kind=crate::soft_joint_gpu::FEM_PDRD;
-        let mut owned=crate::soft_joint::OwnedSoftScene{scene_uuid:String::new(),scene_inputs_sha256:String::new(),payload_sha256:String::new(),controlled_vertices:vec![],control_receipt:serde_json::Value::Null,control_events:None,bodies:vec![],wires:vec![],records:vec![row],extensions:None,connected_collision:None,pmx_limit_policy:None};
+        let mut owned=crate::soft_joint::OwnedSoftScene{scene_uuid:String::new(),scene_inputs_sha256:String::new(),payload_sha256:String::new(),controlled_vertices:vec![],control_receipt:serde_json::Value::Null,control_events:None,bodies:vec![],wires:vec![],records:vec![row],extensions:None,connected_collision:None,pmx_limit_policy:None,root_body_indices:vec![]};
         assert!(pure_rigid_cross_rows(&owned));
         owned.records[0].a.kind=crate::soft_joint_gpu::FEM_TET;assert!(!pure_rigid_cross_rows(&owned));
         owned.records[0].a.kind=crate::soft_joint_gpu::FEM_PDRD;owned.records[0].v2.enabled=1;assert!(!pure_rigid_cross_rows(&owned));

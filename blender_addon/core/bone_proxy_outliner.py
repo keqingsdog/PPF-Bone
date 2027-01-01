@@ -14,7 +14,7 @@ _pending = set()
 _FILTERS = ('filter_text', 'use_filter_complete',
             'use_filter_case_sensitive', 'use_filter_object',
             'use_filter_collection', 'use_filter_view_layers')
-_ROOT = 'ppf_bone_proxy_collection_root'
+_ROOT = 's1_bone_proxy_collection_root'
 
 
 def _literal_pattern(name):
@@ -77,9 +77,9 @@ def collapse_container(window, area, container):
     if area.type != 'OUTLINER' or space.display_mode != 'VIEW_LAYER' or any(not hasattr(space, k) for k in fields):
         return False
     arm = container.parent
-    uid = getattr(arm, 'ppf_armature_uuid', '') if arm else ''
+    uid = getattr(arm, 's1_armature_uuid', '') if arm else ''
     if (container.type != 'EMPTY' or not arm or arm.type != 'ARMATURE' or not uid
-            or container.get('ppf_bone_proxy_object_container') != uid):
+            or container.get('s1_bone_proxy_object_container') != uid):
         return False
     ancestor = arm.parent
     while ancestor:
@@ -136,7 +136,7 @@ def _flush():
                         collection = bpy.data.collections.get(collection_name)
                         if collection:
                             for container in collection.objects:
-                                if container.get('ppf_bone_proxy_object_container'):
+                                if container.get('s1_bone_proxy_object_container'):
                                     collapse_container(window, area, container)
                     except (ReferenceError, RuntimeError) as error:
                         # Presentation failure must not invalidate created

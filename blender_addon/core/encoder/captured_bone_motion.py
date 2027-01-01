@@ -12,11 +12,11 @@ _evaluating = None
 _watch = None
 
 
-def _motion_dependencies(scene, *, roots=None, shading_sources=None):
+def _motion_dependencies(scene, *, roots=None, shading_sources=None, dependency_ids=None):
     """Collect RNA IDs reachable from participating rigs and their controllers."""
     pending = list(roots) if roots is not None else [
         obj for obj in scene.objects if obj.type == 'ARMATURE'
-        and any(b.ppf_bone_physics.enabled for b in obj.data.bones)
+        and any(b.s1_bone_physics.enabled for b in obj.data.bones)
     ]
     seen = set()
     unknown = False
@@ -50,6 +50,8 @@ def _motion_dependencies(scene, *, roots=None, shading_sources=None):
             if pointer in seen:
                 continue
             seen.add(pointer)
+            if dependency_ids is not None:
+                dependency_ids.append(item)
             if isinstance(item, bpy.types.Collection):
                 pending.extend(item.objects)
                 pending.extend(item.children)
@@ -58,8 +60,8 @@ def _motion_dependencies(scene, *, roots=None, shading_sources=None):
                 constraints = list(item.constraints)
                 if item.type == 'ARMATURE':
                     constraints.extend(c for bone in item.pose.bones for c in bone.constraints)
-                    pending.extend(b.ppf_bone_physics.proxy for b in item.data.bones
-                                   if b.ppf_bone_physics.enabled)
+                    pending.extend(b.s1_bone_physics.proxy for b in item.data.bones
+                                   if b.s1_bone_physics.enabled)
                 for constraint in constraints:
                     references(constraint)
                 for modifier in item.modifiers:
@@ -99,6 +101,59 @@ def _motion_dependencies(scene, *, roots=None, shading_sources=None):
         except (AttributeError, ReferenceError, RuntimeError, TypeError):
             unknown = True
     return seen, unknown
+
+
+def _modifier_stamp(modifier):
+    values = []
+    for prop in modifier.bl_rna.properties:
+        if prop.is_readonly or prop.type not in {'BOOLEAN', 'INT', 'FLOAT', 'STRING', 'ENUM'}:
+            continue
+        value = getattr(modifier, prop.identifier)
+        if getattr(prop, 'is_array', False):
+            value = tuple(value)
+        elif isinstance(value, set):
+            value = tuple(sorted(value))
+        values.append((prop.identifier, value))
+    points = tuple((point.frame, point.min, point.max)
+                   for point in getattr(modifier, 'control_points', ()))
+    return modifier.type, tuple(values), points
+
+
+def _driver_stamp(items):
+    """Catch driver edits that Blender does not always report as graph updates."""
+    rows = []
+    for item in items:
+        animation = getattr(item, 'animation_data', None)
+        if animation is None:
+            continue
+        for curve in animation.drivers:
+            driver = curve.driver
+            variables = []
+            for variable in driver.variables:
+                targets = []
+                for target in variable.targets:
+                    target_id = target.id
+                    targets.append((target_id.as_pointer() if target_id else 0,
+                                    target.data_path, target.bone_target,
+                                    target.transform_type, target.transform_space))
+                variables.append((variable.name, variable.type, tuple(targets)))
+            rows.append((item.as_pointer(), curve.data_path, curve.array_index,
+                         driver.type, driver.expression, driver.use_self, tuple(variables),
+                         tuple(_modifier_stamp(mod) for mod in curve.modifiers)))
+    return tuple(rows)
+
+
+def _has_driver_modifiers(items):
+    return any(curve.modifiers for item in items
+               for animation in (getattr(item, 'animation_data', None),) if animation
+               for curve in animation.drivers)
+
+
+def _drivers_current(owner):
+    try:
+        return _driver_stamp(owner.dependency_ids) == owner.driver_stamp
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        return False
 
 
 def irrelevant_object_shading(update, obj, shading_sources):
@@ -146,12 +201,15 @@ class CaptureWatch:
         self.scene = bpy.context.scene
         self.playhead = self.scene.frame_current, self.scene.frame_subframe
         self.shading_sources = set()
-        self.dependencies, self.unknown = _motion_dependencies(self.scene, shading_sources=self.shading_sources)
+        self.dependency_ids = []
+        self.dependencies, self.unknown = _motion_dependencies(
+            self.scene, shading_sources=self.shading_sources, dependency_ids=self.dependency_ids)
+        self.driver_stamp = _driver_stamp(self.dependency_ids)
         self.timing = _timing(self.scene)
         _watch = self
 
     def require_current(self):
-        if not self.valid:
+        if not self.valid or not _drivers_current(self):
             raise ValueError(iface_("Bone motion source changed during capture; start capture again"))
 
     def close(self):
@@ -191,7 +249,7 @@ class TransferCaptureWatch(CaptureWatch):
 
 
 class CapturedBoneMotion:
-    def __init__(self, context, proof, document):
+    def __init__(self, context, proof, document, *, start_proxy_frames=None, start_bone_frames=None):
         from .transfer_bone_stage import _callback_token
 
         self.scene = context.scene
@@ -202,21 +260,26 @@ class CapturedBoneMotion:
         self.callbacks = _callback_token()
         self.proof = proof
         self.document = document
+        self.start_proxy_frames = start_proxy_frames
+        self.start_bone_frames = start_bone_frames
         self.valid = True
         self.used = False
         self.pending_proof = None
         self.pending_document = None
         self.shading_sources = set()
-        self.dependencies, self.unknown = _motion_dependencies(self.scene, shading_sources=self.shading_sources)
+        self.dependency_ids = []
+        self.dependencies, self.unknown = _motion_dependencies(
+            self.scene, shading_sources=self.shading_sources, dependency_ids=self.dependency_ids)
+        self.driver_stamp = _driver_stamp(self.dependency_ids)
         self.timing = _timing(self.scene)
 
     def matches_origin(self, context):
         from .transfer_bone_stage import _callback_token
 
-        return (self.valid and context.scene == self.scene and _timing(self.scene) == self.timing
+        return (self.valid and _drivers_current(self)
+                and context.scene == self.scene and _timing(self.scene) == self.timing
                 and context.view_layer.as_pointer() == self.layer
                 and bpy.data.filepath == self.filepath and context.mode == self.mode
-                and (context.scene.frame_current, context.scene.frame_subframe) == self.playhead
                 and _callback_token() == self.callbacks)
 
     def consume(self, context, state, plan):
@@ -225,8 +288,17 @@ class CapturedBoneMotion:
 
         if not self.valid:
             raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
+
+        def author_geometry_changed():
+            try:
+                return transfer_author_geometry_changed()
+            except RuntimeError:
+                # Read-only parameter fingerprint outside a transfer transaction:
+                # there is no deferred author rebuild to report as changed.
+                return False
+
         if (not self.used and _evaluating is self and plan is not None
-                and not transfer_author_geometry_changed()
+                and not author_geometry_changed()
                 and _signature(plan, state, include_scale_sources=False) == self.proof):
             self.used = True
             return self.document
@@ -240,6 +312,111 @@ class CapturedBoneMotion:
         if self.pending_proof is not None:
             self.pending_document = document
 
+    def refresh_start_proxy_frames(self, context):
+        """Adopt author-record stamps rewritten by Transfer's own author sync.
+
+        Matrices stay frozen; only the record stamp is refreshed.  Real edits
+        still invalidate this capture through author_graph_updated before the
+        sync refresh runs, so a stale capture cannot be revived here.
+        """
+        from types import MappingProxyType
+
+        if not self.start_proxy_frames or context.scene != self.scene:
+            return
+        proxies = {}
+        for obj in self.scene.objects:
+            try:
+                if obj.get('s1_bone_proxy_owned', False):
+                    proxies[obj.as_pointer()] = obj
+            except (AttributeError, ReferenceError, RuntimeError, TypeError):
+                return
+        changed = False
+        refreshed = {}
+        for proxy_ptr, entry in self.start_proxy_frames.items():
+            proxy = proxies.get(proxy_ptr)
+            if proxy is None:
+                return
+            try:
+                arm_ptr, arm_uuid, bone_name, old_stamp, matrix = entry
+                stamp = str(proxy.get('s1_bone_author_follow_v1', '') or '')
+                if stamp != old_stamp:
+                    refreshed[proxy_ptr] = (arm_ptr, arm_uuid, bone_name, stamp, matrix)
+                    changed = True
+                else:
+                    refreshed[proxy_ptr] = entry
+            except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+                return
+        if changed:
+            self.start_proxy_frames = MappingProxyType(refreshed)
+
+    def _start_proxy_frames_current(self, context):
+        """Carry frozen start frames across a pending re-publish only if intact."""
+        if not self.start_proxy_frames or context.scene != self.scene:
+            return False
+        if not _drivers_current(self):
+            return False
+        arms = {}
+        proxies = {}
+        for obj in self.scene.objects:
+            try:
+                if (obj.type == 'ARMATURE' and not obj.library
+                        and obj.data is not None and not obj.data.library):
+                    arms[obj.as_pointer()] = obj
+                if obj.get('s1_bone_proxy_owned', False):
+                    proxies[obj.as_pointer()] = obj
+            except (AttributeError, ReferenceError, RuntimeError, TypeError):
+                return False
+        for proxy_ptr, entry in self.start_proxy_frames.items():
+            proxy = proxies.get(proxy_ptr)
+            if proxy is None:
+                return False
+            try:
+                arm_ptr, arm_uuid, bone_name, record_stamp, _matrix = entry
+                arm = arms.get(arm_ptr)
+                if arm is None or arm.s1_armature_uuid != arm_uuid:
+                    return False
+                bone = arm.data.bones.get(bone_name)
+                if bone is None:
+                    return False
+                settings = bone.s1_bone_physics
+                if not settings.enabled or settings.proxy is not proxy:
+                    return False
+                stamp = str(proxy.get('s1_bone_author_follow_v1', '') or '')
+                if stamp != record_stamp:
+                    return False
+            except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+                return False
+        return True
+
+    def _start_bone_frames_current(self, context):
+        """Carry frozen start-frame bone frames only while armatures stay intact."""
+        if not self.start_bone_frames or context.scene != self.scene:
+            return False
+        if not _drivers_current(self):
+            return False
+        arms = {}
+        for obj in self.scene.objects:
+            try:
+                if (obj.type == 'ARMATURE' and not obj.library
+                        and obj.data is not None and not obj.data.library):
+                    arms[obj.as_pointer()] = obj
+            except (AttributeError, ReferenceError, RuntimeError, TypeError):
+                return False
+        for (arm_ptr, arm_uuid, bone_name), _entry in self.start_bone_frames.items():
+            try:
+                arm = arms.get(arm_ptr)
+                if arm is None or arm.s1_armature_uuid != arm_uuid:
+                    return False
+                bone = arm.data.bones.get(bone_name)
+                if bone is None:
+                    return False
+                settings = bone.s1_bone_physics
+                if not settings.enabled or settings.proxy is None:
+                    return False
+            except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+                return False
+        return True
+
     def publish_if_complete(self, context):
         if not self.valid:
             raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
@@ -247,7 +424,10 @@ class CapturedBoneMotion:
             return self
         if not self.matches_origin(context):
             raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
-        publish(context, self.pending_proof, self.pending_document)
+        frames = self.start_proxy_frames if self._start_proxy_frames_current(context) else None
+        bone_frames = self.start_bone_frames if self._start_bone_frames_current(context) else None
+        publish(context, self.pending_proof, self.pending_document,
+                start_proxy_frames=frames, start_bone_frames=bone_frames)
         _captured.used = True
         return _captured
 
@@ -261,18 +441,74 @@ class CapturedBoneMotion:
             self.used = False
 
 
-def publish(context, proof, document):
+def publish(context, proof, document, *, start_proxy_frames=None, start_bone_frames=None):
     global _captured
     clear()
-    _captured = CapturedBoneMotion(context, proof, document)
+    _captured = CapturedBoneMotion(
+        context, proof, document, start_proxy_frames=start_proxy_frames,
+        start_bone_frames=start_bone_frames)
+
+
+def refresh_active_start_proxy_frames(context):
+    """Let an active explicit capture follow Transfer's internal author sync."""
+    owners = []
+    if isinstance(_evaluating, CapturedBoneMotion):
+        owners.append(_evaluating)
+    if _captured is not None and _captured is not _evaluating:
+        owners.append(_captured)
+    for owner in owners:
+        if (owner.valid and owner.scene == context.scene
+                and owner.start_proxy_frames):
+            try:
+                if owner.matches_origin(context):
+                    owner.refresh_start_proxy_frames(context)
+            except (AttributeError, ReferenceError, RuntimeError, TypeError):
+                continue
+
+
+def start_proxy_frames_for(scene, context=None):
+    """Return frozen first-frame proxy placement only for a valid live capture."""
+    if (isinstance(_evaluating, CapturedBoneMotion) and _evaluating.valid
+            and _evaluating.scene == scene and _evaluating.start_proxy_frames):
+        return _evaluating.start_proxy_frames
+    if (_captured is not None and _captured.valid and _captured.scene == scene
+            and _captured.start_proxy_frames
+            and (context is None or _captured.matches_origin(context))
+            and not _has_driver_modifiers(_captured.dependency_ids)):
+        return _captured.start_proxy_frames
+    return None
+
+
+def has_frozen_start_frames(scene):
+    """True while a valid capture with frozen start placement is active."""
+    if (isinstance(_evaluating, CapturedBoneMotion) and _evaluating.valid
+            and _evaluating.scene == scene and _evaluating.start_bone_frames):
+        return True
+    return bool(_captured is not None and _captured.valid
+                and _captured.scene == scene and _captured.start_bone_frames)
+
+
+def start_bone_frames_for(scene, context=None):
+    """Return frozen start-frame bone matrices only for a valid live capture."""
+    if (isinstance(_evaluating, CapturedBoneMotion) and _evaluating.valid
+            and _evaluating.scene == scene and _evaluating.start_bone_frames):
+        return _evaluating.start_bone_frames
+    if (_captured is not None and _captured.valid and _captured.scene == scene
+            and _captured.start_bone_frames
+            and (context is None or _captured.matches_origin(context))
+            and not _has_driver_modifiers(_captured.dependency_ids)):
+        return _captured.start_bone_frames
+    return None
 
 
 def for_transfer(context):
-    if _captured is not None and _captured.matches_origin(context):
-        _captured.used = False
-        _captured.pending_proof = None
-        _captured.pending_document = None
-        return _captured
+    if _captured is not None:
+        if _captured.matches_origin(context) and not _has_driver_modifiers(_captured.dependency_ids):
+            _captured.used = False
+            _captured.pending_proof = None
+            _captured.pending_document = None
+            return _captured
+        clear()
     return None
 
 
@@ -346,22 +582,12 @@ def author_graph_updated(_scene, graph):
             return
 
 
-@persistent
-def author_frame_changed(_scene, _graph=None):
-    owner = _watch or _captured
-    if owner is not None and _evaluating is not owner:
-        # Goo may re-evaluate Python drivers and post a frame notification
-        # without moving the playhead. Relevant graph changes are checked above.
-        current = owner.scene.frame_current, owner.scene.frame_subframe
-        if current != owner.playhead:
-            clear()
 
 
 def register():
     from . import captured_pdrd_motion
     captured_pdrd_motion.register()
-    for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, author_graph_updated),
-                               (bpy.app.handlers.frame_change_post, author_frame_changed)):
+    for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, author_graph_updated),):
         if callback not in handlers:
             handlers.append(callback)
 
@@ -370,7 +596,6 @@ def unregister():
     from . import captured_pdrd_motion
     captured_pdrd_motion.unregister()
     clear()
-    for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, author_graph_updated),
-                               (bpy.app.handlers.frame_change_post, author_frame_changed)):
+    for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, author_graph_updated),):
         if callback in handlers:
             handlers.remove(callback)

@@ -229,13 +229,14 @@ class ConnectionBackend(Protocol):
         progress_cb: Callable | None = None,
         interrupt_cb: Callable | None = None,
         bps_window: float = 3.0,
-    ) -> None:
+    ) -> str | None:
         """Upload (data.pickle, param.pickle) atomically to *project_root*.
 
         Either payload may be empty — the server skips that file — but at
         least one must be non-empty. The server mints a fresh upload_id,
         renames both payloads into place under a single transaction, and
-        dispatches one UploadLanded event.
+        dispatches one UploadLanded event. Co-located uploads return their
+        acknowledged ID. Streaming servers currently acknowledge without an ID.
         """
         ...
 
@@ -567,7 +568,7 @@ def _upload_atomic_via_disk(
     interrupt_cb: Callable | None,
     data_hash: str,
     param_hash: str,
-) -> None:
+) -> str:
     """Write the pickles to disk, then notify the co-located server.
 
     The addon mints the ``upload_id`` and carries it on the notify so
@@ -613,6 +614,7 @@ def _upload_atomic_via_disk(
     )
     if progress_cb:
         progress_cb(1.0, "")
+    return upload_id
 
 
 def _receive_via_disk(
@@ -922,11 +924,30 @@ class WinNativeBackend:
         self, command: str, *, shell: bool = False, cwd: str | None = None,
         timeout: float | None = None,
     ) -> dict:
+        def _decode_output(data: bytes | str | None) -> str:
+            if not data:
+                return ""
+            if isinstance(data, str):
+                return data
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                if os.name == "nt":
+                    try:
+                        return data.decode("oem", errors="replace")
+                    except LookupError:
+                        pass
+                return data.decode("utf-8", errors="replace")
+
         cwd = cwd or self._directory
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
         try:
             process = subprocess.Popen(
                 command, shell=shell, cwd=cwd,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=creationflags,
             )
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
@@ -935,13 +956,13 @@ class WinNativeBackend:
                 stdout, stderr = process.communicate()
                 return {
                     "exit_code": 124,
-                    "stdout": command_lines(stdout.decode()),
+                    "stdout": command_lines(_decode_output(stdout)),
                     "stderr": ["command timed out"],
                 }
             return {
                 "exit_code": process.returncode,
-                "stdout": command_lines(stdout.decode()),
-                "stderr": command_lines(stderr.decode()),
+                "stdout": command_lines(_decode_output(stdout)),
+                "stderr": command_lines(_decode_output(stderr)),
             }
         except Exception as e:
             return {"exit_code": 1, "stdout": [], "stderr": [str(e)]}
@@ -970,7 +991,7 @@ class WinNativeBackend:
                 data_hash=data_hash, param_hash=param_hash,
             )
         else:
-            _upload_atomic_via_disk(
+            return _upload_atomic_via_disk(
                 self.open_channel, project_root, data, param, project_name,
                 progress_cb, interrupt_cb, data_hash, param_hash,
             )
@@ -1000,12 +1021,48 @@ class WinNativeBackend:
         """
         if self._process and self._process.poll() is None:
             pid = self._process.pid
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-            report = KillReport("this machine", self._port, killed=(pid,))
+            error = ""
+            if os.name == "nt":
+                # Kill the whole process tree while the parent is still alive
+                # so child ppf-contact-solver.exe processes inheriting the
+                # listening socket cannot survive as orphans holding the port.
+                taskkill_ok = False
+                try:
+                    res = subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        capture_output=True,
+                        text=True,
+                        encoding="oem",
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=10.0,
+                        check=False,
+                    )
+                    taskkill_ok = res.returncode == 0
+                    if not taskkill_ok:
+                        error = f"taskkill pid {pid} exited {res.returncode}"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    error = f"taskkill pid {pid}: {exc}"
+                if not taskkill_ok and self._process.poll() is None:
+                    try:
+                        self._process.kill()
+                    except OSError as exc:
+                        error = "; ".join(part for part in (error, f"kill pid {pid}: {exc}") if part)
+                try:
+                    self._process.wait(timeout=3)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            else:
+                self._process.terminate()
+                try:
+                    self._process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    try:
+                        self._process.wait(timeout=3)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            report = KillReport("this machine", self._port, killed=(pid,), error=error)
         elif self._process is None:
             report = kill_local_server(self._port)
         else:
@@ -1119,11 +1176,30 @@ class MacNativeBackend:
         self, command: str, *, shell: bool = False, cwd: str | None = None,
         timeout: float | None = None,
     ) -> dict:
+        def _decode_output(data: bytes | str | None) -> str:
+            if not data:
+                return ""
+            if isinstance(data, str):
+                return data
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                if os.name == "nt":
+                    try:
+                        return data.decode("oem", errors="replace")
+                    except LookupError:
+                        pass
+                return data.decode("utf-8", errors="replace")
+
         cwd = cwd or self._directory
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
         try:
             process = subprocess.Popen(
                 command, shell=shell, cwd=cwd,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=creationflags,
             )
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
@@ -1132,13 +1208,13 @@ class MacNativeBackend:
                 stdout, stderr = process.communicate()
                 return {
                     "exit_code": 124,
-                    "stdout": command_lines(stdout.decode()),
+                    "stdout": command_lines(_decode_output(stdout)),
                     "stderr": ["command timed out"],
                 }
             return {
                 "exit_code": process.returncode,
-                "stdout": command_lines(stdout.decode()),
-                "stderr": command_lines(stderr.decode()),
+                "stdout": command_lines(_decode_output(stdout)),
+                "stderr": command_lines(_decode_output(stderr)),
             }
         except Exception as e:
             return {"exit_code": 1, "stdout": [], "stderr": [str(e)]}
@@ -1167,7 +1243,7 @@ class MacNativeBackend:
                 data_hash=data_hash, param_hash=param_hash,
             )
         else:
-            _upload_atomic_via_disk(
+            return _upload_atomic_via_disk(
                 self.open_channel, project_root, data, param, project_name,
                 progress_cb, interrupt_cb, data_hash, param_hash,
             )
@@ -1315,11 +1391,30 @@ class LinuxNativeBackend:
         self, command: str, *, shell: bool = False, cwd: str | None = None,
         timeout: float | None = None,
     ) -> dict:
+        def _decode_output(data: bytes | str | None) -> str:
+            if not data:
+                return ""
+            if isinstance(data, str):
+                return data
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                if os.name == "nt":
+                    try:
+                        return data.decode("oem", errors="replace")
+                    except LookupError:
+                        pass
+                return data.decode("utf-8", errors="replace")
+
         cwd = cwd or self._directory
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
         try:
             process = subprocess.Popen(
                 command, shell=shell, cwd=cwd,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=creationflags,
             )
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
@@ -1328,13 +1423,13 @@ class LinuxNativeBackend:
                 stdout, stderr = process.communicate()
                 return {
                     "exit_code": 124,
-                    "stdout": command_lines(stdout.decode()),
+                    "stdout": command_lines(_decode_output(stdout)),
                     "stderr": ["command timed out"],
                 }
             return {
                 "exit_code": process.returncode,
-                "stdout": command_lines(stdout.decode()),
-                "stderr": command_lines(stderr.decode()),
+                "stdout": command_lines(_decode_output(stdout)),
+                "stderr": command_lines(_decode_output(stderr)),
             }
         except Exception as e:
             return {"exit_code": 1, "stdout": [], "stderr": [str(e)]}
@@ -1363,7 +1458,7 @@ class LinuxNativeBackend:
                 data_hash=data_hash, param_hash=param_hash,
             )
         else:
-            _upload_atomic_via_disk(
+            return _upload_atomic_via_disk(
                 self.open_channel, project_root, data, param, project_name,
                 progress_cb, interrupt_cb, data_hash, param_hash,
             )
@@ -1569,6 +1664,11 @@ def _require_published_port(instance, container: str, port: int) -> None:
         f"machine, so the add-on cannot reach the solver inside it. Recreate "
         f"it with '-p {port}:{port}'."
     )
+
+
+def uses_confirmed_upload_receipts(backend) -> bool:
+    """Only the direct-disk upload path acknowledges its actual upload ID."""
+    return isinstance(backend, (WinNativeBackend, MacNativeBackend, LinuxNativeBackend)) and not _force_tcp()
 
 
 def create_backend(backend_type: str, config: dict) -> ConnectionBackend:

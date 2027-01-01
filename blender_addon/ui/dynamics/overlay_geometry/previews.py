@@ -142,7 +142,7 @@ class DirectionPreviewManager:
         return results
 
 
-def _build_velocity_arrow_batches(scene, view_distance):
+def _build_velocity_arrow_batches(scene, view_distance, *, groups=None):
     """Build arrow + filled mesh overlay for per-object initial velocity visualization.
 
     Returns (batches, labels) where labels is a list of dicts for 2D text rendering.
@@ -154,13 +154,13 @@ def _build_velocity_arrow_batches(scene, view_distance):
     thickness = scale * 0.008
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
+        if not group.preview_velocity:
+            continue
         r, g, b = group.color[:3]
         arrow_color = (r, g, b, 0.8)
         fill_color = (r, g, b, 0.15)
 
-        if not group.preview_velocity:
-            continue
         for assigned in group.assigned_objects:
             if not assigned.included:
                 continue
@@ -352,7 +352,7 @@ def _lock_all_rotation_tris(center, radius, thickness):
     return tris
 
 
-def _build_translation_lock_batches(scene, view_distance):
+def _build_translation_lock_batches(scene, view_distance, *, groups=None):
     """Build the Lock Translation glyphs: a double-headed world-space axis
     arrow per line-locked object, and the six converging arrows of
     `_lock_all_translation_tris` for an object whose center of mass is
@@ -365,7 +365,7 @@ def _build_translation_lock_batches(scene, view_distance):
     arrow_len = view_distance * 0.12
     thickness = max(view_distance * 0.001, 0.001)
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
         if not getattr(group, "preview_lock_translation", False):
             continue
         color = (*group.color[:3], 0.9)
@@ -413,7 +413,7 @@ def _build_translation_lock_batches(scene, view_distance):
     return batches
 
 
-def _build_rotation_lock_batches(scene, view_distance):
+def _build_rotation_lock_batches(scene, view_distance, *, groups=None):
     """Build a world-axis rotation ring + arc for Lock Rotation, or the
     three rings of `_lock_all_rotation_tris` for an object locked against
     rotation about every axis.
@@ -434,7 +434,7 @@ def _build_rotation_lock_batches(scene, view_distance):
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
         if not getattr(group, "preview_lock_translation", False):
             continue
         color = (*group.color[:3], 0.9)

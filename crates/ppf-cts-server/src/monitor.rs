@@ -59,17 +59,24 @@ pub fn spawn_monitor(
     engine: ServerEngine,
     executor: Arc<dyn EffectExecutor>,
 ) -> tokio::task::JoinHandle<()> {
-    let interval_ms = engine.config().monitor_interval_ms;
+    let active_ms = engine.config().monitor_interval_ms.max(1);
+    let idle_ms = engine.config().idle_monitor_interval_ms.max(active_ms);
     let grace_ms = engine.config().solver_startup_grace_ms;
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ctx = MonitorContext::default();
         loop {
-            ticker.tick().await;
             if let Err(e) = tick(&engine, executor.as_ref(), &mut ctx, grace_ms).await {
                 log::error!(target: "ppf::monitor", "monitor tick failed: {e}");
             }
+            let s = engine.state();
+            let sleep_ms = if s.launch_pending
+                || matches!(s.solver, Solver::Running | Solver::Saving)
+            {
+                active_ms
+            } else {
+                idle_ms
+            };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
     })
 }

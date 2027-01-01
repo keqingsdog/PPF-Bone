@@ -269,6 +269,7 @@ _MATERIAL_PARAM_FIELDS = {
     "contact_gap": "contact_gap",
     "contact_offset": "contact_offset",
     "use_group_bounding_box_diagonal": "use_group_bounding_box_diagonal",
+    "relative_contact_per_object": "relative_contact_per_object",
     "contact_gap_rat": "contact_gap_rat",
     "contact_offset_rat": "contact_offset_rat",
     "bend": "bend",
@@ -378,6 +379,8 @@ def validate_material_profile(profile: dict, object_group):
 def apply_material_profile(profile: dict, object_group) -> bool:
     """Apply a material param profile dict after a complete input preflight."""
     targets = validate_material_profile(profile, object_group)
+    if "use_group_bounding_box_diagonal" in profile and "relative_contact_per_object" not in profile:
+        object_group.relative_contact_per_object = False
     for toml_key, prop_name in _MATERIAL_PARAM_FIELDS.items():
         if toml_key in profile:
             value = profile[toml_key]

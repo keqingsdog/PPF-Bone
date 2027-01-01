@@ -6,14 +6,14 @@ Unsupported external mutation of the private anchor is not a supported lifecycle
 import builtins
 import threading
 
-_ANCHOR = '_ppf_native_pin_enum_tokens_v1'
+_ANCHOR = '_s1_native_pin_enum_tokens_v1'
 _SCHEMA = 1
 MAX_TOKENS = 16384
 MAX_STRINGS = 65536
 MAX_STRING_BYTES = 8 * 1024 * 1024
 MAX_NUMBER = 2147483647
 NONE = ('NONE', 'None', 'No proven selection; select a vertex group', 0)
-_HANDLER_TAG = '_ppf_pin_tokens_handler_v1'
+_HANDLER_TAG = '_s1_pin_tokens_handler_v1'
 
 
 def _anchor():

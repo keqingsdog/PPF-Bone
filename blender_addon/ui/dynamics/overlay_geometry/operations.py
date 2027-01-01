@@ -146,7 +146,7 @@ def _build_static_op_batches(group, depsgraph, shader, batches, labels):
                 })
 
 
-def _build_operation_batches(scene, depsgraph, view_distance=10.0):
+def _build_operation_batches(scene, depsgraph, view_distance=10.0, *, groups=None):
     """Build GPU batches and labels for pin operation overlays.
 
     Returns list of (batch, primitive_type, color) tuples. POINTS batches
@@ -161,11 +161,13 @@ def _build_operation_batches(scene, depsgraph, view_distance=10.0):
     batches = []
     labels = []
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
         if group.object_type == "STATIC":
             _build_static_op_batches(
                 group, depsgraph, shader, batches, labels,
             )
+            continue
+        if not group.pin_vertex_groups:
             continue
         from ....core.uuid_registry import resolve_pin
         for pin_ref in group.pin_vertex_groups:
@@ -448,7 +450,7 @@ def _build_operation_batches(scene, depsgraph, view_distance=10.0):
     return batches, labels
 
 
-def _build_pdrd_hinge_batches(scene, depsgraph, view_distance=10.0):
+def _build_pdrd_hinge_batches(scene, depsgraph, view_distance=10.0, *, groups=None):
     """Build hinge-axle gizmos for PDRD bodies with the hinge enabled.
 
     For each included PDRD body whose ``pdrd_hinge_enable`` is set (a per-object
@@ -468,7 +470,7 @@ def _build_pdrd_hinge_batches(scene, depsgraph, view_distance=10.0):
     labels = []
     rgb = (0.2, 0.7, 1.0)  # cyan axle
 
-    for group in iterate_active_object_groups(scene):
+    for group in (groups if groups is not None else iterate_active_object_groups(scene)):
         if group.object_type != "PDRD":
             continue
         if not getattr(group, "pdrd_hinge_visualize", True):

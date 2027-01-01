@@ -14,7 +14,7 @@ _undo_execution_depth=0
 
 
 class PPF_OT_MCPBoneTransaction(bpy.types.Operator):
-    bl_idname='ppf.mcp_bone_transaction'
+    bl_idname='s1_ppf.mcp_bone_transaction'
     bl_label='MCP Bone Edit'
     bl_options={'INTERNAL','UNDO'}
 
@@ -45,16 +45,21 @@ def mark_bone_undo_commit():
 
 
 def register_undo_operator():
+    from ...i18n import ensure_shower1_rna_name
+    ensure_shower1_rna_name(PPF_OT_MCPBoneTransaction)
     bpy.utils.register_class(PPF_OT_MCPBoneTransaction)
 
 
 def unregister_undo_operator():
     if getattr(PPF_OT_MCPBoneTransaction,'is_registered',False):
-        bpy.utils.unregister_class(PPF_OT_MCPBoneTransaction)
+        try:
+            bpy.utils.unregister_class(PPF_OT_MCPBoneTransaction)
+        except RuntimeError:
+            pass
 
 
 def _invoke_undo_operator():
-    return bpy.ops.ppf.mcp_bone_transaction('EXEC_DEFAULT',True)
+    return bpy.ops.s1_ppf.mcp_bone_transaction('EXEC_DEFAULT',True)
 
 
 def bone_undo_transaction(func=None,*,may_delete_proxy=False):
@@ -260,7 +265,7 @@ def preset_operator_state(preset_id,scope,size_mode):
     """Populate the existing UI operator's RNA input, then restore its UI cache."""
     from ...core import bone_preset_library as lib
     document=lib.load_preset(preset_id)
-    state=bpy.context.window_manager.ppf_bone_preset_library
+    state=bpy.context.window_manager.s1_bone_preset_library
     old=dict(entries=[(r.name,r.preset_id,r.valid,r.error) for r in state.entries],active_index=state.active_index,scope=state.scope,size_mode=state.size_mode,status=state.status)
     try:
         state.entries.clear();item=state.entries.add();item.name=document['name'];item.preset_id=preset_id;item.valid=True

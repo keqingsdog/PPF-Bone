@@ -130,7 +130,9 @@ def normalized_param_tree(tree, sealed_target):
         root['keys']=past
     for row in tree.get('blender_bones_v1',{}).get('bindings',[]):
         root_tail(row.get('root_motion'))
-        root_tail(row.get('automatic_parent_anchor_v1',{}).get('root_motion'))
+        anchor = row.get('automatic_parent_anchor_v1')
+        if isinstance(anchor, dict):
+            root_tail(anchor.get('root_motion'))
     return tree
 
 def prepare_request(context, response, from_frame, twist_resume_mode=None):
@@ -144,9 +146,22 @@ def prepare_request(context, response, from_frame, twist_resume_mode=None):
         raise ValueError('RESUME_CAPABILITY_UNAVAILABLE: server does not report sealed horizon')
     if type(from_frame) is not int or from_frame<=0 or target<=from_frame:
         raise ValueError('RESUME_TARGET_INVALID: select nonzero checkpoint earlier than target')
-    producer_preflight(context,commit=False)
+    producer_preflight(context,commit=True)
     pre_mmd_default=[]
-    tree=_build_param_dict(context,pre_mmd_default=pre_mmd_default)
+    from .encoder import captured_bone_motion
+    motion = captured_bone_motion.for_transfer(context)
+    if motion is None:
+        motion = captured_bone_motion.TransferCaptureWatch()
+    try:
+        from .encoder.sampling_scope import sampling_fast_scope
+        with captured_bone_motion.evaluating(motion):
+            with sampling_fast_scope(context):
+                tree=_build_param_dict(context,pre_mmd_default=pre_mmd_default,bone_motion=motion)
+            context.view_layer.update()
+        motion.publish_if_complete(context)
+    finally:
+        if isinstance(motion, captured_bone_motion.TransferCaptureWatch):
+            motion.close()
     if 'solver_mode' in response and response['solver_mode'] != 'strict':
         raise ValueError('RESUME_INPUT_DRIFT: retired or invalid solver mode cannot be resumed')
     if response.get('solver_mode') == 'strict':

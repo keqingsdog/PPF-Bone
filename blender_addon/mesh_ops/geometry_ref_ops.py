@@ -52,7 +52,7 @@ class OBJECT_OT_PickBendReference(Operator):
     copy whose vertices were moved (modifiers / geometry nodes are
     evaluated)."""
 
-    bl_idname = "object.pick_bend_reference"
+    bl_idname = "s1_object.pick_bend_reference"
     bl_label = "Pick Reference Object"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -107,7 +107,7 @@ class OBJECT_OT_PickBendReference(Operator):
 class OBJECT_OT_ClearBendReference(Operator):
     """Clear the bending reference object for the focused shell object."""
 
-    bl_idname = "object.clear_bend_reference"
+    bl_idname = "s1_object.clear_bend_reference"
     bl_label = "Clear Reference Object"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -136,4 +136,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

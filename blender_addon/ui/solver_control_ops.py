@@ -17,7 +17,7 @@ from ..models.console import console
 class SOLVER_OT_ShowConsole(Operator):
     """Show a console window with read-only text."""
 
-    bl_idname = "solver.show_console"
+    bl_idname = "s1_solver.show_console"
     bl_label = "Show Console"
 
     def execute(self, _):
@@ -28,7 +28,7 @@ class SOLVER_OT_ShowConsole(Operator):
 class SOLVER_OT_OpenSessionFolder(Operator):
     """Open the folder holding the solver logs and status record for this run."""
 
-    bl_idname = "solver.open_session_folder"
+    bl_idname = "s1_solver.open_session_folder"
     bl_label = "Open Session Folder"
 
     @classmethod
@@ -62,7 +62,7 @@ class SOLVER_OT_OpenSessionFolder(Operator):
 class SOLVER_OT_Terminate(Operator):
     """Terminate the solver."""
 
-    bl_idname = "solver.terminate"
+    bl_idname = "s1_solver.terminate"
     bl_label = "Terminate"
 
     def execute(self, _):
@@ -73,7 +73,7 @@ class SOLVER_OT_Terminate(Operator):
 class SOLVER_OT_SaveAndQuit(Operator):
     """Save the current state and quit the solver."""
 
-    bl_idname = "solver.save_quit"
+    bl_idname = "s1_solver.save_quit"
     bl_label = "Save and Quit"
 
     @classmethod
@@ -96,7 +96,7 @@ class SOLVER_OT_SaveAndQuit(Operator):
 class SOLVER_OT_UpdateStatus(Operator):
     """Update server status."""
 
-    bl_idname = "solver.update_status"
+    bl_idname = "s1_solver.update_status"
     bl_label = "Update Stat"
 
     @classmethod

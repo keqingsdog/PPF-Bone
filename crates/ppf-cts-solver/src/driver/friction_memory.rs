@@ -855,7 +855,38 @@ pub unsafe fn launch_frozen(
     diagonal: Handle,
     staging: &DeviceStaging,
 ) -> FatalResult<()> {
-    let entries = refs.frozen_capacity;
+    unsafe {
+        launch_frozen_batch(device, refs, x0, x, friction_eps, fixed, force, diagonal,
+                            staging, 0, refs.frozen_capacity)
+    }
+}
+
+/// Embed a disjoint range of the global record. All record indices, including
+/// the frame stiffness destinations, stay relative to the original buffers.
+///
+/// # Safety
+/// Same buffer requirements as [`launch_frozen`]. The staging span belongs to
+/// this batch and must have been closed before a subsequent batch starts.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn launch_frozen_batch(
+    device: &mut impl Device,
+    refs: &FrictionMemoryRefs,
+    x0: Handle,
+    x: Handle,
+    friction_eps: f32,
+    fixed: (Handle, Handle, Handle, u32),
+    force: Handle,
+    diagonal: Handle,
+    staging: &DeviceStaging,
+    first: u32,
+    entries: u32,
+) -> FatalResult<()> {
+    if first > refs.frozen_capacity || entries > refs.frozen_capacity - first {
+        return Err(Fatal::invariant(format!(
+            "frozen friction range first={first} count={entries} exceeds capacity={}",
+            refs.frozen_capacity
+        )));
+    }
     if entries == 0 {
         return Ok(());
     }
@@ -867,7 +898,8 @@ pub unsafe fn launch_frozen(
         record_vertex: refs.record_vertex,
         record_float: refs.record_float,
         record_count: refs.record_count,
-        record_capacity: entries,
+        record_capacity: refs.frozen_capacity,
+        first,
         friction_eps,
         fixed_index,
         fixed_offset,
@@ -888,7 +920,7 @@ pub unsafe fn launch_frozen(
         count: entries,
         seam_arena_count: 0,
     };
-    // Safety: the record holds `entries` slots and the caller vouches for the rest.
+    // Safety: the range was checked above, and the caller vouches for the buffers.
     unsafe { device.launch("friction_memory.frozen_embed", &args, entries) }?;
     Ok(())
 }

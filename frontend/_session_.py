@@ -32,6 +32,7 @@ from tqdm.auto import tqdm
 
 from . import _rust  # type: ignore[attr-defined]
 
+from ._fluid_sim_ import strand_notes
 from ._scene_ import FixedScene
 from ._session_inspect_ import (
     CONSOLE_STYLE,
@@ -343,6 +344,13 @@ class FixedSession:
         }
         if self.fixed_scene is not None:
             keep_checkpoints = preserve_output and any(frame > 0 for frame in self.get.saved())
+            from ._ppf_escape_ import SIDECAR
+            escape_enabled = getattr(self.fixed_scene, "_ppf_escape_enabled", False)
+            if keep_checkpoints and escape_enabled != os.path.isfile(os.path.join(self.info.path, SIDECAR)):
+                raise ValueError("PPF_ESCAPE_RETRANSFER_REQUIRED: 更改脱困设置后请重新传输并从头运行")
+            if keep_checkpoints:
+                from ._mixed_scene_ import validate_preserved_pressure_caps
+                validate_preserved_pressure_caps(self.fixed_scene, self.info.path)
             if keep_checkpoints and not _fresh_remote_build:
                 from ._pdrd_object_motion_ import validate_preserved
                 validate_preserved(self.fixed_scene, self.info.path)
@@ -365,6 +373,8 @@ class FixedSession:
         else:
             raise ValueError("Scene and param must be initialized")
         self._cmd_path = self.export.shell_command(self._param)
+        from ._mixed_scene_ import require_pressure_caps_command
+        require_pressure_caps_command(self.fixed_scene, self.info.path, self._cmd_path)
         from ._restoring_curves_ import active, require_command
         restoring_required = active(getattr(self.fixed_scene, "_restoring_curves_author", None))
         if restoring_required:
@@ -728,6 +738,8 @@ class FixedSession:
             _dump_nvidia_smi(["nvidia-smi"], "nvidia-smi.txt")
             _dump_nvidia_smi(["nvidia-smi", "-q"], "nvidia-smi-q.txt")
 
+        from ._mixed_scene_ import require_pressure_caps_command
+        require_pressure_caps_command(self.fixed_scene, self.info.path, self._cmd_path)
         from ._restoring_curves_ import active as restoring_active, require_command as restoring_require_command
         restoring_present = os.path.isfile(os.path.join(self.info.path, 'bin/restoring_curves_v1.json'))
         if restoring_present or restoring_active(getattr(self.fixed_scene, '_restoring_curves_author', None)):
@@ -1883,6 +1895,8 @@ class Session:
                 fixed_session.start(blocking=True)
         """
         self._fixed_session = FixedSession(self, preserve_output=preserve_output, _fresh_remote_build=_fresh_remote_build)
+        for line in strand_notes(getattr(self._fixed_scene, "_fluid_sim", None)):
+            print(line)
         symlink_name = _rust.session_build_symlink_name(
             self._app_name,
             self._name,

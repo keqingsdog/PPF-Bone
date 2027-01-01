@@ -38,17 +38,22 @@ from ...core.uuid_registry import get_object_by_uuid
 
 @persistent
 def statistics_frame_change_handler(_scene, _depsgraph=None):
+    from ...core.capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
+        return
     from ...core.utils import redraw_all_windows
 
     redraw_all_windows("VIEW_3D")
 
 
 def _assigned_objects(scene):
+    from ._draw_identity import object_resolver
+    resolve = object_resolver()
     for group in iterate_active_object_groups(scene):
         for assigned in group.assigned_objects:
             if not assigned.included or not assigned.uuid:
                 continue
-            yield group, assigned, get_object_by_uuid(assigned.uuid)
+            yield group, assigned, resolve(assigned.uuid)
 
 
 def _format_value(value, channel_id):
@@ -175,7 +180,7 @@ def _statistics_object_items(_self, context):
 
 
 class SCENE_OT_SelectStatisticsObject(Operator):
-    bl_idname = "scene.select_statistics_object"
+    bl_idname = "s1_scene.select_statistics_object"
     bl_label = "Select Statistics Object"
     bl_options = {"INTERNAL"}
 
@@ -229,7 +234,7 @@ def _selected_statistics_uuid(context):
 
 
 class SOLVER_OT_ExportStatisticsCSV(Operator, ExportHelper):
-    bl_idname = "solver.export_statistics_csv"
+    bl_idname = "s1_solver.export_statistics_csv"
     bl_label = "Export Statistics CSV"
     bl_options = {"REGISTER"}
 
@@ -308,7 +313,7 @@ class STATISTICS_PT_Statistics(Panel):
         return classic_visible(context) and cls.content_poll(context)
 
     bl_label = "Object Statistics"
-    bl_idname = "STATISTICS_PT_Statistics"
+    bl_idname = "S1_STATISTICS_PT_Statistics"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = get_category_name()
@@ -324,23 +329,22 @@ class STATISTICS_PT_Statistics(Panel):
         state = get_addon_data(context.scene).state
         manifest = load_manifest()
 
-        objects = list(_assigned_objects(context.scene))
-        if not objects:
+        # The panel displays one selected object. Resolve only that object's
+        # live identity here; the menu resolves all objects when it is opened.
+        assigned = [
+            entry
+            for group in iterate_active_object_groups(context.scene)
+            for entry in group.assigned_objects
+            if entry.included and entry.uuid
+        ]
+        if not assigned:
             layout.label(text=iface_("No dynamics objects"), icon="INFO")
             return
 
         object_uuid = state.statistics_object_uuid
-        object_uuids = {assigned.uuid for _group, assigned, _obj in objects}
-        if object_uuid not in object_uuids:
-            object_uuid = objects[0][1].uuid
-        selected_obj = next(
-            (
-                obj
-                for _group, assigned, obj in objects
-                if assigned.uuid == object_uuid
-            ),
-            None,
-        )
+        if not any(item.uuid == object_uuid for item in assigned):
+            object_uuid = assigned[0].uuid
+        selected_obj = get_object_by_uuid(object_uuid)
         object_name = selected_obj.name if selected_obj is not None else object_uuid
         row = layout.row()
         row.label(text=iface_("Object"))
@@ -434,17 +438,17 @@ classes = (
 
 
 def register():
+    from ...core.handler_utils import register_handler
     for cls in classes:
         _ppf_i18n.register_class(cls)
-    for handler in list(bpy.app.handlers.frame_change_post):
-        if getattr(handler, "__name__", "") == "statistics_frame_change_handler":
-            bpy.app.handlers.frame_change_post.remove(handler)
-    bpy.app.handlers.frame_change_post.append(statistics_frame_change_handler)
+    register_handler(bpy.app.handlers.frame_change_post, statistics_frame_change_handler)
 
 
 def unregister():
-    for handler in list(bpy.app.handlers.frame_change_post):
-        if getattr(handler, "__name__", "") == "statistics_frame_change_handler":
-            bpy.app.handlers.frame_change_post.remove(handler)
+    from ...core.handler_utils import unregister_handler
+    unregister_handler(bpy.app.handlers.frame_change_post, statistics_frame_change_handler)
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

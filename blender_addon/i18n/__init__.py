@@ -7,7 +7,7 @@ import os
 import re
 import bpy
 
-CONTEXT = "PPF_CONTACT_SOLVER"
+CONTEXT = "SHOWER1_CONTACT_SOLVER"
 _HERE = os.path.dirname(__file__)
 _CHOICES = {"AUTO", "zh_HANS", "en_US"}
 _registered = False
@@ -15,7 +15,7 @@ _syncing = False
 _error = ""
 
 def _settings_path():
-    return os.path.join(bpy.utils.user_resource('CONFIG'), 'ppf_contact_solver', 'language.json')
+    return os.path.join(bpy.utils.user_resource('CONFIG'), 'shower1_contact_solver', 'language.json')
 
 def _read_choice():
     try:
@@ -58,9 +58,7 @@ pgettext_tip = pgettext_iface
 iface = pgettext_iface
 
 def tooltip(message):
-    # Blender translates descriptions without a context. A plugin prefix avoids
-    # accidental matches in Blender's built-in catalog, even with global flags on.
-    return 'PPF: ' + iface(message) if message else ''
+    return iface(message) if message else ''
 
 def _build_translations():
     # Never publish plugin entries in Blender's default or Operator contexts.
@@ -173,9 +171,16 @@ def _draw_wrapper(fn):
     wrapped.__defaults__ = fn.__defaults__
     return wrapped
 
+def ensure_shower1_rna_name(cls):
+    """Ensure Blender RNA identifier for *cls* is isolated under SHOWER1_ / S1_."""
+    if not cls.__name__.startswith(('SHOWER1_', 'S1_')):
+        cls.__name__ = 'SHOWER1_' + cls.__name__
+
+
 def register_class(cls):
     """Only addon-owned registration calls use this metadata/draw boundary."""
-    if not cls.__dict__.get('_ppf_localized_class', False):
+    ensure_shower1_rna_name(cls)
+    if not cls.__dict__.get('_s1_localized_class', False):
         cls.bl_translation_context = CONTEXT
         if issubclass(cls, bpy.types.Operator) and not cls.__dict__.get('bl_description') and cls.__doc__:
             cls.bl_description = inspect.getdoc(cls)
@@ -186,7 +191,7 @@ def register_class(cls):
         for key in ('draw','draw_header','draw_header_preset','draw_item','draw_filter'):
             fn = cls.__dict__.get(key)
             if inspect.isfunction(fn): setattr(cls,key,_draw_wrapper(fn))
-        cls._ppf_localized_class = True
+        cls._s1_localized_class = True
     bpy.utils.register_class(cls)
 
 def register():

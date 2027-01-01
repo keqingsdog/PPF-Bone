@@ -5,9 +5,9 @@
 # Fork modifications: register bone physics, author-follow and related extension features.
 
 bl_info = {
-    "name": "ZOZO's Contact Solver",
+    "name": "SHOWER1's Contact Solver",
     "author": "keqingsdog",
-    "version": (1, 0, 76),
+    "version": (1, 1, 0),
     "blender": (4, 2, 0),
     "category": "Physics",
 }
@@ -215,6 +215,11 @@ def _disconnect_on_load(*_args):
     first one.
     """
     _safe_disconnect()
+    try:
+        from .core.fluid_cache import clear_fluid_cache
+        clear_fluid_cache()
+    except Exception:
+        pass
 
 
 def _disconnect_at_exit():
@@ -301,6 +306,20 @@ def _request_cache_heal_on_load(*_args):
 
 
 @persistent
+def _repair_mmd_translation_locks_on_load(*_args):
+    """Repair older saved PMX joints whose zero-width translation locks were
+    encoded as free (bodies would fall freely even with an animated rig)."""
+    try:
+        import bpy  # pyright: ignore
+        from .ops.mmd_physics_import import repair_zero_width_translation_locks
+        for arm in bpy.data.objects:
+            if arm.type == 'ARMATURE' and arm.get('s1_mmd_joints_v1'):
+                repair_zero_width_translation_locks(arm)
+    except Exception:
+        pass
+
+
+@persistent
 def _reconcile_pin_captured_anim_on_load(*_args):
     """load_post hook: sync ``pin_item.has_captured_anim`` flags with
     on-disk ``_pindeform.pc2`` files.
@@ -376,7 +395,7 @@ def register():
     # Both variants own the same ObjectGroup RNA and operator namespace.
     # Refuse coexistence before entering rollback, which would otherwise
     # destroy registrations belonging to an already-enabled PPF Bone.
-    if hasattr(bpy.types.Scene, "zozo_contact_solver") or hasattr(bpy.types.Scene, "ppfmix_cells"):
+    if hasattr(bpy.types.Scene, "shower1_contact_solver") or hasattr(bpy.types.Scene, "s1mix_cells"):
         raise RuntimeError("不能同时启用两套 PPF 插件。请先停用旧「随心配 Dev」、独立混合网格插件或另一套 PPF Bone，再启用此正式版。")
     # A refused controlled reload leaves the existing owner retired. A plain
     # enable must not revive it or partially register classes before failing.
@@ -422,7 +441,7 @@ def _warn_if_cbor2_missing() -> None:
     from .core.module import CBOR2_MISSING_MESSAGE, cbor2_available
     if cbor2_available():
         return
-    print(f"ZOZO's Contact Solver: {CBOR2_MISSING_MESSAGE}")
+    print(f"SHOWER1's Contact Solver: {CBOR2_MISSING_MESSAGE}")
 
 
 def _register_body():
@@ -431,6 +450,8 @@ def _register_body():
     # already localized when the user has interface translation enabled.
     i18n.register()
     state.register()
+    from .core import encode_progress
+    encode_progress.register()
     from .ui import layout
     layout.register()
     main_panel.register()
@@ -534,6 +555,7 @@ def _register_body():
     # existing handlers by __name__ rather than identity so any stale
     # handler from an earlier module generation (pre-reload) gets
     # detected and isn't double-added.
+    from .core.handler_utils import register_handler as _s1_reg_h
     from .core.pc2 import (
         ensure_curve_handler,
         migrate_pc2_on_save,
@@ -543,78 +565,33 @@ def _register_body():
         warn_missing_frames_on_render,
     )
 
-    if not any(
-        getattr(h, "__name__", "") == "migrate_pc2_on_save"
-        for h in bpy.app.handlers.save_post
-    ):
-        bpy.app.handlers.save_post.append(migrate_pc2_on_save)
-
-    if not any(
-        getattr(h, "__name__", "") == "reset_render_counter"
-        for h in bpy.app.handlers.render_init
-    ):
-        bpy.app.handlers.render_init.append(reset_render_counter)
-    if not any(
-        getattr(h, "__name__", "") == "warn_missing_frames_on_render"
-        for h in bpy.app.handlers.render_pre
-    ):
-        bpy.app.handlers.render_pre.append(warn_missing_frames_on_render)
-
-    if not any(getattr(h, "__name__", "") == "_abort_capture_before_save"
-               for h in bpy.app.handlers.save_pre):
-        bpy.app.handlers.save_pre.append(_abort_capture_before_save)
+    _s1_reg_h(bpy.app.handlers.save_post, migrate_pc2_on_save)
+    _s1_reg_h(bpy.app.handlers.render_init, reset_render_counter)
+    _s1_reg_h(bpy.app.handlers.render_pre, warn_missing_frames_on_render)
+    _s1_reg_h(bpy.app.handlers.save_pre, _abort_capture_before_save)
     from .core.encoder import captured_bone_motion
     captured_bone_motion.register()
-    for handlers, callback in (
-        (bpy.app.handlers.save_pre, prepare_mesh_cache_save),
-        (bpy.app.handlers.save_post_fail, rollback_mesh_cache_save),
-    ):
-        if not any(getattr(h, "__name__", "") == callback.__name__ for h in handlers):
-            handlers.append(callback)
-    for handlers, callback in ((bpy.app.handlers.load_pre, _cancel_captures_before_change),
-                               (bpy.app.handlers.undo_pre, _cancel_captures_before_undo),
-                               (bpy.app.handlers.redo_pre, _cancel_captures_before_undo)):
-        if not any(getattr(h, "__name__", "") == callback.__name__ for h in handlers):
-            handlers.append(callback)
+    _s1_reg_h(bpy.app.handlers.save_pre, prepare_mesh_cache_save)
+    _s1_reg_h(bpy.app.handlers.save_post_fail, rollback_mesh_cache_save)
+    _s1_reg_h(bpy.app.handlers.load_pre, _cancel_captures_before_change)
+    _s1_reg_h(bpy.app.handlers.undo_pre, _cancel_captures_before_undo)
+    _s1_reg_h(bpy.app.handlers.redo_pre, _cancel_captures_before_undo)
 
     # Session-id persistence: write the live engine's session id into the
     # scene PropertyGroup just before the user saves, so the id survives
     # close/reopen and can be compared against the remote server to
     # detect orphaned sims on reconnect.
-    if not any(
-        getattr(h, "__name__", "") == "_persist_session_id"
-        for h in bpy.app.handlers.save_pre
-    ):
-        bpy.app.handlers.save_pre.append(_persist_session_id)
+    _s1_reg_h(bpy.app.handlers.save_pre, _persist_session_id)
 
     # Manifest lifecycle: save_post writes into data/<blend-name> only
     # after actual PPF data exists; load_post reads legacy adjacent manifests
     # without migrating them, then reconciles against the current version.
-    if not any(
-        getattr(h, "__name__", "") == "_save_manifest_post"
-        for h in bpy.app.handlers.save_post
-    ):
-        bpy.app.handlers.save_post.append(_save_manifest_post)
-    if not any(
-        getattr(h, "__name__", "") == "_reconcile_manifest_on_load"
-        for h in bpy.app.handlers.load_post
-    ):
-        bpy.app.handlers.load_post.append(_reconcile_manifest_on_load)
-    if not any(
-        getattr(h, "__name__", "") == "_reconcile_pin_captured_anim_on_load"
-        for h in bpy.app.handlers.load_post
-    ):
-        bpy.app.handlers.load_post.append(_reconcile_pin_captured_anim_on_load)
-    if not any(
-        getattr(h, "__name__", "") == "_request_cache_heal_on_load"
-        for h in bpy.app.handlers.load_post
-    ):
-        bpy.app.handlers.load_post.append(_request_cache_heal_on_load)
-    if not any(
-        getattr(h, "__name__", "") == "_disconnect_on_load"
-        for h in bpy.app.handlers.load_pre
-    ):
-        bpy.app.handlers.load_pre.append(_disconnect_on_load)
+    _s1_reg_h(bpy.app.handlers.save_post, _save_manifest_post)
+    _s1_reg_h(bpy.app.handlers.load_post, _reconcile_manifest_on_load)
+    _s1_reg_h(bpy.app.handlers.load_post, _reconcile_pin_captured_anim_on_load)
+    _s1_reg_h(bpy.app.handlers.load_post, _repair_mmd_translation_locks_on_load)
+    _s1_reg_h(bpy.app.handlers.load_post, _request_cache_heal_on_load)
+    _s1_reg_h(bpy.app.handlers.load_pre, _disconnect_on_load)
 
     # atexit: cover Blender shutdown (no quit_pre handler exists). Idempotent
     # under register/unregister churn — atexit dedupes on the function object.
@@ -687,6 +664,11 @@ def _register_body():
 
 
 def unregister():
+    try:
+        from .core.pc2 import close_live_pc2_writers
+        close_live_pc2_writers()
+    except Exception as e:
+        print(f"close_live_pc2_writers failed during unregister: {e}")
     from .core.encoder import cancel_upload_steps
     cancel_upload_steps()
     from .core import rigid_pose as _rigid_pose_recovery
@@ -731,11 +713,11 @@ def unregister():
     except Exception as e:
         print(f"cancel_capture_jobs failed: {e}")
     from .core.encoder import captured_bone_motion
+    from .core.handler_utils import unregister_handler as _s1_unreg_h
     captured_bone_motion.unregister()
     for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
-        for handler in list(handlers):
-            if getattr(handler, "__name__", "") in ("_cancel_captures_before_change", "_cancel_captures_before_undo"):
-                handlers.remove(handler)
+        _s1_unreg_h(handlers, "_cancel_captures_before_change")
+        _s1_unreg_h(handlers, "_cancel_captures_before_undo")
 
     # Deregister any one-shot timers scheduled at register-time that
     # haven't fired yet. After reload they would call into a freed
@@ -761,6 +743,11 @@ def unregister():
         cleanup()
     except Exception as e:
         print(f"Error during engine cleanup: {e}")
+    try:
+        from .core.fluid_cache import clear_fluid_cache
+        clear_fluid_cache()
+    except Exception:
+        pass
 
     # Stop reload server. Do NOT clear the restart-state sentinel in
     # driver_namespace here: _reload_phase1_disable writes it just
@@ -771,61 +758,33 @@ def unregister():
         reload_server.stop()
         reload_server = None
 
-    # Remove handlers. Match by __name__ rather than object identity so
-    # stale handlers from a previous module generation (before reload)
-    # get removed even though the function object they point at no
-    # longer equals the one we just imported.
+    # Remove only handlers owned by this add-on (never touch upstream
+    # ppf_contact_solver or any other coexisting add-on).
     try:
         import bpy  # pyright: ignore
+        from .core.handler_utils import unregister_handler as _s1_unreg_h
         from .core.pc2 import remove_curve_handler
         remove_curve_handler()
         for handler_list in (bpy.app.handlers.frame_change_pre,
                              bpy.app.handlers.frame_change_post,
                              bpy.app.handlers.depsgraph_update_post):
-            for h in list(handler_list):
-                if getattr(h, "__name__", "") in (
-                    # Dead handlers whose names stay in the cleanup list so any
-                    # leftover instance from an older addon generation is swept
-                    # on this reload. ``pin_frame_change_handler`` is the retired
-                    # _pininput.pc2 playback handler; ``invalidate_full_pin_cache``
-                    # was a short-lived full-pin cache invalidator (a
-                    # depsgraph_update_post callback, removed as discouraged).
-                    "curve_frame_change_handler", "pin_frame_change_handler",
-                    "invalidate_full_pin_cache",
-                ):
-                    handler_list.remove(h)
-        for h in list(bpy.app.handlers.save_post):
-            if getattr(h, "__name__", "") == "migrate_pc2_on_save":
-                bpy.app.handlers.save_post.remove(h)
-        for h in list(bpy.app.handlers.save_pre):
-            if getattr(h, "__name__", "") in (
-                "_persist_session_id", "_abort_capture_before_save", "prepare_mesh_cache_save",
-            ):
-                bpy.app.handlers.save_pre.remove(h)
-        for h in list(bpy.app.handlers.save_post_fail):
-            if getattr(h, "__name__", "") == "rollback_mesh_cache_save":
-                bpy.app.handlers.save_post_fail.remove(h)
-        for h in list(bpy.app.handlers.save_post):
-            if getattr(h, "__name__", "") == "_save_manifest_post":
-                bpy.app.handlers.save_post.remove(h)
-        for h in list(bpy.app.handlers.load_post):
-            if getattr(h, "__name__", "") in (
-                "_reconcile_manifest_on_load",
-                "_reconcile_pin_captured_anim_on_load",
-                "_request_cache_heal_on_load",
-            ):
-                bpy.app.handlers.load_post.remove(h)
-        for h in list(bpy.app.handlers.load_pre):
-            if getattr(h, "__name__", "") == "_disconnect_on_load":
-                bpy.app.handlers.load_pre.remove(h)
+            for name in ("curve_frame_change_handler", "pin_frame_change_handler",
+                         "invalidate_full_pin_cache"):
+                _s1_unreg_h(handler_list, name)
+        _s1_unreg_h(bpy.app.handlers.save_post, "migrate_pc2_on_save")
+        for name in ("_persist_session_id", "_abort_capture_before_save", "prepare_mesh_cache_save"):
+            _s1_unreg_h(bpy.app.handlers.save_pre, name)
+        _s1_unreg_h(bpy.app.handlers.save_post_fail, "rollback_mesh_cache_save")
+        _s1_unreg_h(bpy.app.handlers.save_post, "_save_manifest_post")
+        for name in ("_reconcile_manifest_on_load", "_reconcile_pin_captured_anim_on_load",
+                     "_repair_mmd_translation_locks_on_load",
+                     "_request_cache_heal_on_load"):
+            _s1_unreg_h(bpy.app.handlers.load_post, name)
+        _s1_unreg_h(bpy.app.handlers.load_pre, "_disconnect_on_load")
         import atexit as _atexit
         _atexit.unregister(_disconnect_at_exit)
-        for h in list(bpy.app.handlers.render_init):
-            if getattr(h, "__name__", "") == "reset_render_counter":
-                bpy.app.handlers.render_init.remove(h)
-        for h in list(bpy.app.handlers.render_pre):
-            if getattr(h, "__name__", "") == "warn_missing_frames_on_render":
-                bpy.app.handlers.render_pre.remove(h)
+        _s1_unreg_h(bpy.app.handlers.render_init, "reset_render_counter")
+        _s1_unreg_h(bpy.app.handlers.render_pre, "warn_missing_frames_on_render")
     except Exception:
         pass
 
@@ -902,5 +861,7 @@ def unregister():
     dynamics.unregister()
     solver.unregister()
     main_panel.unregister()
+    from .core import encode_progress
+    encode_progress.unregister()
     state.unregister()
     i18n.unregister()

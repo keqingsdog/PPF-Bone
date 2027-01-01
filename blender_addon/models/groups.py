@@ -14,7 +14,7 @@ import bpy  # pyright: ignore
 from .enum_props import dynamic_enum_items
 
 N_MAX_GROUPS = 32
-_ADDON_NAMESPACE = "zozo_contact_solver"
+_ADDON_NAMESPACE = "shower1_contact_solver"
 
 
 def get_addon_data(scene=None):
@@ -45,6 +45,23 @@ def has_addon_data(scene=None):
     return hasattr(scene, _ADDON_NAMESPACE)
 
 
+def _deferred_overlay_redraw():
+    """One-shot redraw after a UI edit callback.
+
+    Blender 4.3-based builds can ignore an immediate ``tag_redraw()`` issued
+    from a property update callback, so the 3D view kept drawing the cached
+    batch until the next unrelated operator (e.g. Transfer) forced a redraw.
+    Tagging again from a zero-delay one-shot timer makes the new overlay
+    version visible without any extra click.
+    """
+    try:
+        from ..core.utils import redraw_all_windows
+        redraw_all_windows("VIEW_3D")
+    except Exception:
+        pass
+    return None
+
+
 def invalidate_overlays():
     """Bump overlay version and tag all viewports for redraw."""
     try:
@@ -54,6 +71,21 @@ def invalidate_overlays():
         pass
     from ..core.utils import redraw_all_windows
     redraw_all_windows("VIEW_3D")
+    # Event-driven overlay refresh: the GPU display producer is one-shot and
+    # asleep at rest, so an actual edit must wake it once.
+    try:
+        from ..ui import bone_overlay
+        bone_overlay.wake_overlay(force=True)
+    except Exception:
+        pass
+    # Low-version safety: schedule one deferred redraw so the viewport is not
+    # left showing a stale overlay batch when an immediate tag_redraw() from
+    # an update callback is dropped (seen on Blender 4.3 Goo Engine builds).
+    try:
+        from ..core import on_demand
+        on_demand.arm(_deferred_overlay_redraw, 0.0)
+    except Exception:
+        pass
 
 
 # Centralized default values for ObjectGroup properties
@@ -159,6 +191,8 @@ OBJECT_GROUP_DEFAULTS = {
     "enable_inflate": False,
     "inflate_pressure": 0.0,
     "force_field_weight": 1.0,
+    "fluid_sim": "",
+    "fluid_strand_diameter": 8e-5,
     "enable_plasticity": False,
     "plasticity": 0.5,
     "plasticity_threshold": 0.0,
@@ -396,7 +430,7 @@ def iterate_object_groups(scene):
     """
     root = get_addon_data(scene)
     entries = [(slot, 0, group) for slot, group in enumerate(iterate_user_object_groups(scene))]
-    entries.extend((int(group.get('ppf_bone_legacy_slot', N_MAX_GROUPS + index)), 1, group)
+    entries.extend((int(group.get('s1_bone_legacy_slot', N_MAX_GROUPS + index)), 1, group)
                    for index, group in enumerate(root.bone_material_groups))
     for _, _, group in sorted(entries, key=lambda item: item[:2]):
         yield group
@@ -459,25 +493,25 @@ def migrate_bone_material_groups(scene):
         if arm.type != 'ARMATURE':
             continue
         for bone in arm.data.bones:
-            settings = bone.ppf_bone_physics
+            settings = bone.s1_bone_physics
             slot = get_group_slot_index(scene, settings.group_uuid) if settings.group_uuid else None
             if slot is None:
                 continue
             group = getattr(root, f'object_group_{slot}')
-            if any(path.startswith(f'zozo_contact_solver.object_group_{slot}.') for path in legacy_paths):
+            if any(path.startswith(f'shower1_contact_solver.object_group_{slot}.') for path in legacy_paths):
                 continue
             proxy = settings.proxy
             if not (group.active and group.object_type == 'PDRD' and proxy
-                    and proxy.get('ppf_bone_proxy_owned')
-                    and proxy.get('_solver_uuid') == settings.body_uuid
-                    and proxy.get('ppf_bone_uuid') == settings.bone_uuid
+                    and proxy.get('s1_bone_proxy_owned')
+                    and proxy.get('_s1_solver_uuid') == settings.body_uuid
+                    and proxy.get('s1_bone_uuid') == settings.bone_uuid
                     and len(group.assigned_objects) == 1
                     and group.assigned_objects[0].uuid == settings.body_uuid):
                 continue
             target = root.bone_material_groups.add()
             try:
                 _copy_group_rna(group, target)
-                target['ppf_bone_legacy_slot'] = slot
+                target['s1_bone_legacy_slot'] = slot
             except Exception:
                 root.bone_material_groups.remove(len(root.bone_material_groups) - 1)
                 raise
@@ -496,6 +530,25 @@ def remove_bone_material_group(scene, group_uuid):
             collection.remove(index)
             return True
     return False
+
+
+def remove_bone_material_groups(scene, group_uuids):
+    """Bulk-remove dedicated bone material groups in one reverse-index pass.
+
+    The item is destroyed by the collection itself, so resetting every RNA
+    field first is both redundant and O(N^2) over a large batch of deleted
+    proxies. Only immutable UUID strings are retained between the scan and
+    the mutation pass because removal relocates later RNA storage.
+    """
+    targets = {str(value) for value in group_uuids if value}
+    if not targets:
+        return 0
+    collection = get_addon_data(scene).bone_material_groups
+    remove_indices = [index for index, group in enumerate(collection)
+                      if group.uuid in targets]
+    for index in reversed(remove_indices):
+        collection.remove(index)
+    return len(remove_indices)
 
 
 def iterate_active_object_groups(scene):

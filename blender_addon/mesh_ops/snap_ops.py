@@ -82,9 +82,9 @@ def _get_pair_contact_gaps(scene, obj_a, obj_b):
     for group in iterate_active_object_groups(scene):
         for assigned in group.assigned_objects:
             if uid_a and assigned.uuid == uid_a:
-                gap_a = sum(group_contact_lengths(group))
+                gap_a = sum(group_contact_lengths(group, obj=obj_a))
             elif uid_b and assigned.uuid == uid_b:
-                gap_b = sum(group_contact_lengths(group))
+                gap_b = sum(group_contact_lengths(group, obj=obj_b))
     return gap_a, gap_b
 
 
@@ -422,18 +422,25 @@ def _build_explicit_cross_stitch(scene, obj_a, obj_b, threshold):
 
 def _snap_pair(operator, context, obj_a, obj_b):
     """New real pair and its curve authority form one undoable transaction."""
-    from ..ops.restoring_curve_operators import read_state,write_state,snapshot_rna,restore_rna
+    from ..ops.restoring_curve_operators import (
+        prune_orphan_entries,
+        read_state,
+        restore_rna,
+        snapshot_rna,
+        write_state,
+    )
     from ..ops.restoring_curves import add_new_common
     from ..models.restoring_curves import pair_identity
     from ..core.uuid_registry import get_object_uuid
-    state=get_addon_data(context.scene).state;owner=context.scene.ppf_restoring_curves
+    state=get_addon_data(context.scene).state;owner=context.scene.s1_restoring_curves
     if not obj_a or not obj_b:return _snap_pair_impl(operator,context,obj_a,obj_b)
     ids=(get_object_uuid(obj_a),get_object_uuid(obj_b))
     existing=next((p for p in state.merge_pairs if {p.object_a_uuid,p.object_b_uuid}==set(ids)),None)
     new_id=pair_identity() if existing is None else None
     dormant=owner.mode=='LEGACY' and bool(owner.document_json or owner.editor_target_json or len(owner.nodes))
     previous={'mode':'LEGACY','document':None} if dormant else read_state(context.scene)
-    candidate=add_new_common(previous,[{'kind':'STITCH_PAIR','pair_id':new_id}] if new_id else [],
+    pruned=prune_orphan_entries(context.scene,previous)
+    candidate=add_new_common(pruned,[{'kind':'STITCH_PAIR','pair_id':new_id}] if new_id else [],
                              [p.pair_id for p in state.merge_pairs]+([new_id] if new_id else []),
                              has_draft=dormant or bool(owner.editor_target_json or len(owner.nodes)))
     author_snapshot=snapshot_rna(owner)
@@ -614,18 +621,20 @@ def _snap_pair_impl(operator, context, obj_a, obj_b, planned_pair_id=None):
 class OBJECT_OT_SnapToVertices(Operator):
     """Snap object A to object B based on nearest vertices"""
 
-    bl_idname = "object.snap_to_vertices"
+    bl_idname = "s1_object.snap_to_vertices"
     bl_label = "Snap A to B"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
+        from ..ui.state import snap_items_scope
         state = get_addon_data(context.scene).state
-        return (
-            state.snap_object_a != "NONE"
-            and state.snap_object_b != "NONE"
-            and state.snap_object_a != state.snap_object_b
-        )
+        with snap_items_scope(context):
+            obj_a = state.snap_object_a
+            if obj_a == "NONE":
+                return False
+            obj_b = state.snap_object_b
+            return obj_b != "NONE" and obj_a != obj_b
 
     def execute(self, context):
         from ..core.uuid_registry import get_object_by_uuid
@@ -642,7 +651,7 @@ class OBJECT_OT_ResnapMergePair(Operator):
     indices (useful after the addon's curve sampling rule changes or
     after edits that invalidated the cached cross-stitch JSON)."""
 
-    bl_idname = "object.resnap_merge_pair"
+    bl_idname = "s1_object.resnap_merge_pair"
     bl_label = "Re-snap"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -672,7 +681,7 @@ class OBJECT_OT_ResnapMergePair(Operator):
 class OBJECT_OT_PickSnapObject(Operator):
     """Set snap object from the active selection"""
 
-    bl_idname = "object.pick_snap_object"
+    bl_idname = "s1_object.pick_snap_object"
     bl_label = "Pick from Selection"
 
     target: _ppf_props.StringProperty(options={'HIDDEN'})  # pyright: ignore  # "A" or "B"
@@ -716,4 +725,7 @@ def register():
 
 def unregister():
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

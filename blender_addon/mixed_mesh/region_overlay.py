@@ -117,7 +117,7 @@ def draw_targets(context, state):
                 continue
             # Don't tint twice when the source and a copied surface coincide.
             candidates = (src,)
-            if getattr(active, "ppfmix_source", None) == src and active.type == "MESH":
+            if getattr(active, "s1mix_source", None) == src and active.type == "MESH":
                 candidates = (src, active) if src.mode == "EDIT" else (active, src)
             for obj in candidates:
                 if obj.mode not in {"OBJECT", "EDIT"} or obj.hide_viewport:
@@ -259,8 +259,8 @@ def _mesh_geometry(obj, mesh, edit, selection, slots=None):
                 elif name == "STATIC":
                     # Legacy volumes and ordinary Static plates used to share
                     # one palette entry. Keep each user's new swatch separate.
-                    src = getattr(obj, "ppfmix_source", None) or obj
-                    cfg = getattr(src, "ppfmix_settings", None)
+                    src = getattr(obj, "s1mix_source", None) or obj
+                    cfg = getattr(src, "s1mix_settings", None)
                     kinds = {s.kind: s.uid for s in getattr(cfg, "material_slots", ())}
                     if "STATIC_VOLUME" in kinds:
                         layer = np.where(plate, kinds.get("FIXED_FACE", 0), kinds["STATIC_VOLUME"])
@@ -453,8 +453,8 @@ def _overrides(obj):
     # Read at draw time, not when geometry batches are cached. A picker edit
     # never rebuilds GPU geometry. ID 0 belongs to the first slot of the type.
     colors, seen = {}, set()
-    src = getattr(obj, "ppfmix_source", None) or obj
-    for slot in src.ppfmix_settings.material_slots:
+    src = getattr(obj, "s1mix_source", None) or obj
+    for slot in src.s1mix_settings.material_slots:
         if slot.kind in {"STATIC", "FIXED"}:
             continue
         name = _ROLE.get(slot.kind, slot.kind)
@@ -719,6 +719,9 @@ def _redraw_pending_edit():
 
 @persistent
 def _invalidate(scene, graph):
+    from ..core.capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active():
+        return
     if not _cache:
         return
     geometry, edit_only = set(), set()

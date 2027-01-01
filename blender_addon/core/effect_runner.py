@@ -29,10 +29,10 @@ from typing import TYPE_CHECKING
 import numpy
 
 from ..models.console import console
-from .backends import ConnectionBackend, create_backend
+from .backends import ConnectionBackend, create_backend, uses_confirmed_upload_receipts
 from .connection import NATIVE_BACKENDS, remote_target_dir
 from .derived import is_sim_running_from_response
-from .state import Activity, Phase, Server
+from .state import Activity, Phase, Server, Solver
 from .gpu_devices import AUTOMATIC, describe_launch, shell_prefix
 from .effects import (
     DoClearAnimation,
@@ -93,6 +93,17 @@ if TYPE_CHECKING:
 # Live polls may outpace a paused artist for minutes. Leave accepted solver
 # frames on the backend and download them in order as the main thread drains.
 _LIVE_PENDING_FRAME_LIMIT = 16
+
+# Consecutive zero-progress windows the live backlog tolerates while the
+# solver is still running. During a run files land progressively, so a window
+# that finds its frames missing yet is retried once the next status arrives.
+_LIVE_BACKLOG_ACTIVE_RETRIES = 3
+# After the solver has finished the remaining frames are expected to be on
+# the backend; the post-finish drain (backfill) gets a longer bounded miss
+# budget before it stops on its own. Truly missing frames are not retried
+# forever: once exhausted the backlog waits for an explicit Fetch / Resume.
+_LIVE_BACKLOG_BACKFILL_RETRIES = 10
+_LIVE_BACKLOG_RETRY_DELAY_S = 0.5
 
 
 def _server_join(backend, *parts: str) -> str:
@@ -260,6 +271,9 @@ class EffectRunner:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+        from .fetch_pulse import FetchPulse
+        self._fetch_pulse = FetchPulse(lambda request, ticket, generation:
+            self._engine.state.fetch_request_id == request and self._fetch_job_current(ticket, generation))
         self._resume_fence = None
         self._backend: ConnectionBackend | None = None
         self._interrupt = threading.Event()
@@ -322,6 +336,7 @@ class EffectRunner:
         self._cmd_queue: list[tuple] = []      # [(fn, args), ...]
         self._poll_slot: tuple | None = None   # (fn, args) or None
         self._io_lock = threading.Lock()       # Protects _cmd_queue + _poll_slot
+        self._job_active = False               # Worker currently executes a job
         self._work_event = threading.Event()   # Wakes the worker
         self._lifecycle_lock = threading.Lock()
         self._desired_running = True
@@ -360,6 +375,8 @@ class EffectRunner:
         self._anim_bone_bindings: dict | None = None
         self._anim_statistics_manifest: bytes | None = None
         self._anim_statistics_zero_fetched = False
+        self._anim_fluid_sim_names: list[str] | None = None
+        self._anim_fluid_zero_fetched = False
         # The upload the three session artifacts above were downloaded
         # for. They are fetched only while unset, so without an identity
         # they outlive the dataset they describe; see
@@ -1213,10 +1230,18 @@ class EffectRunner:
         with self._lifecycle_commit() as current:
             if not current:
                 raise _LifecycleRetired()
+        kwargs = self._fetch_pulse.wrap_receive(fn, kwargs)
         result = fn(*args, **kwargs)
         if not self._execution_current():
             raise _LifecycleRetired()
         return result
+
+    def _run_fetch_with_progress(self, request_id, ticket, generation, fn, *args):
+        with self._fetch_pulse.bind(request_id, ticket, generation):
+            return fn(*args)
+
+    def fetch_progress_token(self, request_id):
+        return self._fetch_pulse.snapshot(request_id)
 
     def _owned_interrupt(self, callback):
         origin = self._engine.current_event_origin()
@@ -1514,8 +1539,19 @@ class EffectRunner:
                 self._collision_invalidate(discard=True)
                 try:
                     current = self._collision_main_snapshot(rebuild_cold=False)
-                    uploaded = collision_receipt.uploaded_contract(pm)
-                    body_upload = body_control_receipt.uploaded_contract(pm)
+                    authored = collision_receipt.uploaded_param_payload(pm)
+                    uploaded = collision_receipt.required_contract(authored.get("collision_filter_v1"))
+                    body_upload = body_control_receipt.uploaded_contract_from_param(authored)
+                    drives = (
+                        authored.get("pdrd-animation-channels", {}),
+                        authored.get("pdrd-object-force-v1", {}),
+                        authored.get("pdrd-object-spring-v1", {}),
+                    )
+                    object_motion = any(drives)
+                    springs = bool(drives[2])
+                    reference_motion = bool(authored.get("pdrd-reference-frames-v1")) or any(
+                        row.get("reference_body_uuid") for mode in drives for row in mode.values()
+                    )
                     if (body_upload is not None) != (self._body_intent_hash is not None):
                         body_control_receipt.fail("encoded body request differs from current authorship")
                     if body_upload and body_upload[2] != self._body_intent_hash:
@@ -1539,10 +1575,10 @@ class EffectRunner:
                     self._collision_reject(exc, self._collision_ticket())
                     return
                 ticket = self._collision_ticket()
-                if expected_connection is None:
-                    self._submit_cmd(self._do_upload_atomic, pr, d, pm, dh, ph, ticket)
-                else:
-                    self._submit_cmd(self._do_upload_atomic, pr, d, pm, dh, ph, ticket, expected_connection)
+                self._submit_cmd(
+                    self._do_upload_atomic, pr, d, pm, dh, ph, ticket,
+                    (object_motion, springs, reference_motion), expected_connection,
+                )
 
             case DoReceiveData(remote_path=p):
                 self._submit_cmd(self._do_receive_data, p)
@@ -1560,7 +1596,9 @@ class EffectRunner:
                 with self._collision_lock:
                     _map_ticket = self._collision_ticket()
                     _map_generation = self._anim_map_generation
-                self._submit_cmd(self._do_fetch_map, r, _map_ticket, _map_generation)
+                self._submit_cmd(self._run_fetch_with_progress, self._engine.state.fetch_request_id,
+                                 _map_ticket, _map_generation, self._do_fetch_map,
+                                 r, _map_ticket, _map_generation)
 
             case DoFetchFrames(root=r, frame_count=fc, already_fetched=_af, only_latest=ol,
                                fetch_generation=me):
@@ -1572,6 +1610,15 @@ class EffectRunner:
                 # which keeps ordinary wire behavior unchanged.
                 if me >= 0 and me != self._anim_map_generation:
                     return
+                live_upload = None
+                if ol and uses_confirmed_upload_receipts(self._backend):
+                    live_upload = self._engine.state.server_upload_id
+                    import bpy
+                    from .fetch_identity import require_scene_upload
+                    try:
+                        require_scene_upload(bpy.context.scene, self._project_name, live_upload)
+                    except ValueError:
+                        return
                 # Re-read current local authorship before any frame is handed to
                 # the animation. Automatic live preview waits for an explicit
                 # operation to rebuild a cold scene's receipt expectation.
@@ -1612,19 +1659,29 @@ class EffectRunner:
                     _frame_ticket = self._collision_ticket()
                     _frame_generation = self._anim_map_generation
                 if ol:
+                    sim_running = self._engine.state.solver in (
+                        Solver.RUNNING, Solver.STARTING, Solver.SAVING)
                     with self._anim_lock:
                         record = self._live_backlog
                         if (record is None or record["root"] != r
                                 or record["ticket"] != _frame_ticket
                                 or record["generation"] != _frame_generation
+                                or record.get("upload_id") != live_upload
                                 or record["fetched"] is not self._fetched):
                             record = {"root": r, "target": fc,
                                       "ticket": _frame_ticket,
                                       "generation": _frame_generation,
+                                      "upload_id": live_upload,
                                       "fetched": self._fetched, "queued": False,
                                       "blocked": False, "status_serial": 1,
                                       "first": None, "retries": 0, "retry_at": 0.0,
                                       "validation_failures": 0, "validation_exhausted": False,
+                                      # Post-finish backfill mode: the solver has
+                                      # left RUNNING, so any still-missing frames are
+                                      # expected on the backend and get a longer
+                                      # bounded miss budget before stopping.
+                                      "backfill": not sim_running,
+                                      "exhausted": False, "done": False,
                                       "origin_scene_pointer": self._scene_pointer()}
                             self._live_backlog = record
                         else:
@@ -1633,15 +1690,24 @@ class EffectRunner:
                             # after an absent or not-yet-published file.
                             record["status_serial"] += 1
                             record["blocked"] = False
-                        if (record["validation_exhausted"] or record["queued"] or len(self._anim_frames)
+                            record["exhausted"] = False
+                            record["done"] = False
+                            record["backfill"] = not sim_running
+                        if (record["validation_exhausted"] or record["exhausted"]
+                                or record["done"] or record["queued"]
+                                or len(self._anim_frames)
                                 >= _LIVE_PENDING_FRAME_LIMIT
                                 or not self._live_missing_locked(record)):
                             return
                         record["queued"] = True
-                    self._submit_cmd(self._do_live_fetch_window, record)
+                    if not self._submit_cmd(self._do_live_fetch_window, record):
+                        with self._anim_lock:
+                            if self._live_backlog is record:
+                                record["queued"] = False
                 else:
-                    self._submit_cmd(self._do_fetch_frames, r, fc, self._fetched,
-                                     False, _frame_ticket, _frame_generation)
+                    self._submit_cmd(self._run_fetch_with_progress, self._engine.state.fetch_request_id,
+                                     _frame_ticket, _frame_generation, self._do_fetch_frames,
+                                     r, fc, self._fetched, False, _frame_ticket, _frame_generation)
 
             # -- Exec (command) --
             case DoExec(command=c, shell=s):
@@ -1655,7 +1721,14 @@ class EffectRunner:
                 self._interrupt.clear()
 
             case DoClearAnimation():
+                from .client import clear_animation_caches
+                clear_animation_caches()
                 self._collision_invalidate()
+                try:
+                    from . import rigid_pose as _rigid_pose
+                    _rigid_pose.begin_bone_pose_generation(reason="clear_or_new_run")
+                except Exception:
+                    pass
                 with self._anim_lock:
                     self._anim_frames.clear()
                     self._anim_total = 0
@@ -1663,12 +1736,22 @@ class EffectRunner:
                     # Replace the identity in-flight jobs captured, so a stale
                     # worker cannot append into the newly cleared context.
                     self._fetched = []
+                    # Drop the live backlog together with the buffer: its
+                    # recorded target/fetched list belong to the previous
+                    # epoch, and the identity guard below would otherwise
+                    # leave a stale record parked in the state machine.
+                    self._live_backlog = None
 
             case DoResetAnimationBuffer():
                 fence = self._resume_fence
                 if fence is not None and fence["active"] is None:
                     self._engine.dispatch(FetchFailed(reason="RESUME_GENERATION_PENDING: wait for the resumed native generation"))
                     return
+                try:
+                    from . import rigid_pose as _rigid_pose
+                    _rigid_pose.begin_bone_pose_generation(reason="new_fetch")
+                except Exception:
+                    pass
                 self._collision_invalidate()
                 self._anim_legacy_context = None
                 self._anim_legacy_approved = False
@@ -1690,8 +1773,16 @@ class EffectRunner:
                     self._anim_bone_bindings = None
                     self._anim_statistics_manifest = None
                     self._anim_statistics_zero_fetched = False
+                    self._anim_fluid_sim_names = None
+                    self._anim_fluid_zero_fetched = False
                     self._anim_upload_id = None
                     self._fetched = []
+                    self._live_backlog = None
+                try:
+                    from .fluid_cache import clear_fluid_cache
+                    clear_fluid_cache()
+                except Exception:
+                    pass
 
             # -- Terminate / Save-and-quit (commands) --
             case DoTerminate():
@@ -1708,6 +1799,13 @@ class EffectRunner:
                 self._redraw()
 
     # -- animation buffer access (called from main thread) --
+
+    def has_inflight_work(self) -> bool:
+        """True while the I/O worker has queued, polling or running work."""
+        with self._io_lock:
+            if self._cmd_queue or self._poll_slot is not None or self._job_active:
+                return True
+        return False
 
     def has_pending_animation_frames(self) -> bool:
         """True while frames wait to be applied (main thread).
@@ -1727,11 +1825,23 @@ class EffectRunner:
                 return (self._anim_map_generation, self._anim_upload_id)
 
     def _live_missing_locked(self, record):
+        if record.get("done"):
+            return False
         first = record.get("first")
         if first is None:
             return True
         downloaded = set(record["fetched"])
         return any(i not in downloaded for i in range(first, record["target"] + 1))
+
+    @staticmethod
+    def _live_backlog_budget(record) -> int:
+        """Consecutive zero-progress windows tolerated for this record.
+
+        Post-finish backfill mode gets the longer budget; the in-run live
+        preview keeps the original tight one.
+        """
+        return (_LIVE_BACKLOG_BACKFILL_RETRIES if record.get("backfill")
+                else _LIVE_BACKLOG_ACTIVE_RETRIES)
 
     def live_fetch_paused(self, scene=None) -> bool:
         """Read-only UI status for exhausted live validation retries."""
@@ -1747,27 +1857,47 @@ class EffectRunner:
         with self._anim_lock:
             record = self._live_backlog
             if (record is None or record["fetched"] is not self._fetched
-                    or record["validation_exhausted"]):
+                    or record["validation_exhausted"] or record.get("exhausted")
+                    or record.get("done")):
                 return False
-            return (record["queued"] or (self._live_missing_locked(record)
-                    and (not record["blocked"] or record["retries"] < 3)))
+            if record["queued"]:
+                return True
+            if not self._live_missing_locked(record):
+                return False
+            if record["blocked"]:
+                return record["retries"] < self._live_backlog_budget(record)
+            return True
 
     def continue_live_backlog(self) -> bool:
         """Queue one remote window once the main thread has freed capacity."""
         with self._anim_lock:
             record = self._live_backlog
             if (record is None or record["fetched"] is not self._fetched
-                    or record["validation_exhausted"] or record["queued"]
+                    or record["validation_exhausted"] or record.get("exhausted")
+                    or record.get("done") or record["queued"]
                     or len(self._anim_frames) >= _LIVE_PENDING_FRAME_LIMIT
                     or not self._live_missing_locked(record)):
                 return False
             if record["blocked"]:
-                if record["retries"] >= 3 or time.monotonic() < record["retry_at"]:
+                budget = self._live_backlog_budget(record)
+                if record["retries"] >= budget:
+                    # Consecutive misses over budget: stop polling this backlog
+                    # on our own. An explicit Fetch / Resume re-arms it via
+                    # ``retry_live_backlog``; genuinely missing frames are not
+                    # retried forever.
+                    record["exhausted"] = True
+                    console.write("Live cache still has unavailable frames; manual Fetch can retry")
+                    return False
+                if time.monotonic() < record["retry_at"]:
                     return False
                 record["retries"] += 1
                 record["blocked"] = False
             record["queued"] = True
-        self._submit_cmd(self._do_live_fetch_window, record)
+        if not self._submit_cmd(self._do_live_fetch_window, record):
+            with self._anim_lock:
+                if self._live_backlog is record:
+                    record["queued"] = False
+            return False
         return True
 
     def retry_live_backlog(self) -> None:
@@ -1776,6 +1906,8 @@ class EffectRunner:
             if self._live_backlog is not None:
                 self._live_backlog["status_serial"] += 1
                 self._live_backlog["blocked"] = False
+                self._live_backlog["exhausted"] = False
+                self._live_backlog["done"] = False
                 self._live_backlog["validation_failures"] = 0
                 self._live_backlog["validation_exhausted"] = False
                 self._live_backlog["retries"] = 0
@@ -1783,24 +1915,42 @@ class EffectRunner:
 
     def _do_live_fetch_window(self, record):
         with self._anim_lock:
+            # If the consumer queue is already full there is no room for this
+            # window's frames. Skip the worker without penalizing the record:
+            # a capacity-zero no-progress run used to be marked blocked, which
+            # burned the retry budget and stranded the remaining frames after
+            # the Run finished. The next pump tick re-checks after draining.
+            capacity = max(0, _LIVE_PENDING_FRAME_LIMIT - len(self._anim_frames))
             before = len(record["fetched"])
             status_serial = record["status_serial"]
+            if capacity <= 0:
+                record["queued"] = False
+                return
         try:
             self._do_fetch_frames(record["root"], record["target"],
                                   record["fetched"], True, record["ticket"],
                                   record["generation"])
         finally:
             with self._anim_lock:
-                if self._live_backlog is record:
-                    if len(record["fetched"]) == before:
-                        # Suppress 10 Hz polling of a missing frame. A new
-                        # status or explicit Resume changes status_serial.
-                        record["blocked"] = (record["status_serial"]
-                                             == status_serial)
-                        record["retry_at"] = time.monotonic() + 0.5
-                        if record["retries"] >= 3:
-                            console.write("Live cache still has unavailable frames; manual Fetch can retry")
-                    record["queued"] = False
+                if self._live_backlog is not record:
+                    return
+                if len(record["fetched"]) == before:
+                    # Suppress 10 Hz polling of a missing frame. A new
+                    # status or explicit Resume changes status_serial.
+                    record["blocked"] = (record["status_serial"]
+                                         == status_serial)
+                    record["retry_at"] = (time.monotonic()
+                                          + _LIVE_BACKLOG_RETRY_DELAY_S)
+                    if record["retries"] >= self._live_backlog_budget(record):
+                        record["exhausted"] = True
+                        console.write("Live cache still has unavailable frames; manual Fetch can retry")
+                else:
+                    # Progress resets the miss streak: a window that landed
+                    # frames earns a fresh budget for the windows after it.
+                    record["blocked"] = False
+                    record["retries"] = 0
+                record["queued"] = False
+
 
     def take_one_animation_frame(
         self,
@@ -1901,7 +2051,13 @@ class EffectRunner:
                 is_stop = fn == self._do_stop_server
                 is_tagged_query = (fn == self._do_query and len(args) > 3 and args[3] is not None)
                 try:
-                    fn(*args)
+                    with self._io_lock:
+                        self._job_active = True
+                    try:
+                        fn(*args)
+                    finally:
+                        with self._io_lock:
+                            self._job_active = False
                     if origin.is_set():
                         break
                     if not is_poll and not is_stop and not is_tagged_query and backend and self._project_name:
@@ -2306,6 +2462,8 @@ class EffectRunner:
             self._anim_bone_bindings = None
             self._anim_statistics_manifest = None
             self._anim_statistics_zero_fetched = False
+            self._anim_fluid_sim_names = None
+            self._anim_fluid_zero_fetched = False
             self._anim_upload_id = None
             self._anim_frames.clear()
             self._anim_total = 0
@@ -2314,6 +2472,11 @@ class EffectRunner:
             # observes the reassigned reference via its stale-context
             # guard and bails instead of appending to the new list.
             self._fetched = []
+        try:
+            from .fluid_cache import clear_fluid_cache
+            clear_fluid_cache()
+        except Exception:
+            pass
         self._response_cache.clear()
         # The project_name is bound to the connection, not to the
         # Blender scene; clearing it here makes load-time disconnect
@@ -3045,7 +3208,8 @@ class EffectRunner:
         self._engine.dispatch(SendDataComplete())
 
     def _do_upload_atomic(self, project_root: str, data: bytes, param: bytes,
-                          data_hash: str, param_hash: str, collision_ticket=None,
+                          data_hash: str, param_hash: str, collision_ticket,
+                          pdrd_flags: tuple[bool, bool, bool],
                           expected_connection_ticket=None) -> None:
         """Atomic combined upload of (data.pickle, param.pickle).
 
@@ -3065,13 +3229,7 @@ class EffectRunner:
         with self._collision_lock:
             expected = self._collision_expected
             body_expected = self._body_expected
-        from .module import get_cbor2
-        authored = get_cbor2().loads(param)["payload"] if param else {}
-        past_modes = (authored.get("pdrd-animation-channels", {}), authored.get("pdrd-object-force-v1", {}))
-        springs = authored.get("pdrd-object-spring-v1", {})
-        object_motion = any(past_modes) or bool(springs)
-        reference_motion = bool(authored.get("pdrd-reference-frames-v1")) or any(
-            row.get("reference_body_uuid") for mode in (*past_modes, springs) for row in mode.values())
+        object_motion, springs, reference_motion = pdrd_flags
         needs_identity = expected is not None or body_expected is not None
         previous_upload = ""
         if object_motion or needs_identity:
@@ -3100,7 +3258,7 @@ class EffectRunner:
 
         if expected_connection_ticket is not None and not self.connection_ticket_is_current(expected_connection_ticket):
             return
-        self._call_owned(backend.upload_atomic, 
+        acknowledged = self._call_owned(backend.upload_atomic, 
             project_root, data, param, project,
             data_hash=data_hash, param_hash=param_hash,
             chunk_size=self._chunk_size,
@@ -3114,6 +3272,8 @@ class EffectRunner:
             if not alive:
                 collision_receipt.fail("server did not acknowledge the complete atomic upload")
             upload = collision_receipt.token(response.get("upload_id"))
+            if acknowledged and acknowledged != upload:
+                collision_receipt.fail("server upload changed after the atomic upload")
             root = response.get("root")
             if upload == previous_upload or not isinstance(root, str) or not root:
                 collision_receipt.fail("atomic upload did not mint a fresh session identity")
@@ -3128,7 +3288,9 @@ class EffectRunner:
                 self._body_expected = body_bound
         with self._collision_lock:
             if self._collision_current(ticket):
-                self._engine.dispatch(UploadPipelineComplete(expected_connection_ticket=expected_connection_ticket))
+                self._engine.dispatch(UploadPipelineComplete(
+                    expected_connection_ticket=expected_connection_ticket, upload_id=acknowledged or "",
+                ))
 
     def _do_receive_data(self, remote_path: str) -> None:
         backend, project, chunk_size = self._backend, self._project_name, self._chunk_size
@@ -3248,6 +3410,8 @@ class EffectRunner:
             self._anim_bone_bindings = None
             self._anim_statistics_manifest = None
             self._anim_statistics_zero_fetched = False
+            self._anim_fluid_sim_names = None
+            self._anim_fluid_zero_fetched = False
             self._anim_frames.clear()
             self._anim_total = 0
             self._anim_applied = 0
@@ -3430,6 +3594,15 @@ class EffectRunner:
                 self._anim_map_context = context
                 return (anim_map, surface_map, display_pin_map, bone_bindings)
 
+    def _check_manual_fetch_upload(self, backend, response):
+        if not uses_confirmed_upload_receipts(backend):
+            return
+        with self._collision_lock:
+            origin = self._anim_fetch_origin
+        if origin is not None:
+            from .fetch_identity import require_remote_upload
+            require_remote_upload(origin[2], response.get("upload_id"))
+
     def _do_fetch_map(self, root, map_ticket=None, map_generation=-1):
         if map_ticket is None:
             with self._collision_lock:
@@ -3450,6 +3623,7 @@ class EffectRunner:
                         reason="fetch map: server unavailable before validation"),
                         map_ticket, map_generation)
                     return
+                self._check_manual_fetch_upload(backend, response)
                 if not self._collision_validate(response, map_ticket, force=True):
                     return
             except Exception as exc:
@@ -3554,7 +3728,7 @@ class EffectRunner:
                 raise RuntimeError("RESUME_CACHE_UNOWNED: bone cache differs from the active native binding")
             rigid_pose._bound_targets(scene, index)
             source = Path(key).resolve()
-            destination = (Path(pc2.get_pc2_dir()) / "bone_poses" /
+            destination = (Path(pc2.get_pc2_dir()) / "s1_bone_poses" /
                            index["receipt"]["scene_inputs_sha256"] / "index.json").resolve()
             shared = any(other != scene and other.get(rigid_pose.CACHE_KEY)
                          and Path(other[rigid_pose.CACHE_KEY]).resolve() == destination
@@ -3570,7 +3744,7 @@ class EffectRunner:
                                 prefix=blobs, old_frames=list(index["frames"]),
                                 key=key, receipt=copy.deepcopy(index["receipt"]))
         for obj in scene.objects:
-            if obj.get("_solver_uuid") not in self._anim_map:
+            if obj.get("_s1_solver_uuid") not in self._anim_map:
                 continue
             mod = obj.modifiers.get(pc2.MODIFIER_NAME)
             if obj.type not in ("MESH", "CURVE") or (obj.type == "MESH" and mod is None):
@@ -3757,6 +3931,15 @@ class EffectRunner:
                                 reason="fetch frames: server unavailable before validation",
                                 fetch_generation=fetch_generation))
                         return
+                    if only_latest and uses_confirmed_upload_receipts(backend):
+                        with self._anim_lock:
+                            live = self._live_backlog
+                            if (live is None or live["ticket"] != collision_ticket
+                                    or live["generation"] != fetch_generation
+                                    or live.get("upload_id") != response.get("upload_id")):
+                                return
+                    elif not only_latest:
+                        self._check_manual_fetch_upload(backend, response)
                     if not self._collision_validate(response, collision_ticket, force=True):
                         return          # retired: silent, no state change
                     if only_latest:
@@ -3818,6 +4001,52 @@ class EffectRunner:
                 with self._anim_lock:
                     statistics_manifest = self._anim_statistics_manifest
                     statistics_zero_fetched = self._anim_statistics_zero_fetched
+                    fluid_sim_names = self._anim_fluid_sim_names
+                    fluid_zero_fetched = self._anim_fluid_zero_fetched
+            if fluid_sim_names is None:
+                fluid_toml_path = _server_join(
+                    backend,
+                    root,
+                    "session",
+                    "bin",
+                    "fluid_sim",
+                    "fluid_sim.toml",
+                )
+                parsed_fluid_names: list[str] = []
+                try:
+                    raw_toml = self._call_owned(
+                        backend.receive_data,
+                        fluid_toml_path,
+                        project,
+                        chunk_size=chunk_size,
+                    )
+                    if raw_toml:
+                        try:
+                            import tomllib
+                            doc = tomllib.loads(raw_toml.decode("utf-8", errors="replace"))
+                            parsed_fluid_names = [
+                                str(item.get("name", f"Fluid {idx + 1}"))
+                                for idx, item in enumerate(doc.get("sim", []) or [])
+                                if isinstance(item, dict)
+                            ]
+                        except Exception:
+                            import re
+                            parsed_fluid_names = re.findall(
+                                r'^\s*name\s*=\s*"([^"]+)"',
+                                raw_toml.decode("utf-8", errors="replace"),
+                                flags=re.M,
+                            )
+                except Exception:
+                    parsed_fluid_names = []
+                fluid_sim_names = parsed_fluid_names
+                with self._collision_lock:
+                    if (not self._fetch_job_current(collision_ticket, fetch_generation)
+                            or self._engine.state.session_id != producer_sid):
+                        return
+                    with self._anim_lock:
+                        if self._fetched is not fetched:
+                            return
+                        self._anim_fluid_sim_names = fluid_sim_names
             if statistics_manifest is None:
                 manifest_path = _server_join(
                     backend,
@@ -4026,6 +4255,36 @@ class EffectRunner:
                         chunk_size=chunk_size,
                         interrupt_cb=self._owned_interrupt(interrupt_cb),
                     ))
+                fluid_frame_bytes = None
+                fluid_zero_bytes = None
+                if fluid_sim_names:
+                    if not fluid_zero_fetched and i != 0:
+                        try:
+                            f0_path = _server_join(
+                                backend, root, "session", "output", "fluid_0.bin"
+                            )
+                            fluid_zero_bytes = self._call_owned(
+                                backend.receive_data,
+                                f0_path,
+                                project,
+                                chunk_size=chunk_size,
+                                interrupt_cb=self._owned_interrupt(interrupt_cb),
+                            )
+                        except Exception:
+                            fluid_zero_bytes = None
+                    try:
+                        f_path = _server_join(
+                            backend, root, "session", "output", f"fluid_{i}.bin"
+                        )
+                        fluid_frame_bytes = self._call_owned(
+                            backend.receive_data,
+                            f_path,
+                            project,
+                            chunk_size=chunk_size,
+                            interrupt_cb=self._owned_interrupt(interrupt_cb),
+                        )
+                    except Exception:
+                        fluid_frame_bytes = None
                 current_bound = self._resume_bound(backend, project, root, collision_ticket, fetch_generation)
                 if current_bound is None or (current_bound >= 0 and i > current_bound):
                     if not only_latest:
@@ -4054,12 +4313,41 @@ class EffectRunner:
                         if includes_statistics_zero:
                             self._anim_statistics_zero_fetched = True
                             statistics_zero_fetched = True
+                        if fluid_sim_names:
+                            from .fluid_cache import store_fluid_frame_bytes
+                            if fluid_zero_bytes:
+                                store_fluid_frame_bytes(
+                                    producer_sid, 0, fluid_zero_bytes, fluid_sim_names
+                                )
+                                self._anim_fluid_zero_fetched = True
+                                fluid_zero_fetched = True
+                            if fluid_frame_bytes:
+                                store_fluid_frame_bytes(
+                                    producer_sid, i, fluid_frame_bytes, fluid_sim_names
+                                )
+                                if i == 0:
+                                    self._anim_fluid_zero_fetched = True
+                                    fluid_zero_fetched = True
                         self._fetched.append(i)
                 fetched_count += 1
                 if not only_latest:
                     dispatch(ProgressUpdated(
                         progress=(idx + 1) / to_fetch_total, traffic="",
                     ))
+
+            if only_latest:
+                # Once the whole advertised range is on the client, close the
+                # backlog so the pump can stop without waiting for another
+                # status poll. A later poll that discovers new frames clears
+                # the flag through the DoFetchFrames reuse branch.
+                with self._anim_lock:
+                    record = self._live_backlog
+                    if (record is not None and record["fetched"] is fetched
+                            and record.get("first") is not None):
+                        downloaded = set(fetched)
+                        if all(i in downloaded
+                               for i in range(record["first"], record["target"] + 1)):
+                            record["done"] = True
 
             if not only_latest:
                 if collision_ticket is not None and not self._collision_current(

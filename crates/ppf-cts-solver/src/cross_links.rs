@@ -105,6 +105,7 @@ pub fn prepare_batch(input:&ValidatedJointInput,scale:f64)->Result<Option<soft_j
     let batch=tree.get_or_insert_with(||soft_joint::OwnedSoftScene {
         pmx_limit_policy:None,scene_uuid:input.records().scene_uuid.clone(),scene_inputs_sha256:input.records().scene_inputs_sha256.clone(),payload_sha256:String::new(),
         controlled_vertices:Vec::new(),control_receipt:serde_json::Value::Null,control_events:None,bodies:Vec::new(),wires:Vec::new(),records:Vec::new(),extensions:None,connected_collision:None,
+        root_body_indices:soft_joint::anchor_root_indices(input),
     });
     batch.pmx_limit_policy=crate::pmx_joints::policy(input)?;
     let mut appended=Vec::new();

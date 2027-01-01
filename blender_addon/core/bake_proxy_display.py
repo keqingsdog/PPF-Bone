@@ -14,15 +14,15 @@ def _resolve(scene, row):
     bone = arm.data.bones.get(row['bone_name'])
     if bone is None:
         raise ValueError('Baked proxy bone is no longer available')
-    settings = bone.ppf_bone_physics
+    settings = bone.s1_bone_physics
     if (not settings.enabled or settings.physical_model != 'RIGID'
             or settings.proxy != proxy or settings.bone_uuid != row['bone_uuid']
             or settings.body_uuid != row['body_uuid']
-            or arm.ppf_armature_uuid != row['arm_uuid']
-            or proxy.get('ppf_bone_proxy_owned') != True
-            or proxy.get('ppf_bone_uuid') != row['bone_uuid']
-            or proxy.get('ppf_armature_uuid') != row['arm_uuid']
-            or proxy.get('_solver_uuid') != row['body_uuid']):
+            or arm.s1_armature_uuid != row['arm_uuid']
+            or proxy.get('s1_bone_proxy_owned') != True
+            or proxy.get('s1_bone_uuid') != row['bone_uuid']
+            or proxy.get('s1_armature_uuid') != row['arm_uuid']
+            or proxy.get('_s1_solver_uuid') != row['body_uuid']):
         raise ValueError('Baked rigid proxy binding changed')
     mod = proxy.modifiers.get(pc2.MODIFIER_NAME)
     if mod is None or mod.type != 'MESH_CACHE' or mod.cache_format != 'PC2':
@@ -37,19 +37,19 @@ def suspend(scene, bone_entry):
         return []
     rows = []
     from collections import Counter
-    counts = Counter(b.ppf_bone_physics.proxy.as_pointer() for obj in scene.objects
+    counts = Counter(b.s1_bone_physics.proxy.as_pointer() for obj in scene.objects
                      if obj.type == 'ARMATURE' for b in obj.data.bones
-                     if b.ppf_bone_physics.proxy)
+                     if b.s1_bone_physics.proxy)
     receipt = {(r['armature_uuid'], r['bone_uuid'], r['body_uuid'])
                for r in bone_entry['index']['receipt']['bindings']}
     for snap in bone_entry['snapshots']:
         arm = snap['arm']
         for name in snap['names']:
-            settings = arm.data.bones[name].ppf_bone_physics
+            settings = arm.data.bones[name].s1_bone_physics
             proxy = settings.proxy
             if settings.physical_model != 'RIGID' or proxy is None:
                 continue
-            key = (arm.ppf_armature_uuid, settings.bone_uuid, settings.body_uuid)
+            key = (arm.s1_armature_uuid, settings.bone_uuid, settings.body_uuid)
             if key not in receipt:
                 continue
             mod = proxy.modifiers.get(pc2.MODIFIER_NAME)

@@ -243,6 +243,10 @@ class Engine:
 
         self._lock = _NonReentrantLock()
 
+        # Optional wake hook, set by the facade: called after any dispatch so
+        # a main-thread one-shot timer is armed only while events/work exist.
+        self.on_dispatch = None
+
         # Bounded ring buffer of recently-dispatched events for
 
         # post-mortem debugging. deque.append is thread-safe; the
@@ -313,6 +317,12 @@ class Engine:
         )
 
         self._queue.put(_OwnedEvent(event, origin) if origin is not None else event)
+        callback = self.on_dispatch
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
 
 
 

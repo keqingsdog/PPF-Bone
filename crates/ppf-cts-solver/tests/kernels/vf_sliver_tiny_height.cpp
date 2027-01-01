@@ -46,7 +46,7 @@ static bool check_crossing(const Face &face, const Vec3f &start, const Vec3f &en
     accd::OverlapInfo overlap{0, 0, 0};
     const float toi = accd::point_triangle_ccd(
         start, end, face.a, face.b, face.c, face.a, face.b, face.c,
-        offset, .0016f, 1.0f, 1e-7f, &overlap);
+        offset, .0016f, 1.0f, 1.0f, 1e-7f, &overlap);
     std::printf("crossing toi=%.9g first_contact=%.9g\n", toi, first_contact);
     return !overlap.flagged && toi > 0.0f && toi <= first_contact;
 }

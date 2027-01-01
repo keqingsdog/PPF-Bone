@@ -28,7 +28,7 @@ def _author_frame(arm,bone):
 def _parent_frame(arm,bone):
     parent=bone.parent
     if parent is None:raise ValueError('手动关节帧需要目标父骨骼')
-    settings=parent.ppf_bone_physics
+    settings=parent.s1_bone_physics
     return settings.proxy.matrix_world.copy() if settings.enabled and settings.proxy else _author_frame(arm,parent)
 
 def _capture_curves(scene,joint):
@@ -48,7 +48,7 @@ def capture(context,name):
     from ..ops import bone_proxy as ops
     arm=active_armature(context);bone=active_bone(context)
     if arm is None or bone is None:raise ValueError('请选中要保存的物理骨骼')
-    settings=bone.ppf_bone_physics
+    settings=bone.s1_bone_physics
     if settings.proxy is None:raise ValueError('请先为当前骨骼添加物理代理')
     validate_proxy_owner(arm,bone);group=ops._owned_bone_material(context.scene,arm,bone)
     if group is None or group.object_type!=ops.OBJECT_TYPES[settings.physical_model]:raise ValueError('当前代理或独占材质失配')
@@ -132,7 +132,7 @@ class _SettingsView:
 def _curve_candidate(scene,document,bones,settings_views=None):
     from ..ops.restoring_curve_operators import read_state
     from ..models import restoring_curves as model
-    state=read_state(scene);incoming=document['curves'];ids={b.ppf_bone_physics.joint_uuid for b in bones}
+    state=read_state(scene);incoming=document['curves'];ids={b.s1_bone_physics.joint_uuid for b in bones}
     if incoming['mode']=='ACTIVE' and any(incoming['channels'].values()) and state['mode']=='LEGACY' and state.get('document'):
         raise ValueError('目标含未启用的旧曲线；请先明确处理旧曲线，预设不会自动激活它们')
     if incoming['mode']=='LEGACY' and any(incoming['channels'].values()) and state['mode']!='LEGACY':
@@ -143,9 +143,9 @@ def _curve_candidate(scene,document,bones,settings_views=None):
     used={binding['table_id'] for binding in doc['bindings']};doc['tables']=[table for table in doc['tables'] if table['table_id'] not in removed or table['table_id'] in used]
     if any(incoming['channels'].values()):
         for bone in bones:
-            settings=(settings_views or {}).get(bone.name,bone.ppf_bone_physics)
+            settings=(settings_views or {}).get(bone.name,bone.s1_bone_physics)
             channels=[(key,value) for key,value in incoming['channels'].items() if value is not None]
-            parent_settings=(settings_views or {}).get(bone.parent.name,bone.parent.ppf_bone_physics) if bone.parent else None
+            parent_settings=(settings_views or {}).get(bone.parent.name,bone.parent.s1_bone_physics) if bone.parent else None
             if channels and not (parent_settings and (parent_settings.enabled or settings.auto_follow_parent and settings.root_mode=='FREE')):
                 raise ValueError(bone.name+'：恢复曲线需要真实父关节，预设不会制造父链接')
             for channel,record in channels:
@@ -183,8 +183,8 @@ def _unchanged_soft_material(settings,group):
 def _validate_shape_pin_targets(scene,bones):
     """Do not replace geometry whose Pin vertex mapping cannot be preserved."""
     from ..models.groups import get_addon_data,N_MAX_GROUPS
-    owners={b.ppf_bone_physics.body_uuid:b.name for b in bones
-            if b.ppf_bone_physics.proxy is not None and b.ppf_bone_physics.body_uuid}
+    owners={b.s1_bone_physics.body_uuid:b.name for b in bones
+            if b.s1_bone_physics.proxy is not None and b.s1_bone_physics.body_uuid}
     if not owners:return
     root=get_addon_data(scene)
     groups=list(root.bone_material_groups)
@@ -294,7 +294,7 @@ def _commit_target(context,arm,bone,plan):
     proxy=settings.proxy
     if proxy is None:
         proxy=bpy.data.objects.new('PPF_Bone_'+bone.name,plan['mesh']);context.scene.collection.objects.link(proxy);settings.proxy=proxy
-        proxy['_solver_uuid']=settings.body_uuid;proxy['ppf_bone_proxy_owned']=True;proxy['ppf_bone_uuid']=settings.bone_uuid;proxy['ppf_armature_uuid']=arm.ppf_armature_uuid
+        proxy['_s1_solver_uuid']=settings.body_uuid;proxy['s1_bone_proxy_owned']=True;proxy['s1_bone_uuid']=settings.bone_uuid;proxy['s1_armature_uuid']=arm.s1_armature_uuid
         proxy.parent=arm;proxy.display_type='WIRE';proxy.show_in_front=True;proxy.hide_render=True
     else:proxy.data=plan['mesh']
     proxy.matrix_world=plan['world']
@@ -345,7 +345,7 @@ def apply(context,document,scope,size_mode,mask=None):
     plans={};created_meshes=[]
     try:
         for bone in bones:
-            validate_proxy_owner(arm,bone);settings=bone.ppf_bone_physics
+            validate_proxy_owner(arm,bone);settings=bone.s1_bone_physics
             group=ops._owned_bone_material(context.scene,arm,bone) if settings.proxy else None
             if settings.proxy and (group is None or group.object_type!=ops.OBJECT_TYPES[settings.physical_model]):raise ValueError(bone.name+'：目标代理/独占材质失配')
             if settings.proxy and (settings.proxy.mode!='OBJECT' or any(m.type=='MESH_CACHE' and m.show_viewport for m in settings.proxy.modifiers)):raise ValueError('目标处于编辑或PC2播放，先结束后再应用')
@@ -375,9 +375,9 @@ def apply(context,document,scope,size_mode,mask=None):
             measured=_measure(context.scene,settings,mesh,world);density,mass=resolve_mass(values['mass_mode'],values['density'],values['target_mass_kg'],measured['volume_m3'])
             soft_material=_soft_material_plan(context.scene,settings,group,values,density) if values['physical_model']=='SOFT' else None
             plans[bone.name]=dict(values=values,display=document['display'],events=document['settings']['events'],drives=document['settings']['drives'],d6=document['settings']['d6'],material=document['material'],mesh=mesh,world=world,B=B,factor=factor,density=density,mass=mass,mass_measure=measured,soft_material=soft_material)
-        enabled_names={b.name for b in arm.data.bones if (plans[b.name]['values']['enabled'] if b.name in plans else b.ppf_bone_physics.enabled)}
-        views={b.name:_SettingsView(b.ppf_bone_physics,plans[b.name]['values'],plans[b.name]['events'],plans[b.name]['drives']) if b.name in plans else b.ppf_bone_physics for b in arm.data.bones}
-        pseudo={b.name:SimpleNamespace(name=b.name,ppf_bone_physics=views[b.name]) for b in arm.data.bones}
+        enabled_names={b.name for b in arm.data.bones if (plans[b.name]['values']['enabled'] if b.name in plans else b.s1_bone_physics.enabled)}
+        views={b.name:_SettingsView(b.s1_bone_physics,plans[b.name]['values'],plans[b.name]['events'],plans[b.name]['drives']) if b.name in plans else b.s1_bone_physics for b in arm.data.bones}
+        pseudo={b.name:SimpleNamespace(name=b.name,s1_bone_physics=views[b.name]) for b in arm.data.bones}
         for bone in arm.data.bones:pseudo[bone.name].parent=pseudo.get(bone.parent.name) if bone.parent else None;pseudo[bone.name].children=[pseudo[c.name] for c in bone.children]
         models={name:view.physical_model for name,view in views.items()}
         if document['curves']['mode']=='ACTIVE' and any(document['curves']['channels'].values()):
@@ -394,11 +394,11 @@ def apply(context,document,scope,size_mode,mask=None):
                 if bone.name in plans or child in plans:raise ValueError(bone.name+'：预设与目标父子物理能力不兼容：'+kind+' '+mode)
         # Capture all affected author data, retaining every old mesh until success.
         root=get_addon_data(context.scene);root_snapshot=snapshot_rna(root)
-        bone_snapshots=[(b,_snapshot_bone_settings(b.ppf_bone_physics)) for b in arm.data.bones]
-        curve_snapshot=snapshot_rna(context.scene.ppf_restoring_curves)
-        old_arm_id=arm.ppf_armature_uuid
-        old_arm_id_was_set=arm.is_property_set('ppf_armature_uuid')
-        objects=[(b.ppf_bone_physics.proxy,b.ppf_bone_physics.proxy.data,b.ppf_bone_physics.proxy.matrix_world.copy()) for b in bones if b.ppf_bone_physics.proxy]
+        bone_snapshots=[(b,_snapshot_bone_settings(b.s1_bone_physics)) for b in arm.data.bones]
+        curve_snapshot=snapshot_rna(context.scene.s1_restoring_curves)
+        old_arm_id=arm.s1_armature_uuid
+        old_arm_id_was_set=arm.is_property_set('s1_armature_uuid')
+        objects=[(b.s1_bone_physics.proxy,b.s1_bone_physics.proxy.data,b.s1_bone_physics.proxy.matrix_world.copy()) for b in bones if b.s1_bone_physics.proxy]
         from .bone_proxy_visibility import snapshot_proxy,restore_proxy,cleanup_new_collections
         visibility=[(obj,snapshot_proxy(obj,context.scene)) for obj,_mesh,_matrix in objects]
         from .bone_author_follow import snapshot_preset_baselines,restore_preset_baselines
@@ -410,7 +410,7 @@ def apply(context,document,scope,size_mode,mask=None):
                     # Rebind after every target mesh/frame is final, including parents.
                     if not document['settings']['bone']['use_auto_frames']:
                         for bone in bones:
-                            settings=bone.ppf_bone_physics;plan=plans[bone.name]
+                            settings=bone.s1_bone_physics;plan=plans[bone.name]
                             for side,parent in (('parent',True),('child',False)):
                                 joint=Matrix(document['frames'][side+'_joint_in_bone']);joint.translation*=plan['factor']
                                 endpoint=_parent_frame(arm,bone) if parent else settings.proxy.matrix_world
@@ -419,7 +419,7 @@ def apply(context,document,scope,size_mode,mask=None):
                                 setattr(settings,side+'_frame_translation',frame.translation);setattr(settings,side+'_frame_quaternion',frame.to_quaternion())
                     candidate=_curve_candidate(context.scene,document,bones);write_state(context.scene,candidate)
                     assign_display_indices(context.scene)
-                for bone in bones:mark_settings(bone.ppf_bone_physics,context)
+                for bone in bones:mark_settings(bone.s1_bone_physics,context)
                 from .bone_author_follow import baseline_proxy
                 for bone in bones:baseline_proxy(context.scene,arm,bone)
                 context.view_layer.update()
@@ -431,9 +431,9 @@ def apply(context,document,scope,size_mode,mask=None):
                     _restore_preset_pin_flags(root,root_snapshot)
                     if not root_snapshot['bone_material_groups'][0] and not root.bone_material_groups:
                         root.property_unset('bone_material_groups')
-                    for bone,snapshot in bone_snapshots:_restore_bone_settings(bone.ppf_bone_physics,snapshot)
-                    restore_rna(context.scene.ppf_restoring_curves,curve_snapshot);arm.ppf_armature_uuid=old_arm_id
-                    if not old_arm_id_was_set:arm.property_unset('ppf_armature_uuid')
+                    for bone,snapshot in bone_snapshots:_restore_bone_settings(bone.s1_bone_physics,snapshot)
+                    restore_rna(context.scene.s1_restoring_curves,curve_snapshot);arm.s1_armature_uuid=old_arm_id
+                    if not old_arm_id_was_set:arm.property_unset('s1_armature_uuid')
                 for obj,snapshot in reversed(visibility):restore_proxy(obj,snapshot)
                 for obj in list(bpy.data.objects):
                     if obj.as_pointer() not in before_objects:bpy.data.objects.remove(obj,do_unlink=True)
@@ -488,13 +488,13 @@ def _apply_selected(context, document, scope, size_mode, mask):
         for bone in bones:
             from ..models.bone_bindings import _owned_group, validate_proxy_owner
             from ..models.groups import iterate_active_object_groups
-            settings=bone.ppf_bone_physics; validate_proxy_owner(arm,bone)
+            settings=bone.s1_bone_physics; validate_proxy_owner(arm,bone)
             if settings.proxy is None or context.scene.objects.get(settings.proxy.name)!=settings.proxy: raise ValueError(bone.name+'：请先创建物理代理')
             group=_owned_group(settings,'SOLID' if settings.physical_model=='SOFT' else 'PDRD')
             if group is None or sum(g.uuid==settings.group_uuid for g in iterate_active_object_groups(context.scene))!=1: raise ValueError(bone.name+'：代理或材质被共享、失配')
             groups.append(group)
             paths=[path for block,label in ((context.scene,'scene'),(arm.data,'armature data'),(arm,'armature object')) for path in ops._owner_animation_paths(block,label)]
-            prefix=bone.path_from_id()+'.ppf_bone_physics.'
+            prefix=bone.path_from_id()+'.s1_bone_physics.'
             written=set(selected)
             if mask.get('display'): written.update(lib.DISPLAY_FIELDS)
             if mask.get('shape'): written.add('custom_object')
@@ -555,8 +555,8 @@ def _apply_selected(context, document, scope, size_mode, mask):
             plans.append(dict(values=values,mesh=mesh,world=world,B=B,factor=factor,mass=mass,soft_material=soft_material))
         from ..models.bone_bindings import check_soft_supported, has_physical_joint_parent
         by_name={b.name:p for b,p in zip(bones,plans)}
-        views={b.name: _SettingsView(b.ppf_bone_physics,by_name[b.name]['values'],document['settings']['events'] if mask.get('restoring') else [_read(e,lib.EVENT_FIELDS) for e in b.ppf_bone_physics.root_control_events],document['settings']['drives'] if mask.get('restoring') else {}) if b.name in by_name else b.ppf_bone_physics for b in arm.data.bones}
-        pseudo={b.name:SimpleNamespace(name=b.name,ppf_bone_physics=views[b.name]) for b in arm.data.bones}
+        views={b.name: _SettingsView(b.s1_bone_physics,by_name[b.name]['values'],document['settings']['events'] if mask.get('restoring') else [_read(e,lib.EVENT_FIELDS) for e in b.s1_bone_physics.root_control_events],document['settings']['drives'] if mask.get('restoring') else {}) if b.name in by_name else b.s1_bone_physics for b in arm.data.bones}
+        pseudo={b.name:SimpleNamespace(name=b.name,s1_bone_physics=views[b.name]) for b in arm.data.bones}
         for b in arm.data.bones:
             pseudo[b.name].parent=pseudo.get(b.parent.name) if b.parent else None
             pseudo[b.name].children=[pseudo[c.name] for c in b.children]
@@ -569,8 +569,8 @@ def _apply_selected(context, document, scope, size_mode, mask):
             for child,kind,mode in ops.incident_edge_refusals(current,models,enabled_names):
                 if b.name in by_name or child in by_name: raise ValueError(b.name+'：预设与目标父子物理能力不兼容：'+kind+' '+mode)
         candidate=_curve_candidate(context.scene,document,bones,views) if mask.get('restoring') else None
-        snapshots=[((_snapshot_bone_settings(b.ppf_bone_physics) if mask.get('restoring') else snapshot_rna(b.ppf_bone_physics)),snapshot_rna(g),b.ppf_bone_physics.proxy.data,b.ppf_bone_physics.proxy.matrix_world.copy()) for b,g in zip(bones,groups)]
-        curve_snapshot=snapshot_rna(context.scene.ppf_restoring_curves)
+        snapshots=[((_snapshot_bone_settings(b.s1_bone_physics) if mask.get('restoring') else snapshot_rna(b.s1_bone_physics)),snapshot_rna(g),b.s1_bone_physics.proxy.data,b.s1_bone_physics.proxy.matrix_world.copy()) for b,g in zip(bones,groups)]
+        curve_snapshot=snapshot_rna(context.scene.s1_restoring_curves)
         follow_snapshot=None
         if mask.get('shape'):
             from .bone_author_follow import snapshot_preset_baselines,restore_preset_baselines,baseline_proxy
@@ -578,7 +578,7 @@ def _apply_selected(context, document, scope, size_mode, mask):
         try:
             with collision_edit_batch(), material_write_guard():
                 for bone,group,plan in zip(bones,groups,plans):
-                    settings=bone.ppf_bone_physics
+                    settings=bone.s1_bone_physics
                     old_density = group.solid_density if group.object_type=='SOLID' else group.pdrd_density
                     for key,value in plan['values'].items(): setattr(settings,key,value)
                     if mask.get('material'):
@@ -619,7 +619,7 @@ def _apply_selected(context, document, scope, size_mode, mask):
                     if plan['soft_material'] is not None:ops._apply_copied_soft_material(settings,group,plan['soft_material'])
                 if mask.get('restoring') and not document['settings']['bone']['use_auto_frames']:
                     for bone,plan in zip(bones,plans):
-                        settings=bone.ppf_bone_physics
+                        settings=bone.s1_bone_physics
                         B=_author_frame(arm,bone)
                         for side,parent in (('parent',True),('child',False)):
                             joint=Matrix(document['frames'][side+'_joint_in_bone']); joint.translation*=plan['factor']
@@ -627,7 +627,7 @@ def _apply_selected(context, document, scope, size_mode, mask):
                             frame=ops.rigid_matrix(endpoint.inverted()@B@joint,side+'目标关节帧')
                             setattr(settings,side+'_frame_translation',frame.translation); setattr(settings,side+'_frame_quaternion',frame.to_quaternion())
                 if candidate is not None: write_state(context.scene,candidate)
-            for bone in bones: mark_settings(bone.ppf_bone_physics,context)
+            for bone in bones: mark_settings(bone.s1_bone_physics,context)
             context.view_layer.update()
             if follow_snapshot is not None:
                 for bone in bones:baseline_proxy(context.scene,arm,bone)
@@ -636,10 +636,10 @@ def _apply_selected(context, document, scope, size_mode, mask):
             try:
                 with material_write_guard():
                     for bone,group,(ss,gs,mesh,matrix) in zip(bones,groups,snapshots):
-                        bone.ppf_bone_physics.proxy.data=mesh; bone.ppf_bone_physics.proxy.matrix_world=matrix
-                        _restore_bone_settings(bone.ppf_bone_physics,ss); restore_rna(group,gs)
+                        bone.s1_bone_physics.proxy.data=mesh; bone.s1_bone_physics.proxy.matrix_world=matrix
+                        _restore_bone_settings(bone.s1_bone_physics,ss); restore_rna(group,gs)
                         _restore_preset_pin_group_flags(group,gs)
-                    restore_rna(context.scene.ppf_restoring_curves,curve_snapshot)
+                    restore_rna(context.scene.s1_restoring_curves,curve_snapshot)
             finally:
                 if follow_snapshot is not None:restore_preset_baselines(follow_snapshot)
             raise

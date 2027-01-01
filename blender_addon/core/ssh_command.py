@@ -48,6 +48,29 @@ class SSHCommand:
     proxy_jump: Optional[str] = None
 
 
+def _split_windows_command(command: str):
+    """Parse Windows quoting while retaining backslashes in file paths."""
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    parser = shell32.CommandLineToArgvW
+    parser.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    parser.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32.LocalFree.argtypes = (wintypes.HLOCAL,)
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    count = ctypes.c_int()
+    # Prefix a dummy executable because Windows treats argv[0] specially.
+    args = parser("ssh " + command, ctypes.byref(count))
+    if not args:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return [args[i] for i in range(1, count.value)]
+    finally:
+        kernel32.LocalFree(args)
+
+
 def parse_ssh_command(command: str) -> SSHCommand:
     """Parse an ``ssh ...`` command line.
 
@@ -58,7 +81,7 @@ def parse_ssh_command(command: str) -> SSHCommand:
     guessing past it would open a connection the user did not ask for.
     """
     try:
-        tokens = shlex.split(command)
+        tokens = _split_windows_command(command) if os.name == "nt" else shlex.split(command)
     except ValueError as exc:
         raise ValueError(f"Cannot split the command into arguments: {exc}") from exc
 

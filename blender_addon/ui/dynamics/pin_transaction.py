@@ -29,8 +29,10 @@ def vertex_curves(mesh, indices):
                 bag = strip.channelbag(slot)
                 if bag is not None:
                     containers.append(bag.fcurves)
-    else:
+    elif hasattr(action, 'fcurves'):
         containers = [action.fcurves]
+    else:
+        return
     matches = []
     seen = set()
     for container in containers:

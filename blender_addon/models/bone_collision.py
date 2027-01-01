@@ -16,23 +16,32 @@ def _effective_contract(scene):
     """Only collision author values that can affect this scene's solver pairs."""
     # Testing hasattr/getattr on the registered PointerProperty initializes it.
     # Without persisted root data this scene cannot have active PPF groups.
-    if not scene.is_property_set('zozo_contact_solver'):
+    if not scene.is_property_set('shower1_contact_solver'):
         return None
-    records = collect_collision_filters(SimpleNamespace(scene=scene))['objects']
+    records, extra_pairs = resolve_collision_filters(SimpleNamespace(scene=scene))
+    records = records['objects']
+    state = None
+    try:
+        from .groups import get_addon_data, has_addon_data
+        if has_addon_data(scene):
+            state = get_addon_data(scene).state
+    except Exception:
+        state = None
+    per_arm = bool(getattr(state, 'collision_groups_per_armature', False))
     filtered = tuple(sorted((uid, row['groups'], row['mask'])
                             for uid, row in records.items() if row['enabled']))
     adjacent = []
     for arm in scene.objects:
-        if arm.type != 'ARMATURE' or not hasattr(bpy.types.Bone, 'ppf_bone_physics'):
+        if arm.type != 'ARMATURE' or not hasattr(bpy.types.Bone, 's1_bone_physics'):
             continue
         for bone in arm.data.bones:
-            settings = bone.ppf_bone_physics
+            settings = bone.s1_bone_physics
             parent = bone.parent
             if (settings.enabled and settings.proxy and settings.body_uuid and parent
-                    and parent.ppf_bone_physics.enabled and parent.ppf_bone_physics.proxy
-                    and parent.ppf_bone_physics.body_uuid and not settings.collide_connected):
-                adjacent.append((parent.ppf_bone_physics.body_uuid, settings.body_uuid))
-    return filtered, tuple(sorted(adjacent))
+                    and parent.s1_bone_physics.enabled and parent.s1_bone_physics.proxy
+                    and parent.s1_bone_physics.body_uuid and not settings.collide_connected):
+                adjacent.append((parent.s1_bone_physics.body_uuid, settings.body_uuid))
+    return filtered, tuple(sorted(adjacent)), per_arm, extra_pairs
 
 
 def remember_collision_contracts(*_args):
@@ -145,14 +154,18 @@ def settings_record(settings):
             "mask": layers_to_bits(settings.collision_mask_layers)}
 
 
-def collect_collision_filters(context):
+RULE_V1 = "symmetric_membership_mask_and_v1"
+
+
+def _collect_legacy_collision_filters(context):
+    """Exact original global 16-layer collection (used while per-armature is off)."""
     from .groups import iterate_active_object_groups
     from ..core.uuid_registry import get_object_uuid
     records = {}
     for arm in context.scene.objects:
         if arm.type == "ARMATURE":
             for bone in arm.data.bones:
-                settings = bone.ppf_bone_physics
+                settings = bone.s1_bone_physics
                 if settings.enabled and settings.proxy and settings.body_uuid:
                     records[settings.body_uuid] = settings_record(settings)
     objects = {get_object_uuid(obj): obj for obj in context.scene.objects if obj.type == "MESH"}
@@ -161,11 +174,206 @@ def collect_collision_filters(context):
             if not assigned.included or assigned.uuid in records:
                 continue
             obj = objects.get(assigned.uuid)
-            if obj is not None and hasattr(obj, "ppf_collision_filter"):
-                record = settings_record(obj.ppf_collision_filter)
+            if obj is not None and hasattr(obj, "s1_collision_filter"):
+                record = settings_record(obj.s1_collision_filter)
                 if record["enabled"]:
                     records[assigned.uuid] = record
-    return {"rule": "symmetric_membership_mask_and_v1", "objects": records}
+    return {"rule": RULE_V1, "objects": records}
+
+
+def _arm_sort_key(arm):
+    return (str(getattr(arm, "s1_armature_uuid", "") or ""), str(getattr(arm, "name", "")))
+
+
+def _physical_bone_entries(arm):
+    """All enabled/proxy bone bodies in one armature, including disabled filters."""
+    rows = []
+    for bone in arm.data.bones:
+        settings = getattr(bone, "s1_bone_physics", None)
+        if settings is None:
+            continue
+        if not (settings.enabled and settings.proxy and settings.body_uuid):
+            continue
+        rows.append((settings.body_uuid, bone, settings, settings_record(settings), bone.parent))
+    return rows
+
+
+def _is_permanently_fixed(settings):
+    try:
+        events = len(settings.root_control_events)
+    except Exception:
+        events = 0
+    return settings.root_mode in ("KINEMATIC", "STATIC") and events == 0
+
+
+def _adjacent_excluded_pairs(rows):
+    uids = {row[0] for row in rows}
+    pairs = set()
+    for uid, bone, settings, _record, parent in rows:
+        if parent is None:
+            continue
+        parent_settings = getattr(parent, "s1_bone_physics", None)
+        parent_uid = getattr(parent_settings, "body_uuid", "") if parent_settings is not None else ""
+        if parent_uid in uids and parent_uid != uid and not settings.collide_connected:
+            pairs.add((parent_uid, uid) if parent_uid < uid else (uid, parent_uid))
+    return pairs
+
+
+def _estimate_blocked_pairs(rows):
+    """Deterministic estimate of same-skeleton dynamic pairs blocked by the 16-layer rule."""
+    fixed = {uid for uid, _bone, settings, _record, _parent in rows
+             if _is_permanently_fixed(settings)}
+    adjacent = _adjacent_excluded_pairs(rows)
+    estimate = 0
+    for i in range(len(rows)):
+        uid, _b, _s, rec_u, _p = rows[i]
+        gu, mu = (rec_u["groups"], rec_u["mask"]) if rec_u["enabled"] else (0xFFFF, 0xFFFF)
+        for j in range(i + 1, len(rows)):
+            vid, _b2, _s2, rec_v, _p2 = rows[j]
+            if uid in fixed and vid in fixed:
+                continue
+            pair = (uid, vid) if uid < vid else (vid, uid)
+            if pair in adjacent:
+                continue
+            gv, mv = (rec_v["groups"], rec_v["mask"]) if rec_v["enabled"] else (0xFFFF, 0xFFFF)
+            if not ((gu & mv) and (gv & mu)):
+                estimate += 1
+    return estimate
+
+
+def _collect_per_armature_sources(scene):
+    from .groups import iterate_active_object_groups
+    from ..core.uuid_registry import get_object_uuid
+    arms = []
+    arm_objects = sorted((obj for obj in scene.objects if obj.type == "ARMATURE"),
+                         key=_arm_sort_key)
+    bone_uids = set()
+    for arm in arm_objects:
+        rows = _physical_bone_entries(arm)
+        bone_uids.update(row[0] for row in rows)
+        if any(row[3]["enabled"] for row in rows):
+            arms.append((arm, rows))
+    non_arm_records = {}
+    objects = {get_object_uuid(obj): obj for obj in scene.objects if obj.type == "MESH"}
+    for group in iterate_active_object_groups(scene):
+        for assigned in group.assigned_objects:
+            if not assigned.included or assigned.uuid in bone_uids:
+                continue
+            obj = objects.get(assigned.uuid)
+            if obj is None or obj.get("s1_bone_proxy_owned") or obj.get("s1_armature_uuid"):
+                continue
+            if hasattr(obj, "s1_collision_filter"):
+                record = settings_record(obj.s1_collision_filter)
+                if record["enabled"]:
+                    non_arm_records[assigned.uuid] = record
+    return arms, non_arm_records
+
+
+def resolve_collision_filters(context):
+    """Return ``(collision_filter_v1, extra_excluded_pairs)`` for the scene.
+
+    With the default ``collision_groups_per_armature == False`` the filter dict
+    is byte-for-byte identical to the legacy global collector and no extra
+    pairs are produced. With it enabled, each armature's actively used group
+    bits are packed into disjoint hardware 16-bit slices when possible; any
+    skeleton that cannot be packed is represented by exact same-skeleton
+    exclusion pairs (a true subset of ``collision_filter_v1``).
+    """
+    scene = context.scene
+    state = None
+    try:
+        from .groups import get_addon_data, has_addon_data
+        if has_addon_data(scene):
+            state = get_addon_data(scene).state
+    except Exception:
+        state = None
+    if not bool(getattr(state, "collision_groups_per_armature", False)):
+        return _collect_legacy_collision_filters(context), ()
+
+    arms, non_arm_records = _collect_per_armature_sources(scene)
+    records = dict(non_arm_records)
+    if not arms:
+        return {"rule": RULE_V1, "objects": records}, ()
+
+    extra_pairs = set()
+    overflow = []
+    if non_arm_records:
+        # Global bits already carry ordinary-object semantics; do not remap
+        # them. Skeleton internals use exact exclusion pairs instead.
+        overflow.extend(arms)
+    else:
+        ranked = sorted(
+            arms,
+            key=lambda item: (-_estimate_blocked_pairs(item[1]), _arm_sort_key(item[0])),
+        )
+        free_bits = list(range(16))
+        for arm, rows in ranked:
+            enabled_rows = [row for row in rows if row[3]["enabled"]]
+            used_mask = 0
+            for row in enabled_rows:
+                used_mask |= row[3]["groups"]
+            used_bits = [bit for bit in range(16) if used_mask & (1 << bit)]
+            count = len(used_bits)
+            packable = (
+                count >= 1
+                and all(row[3]["groups"] != 0 and row[3]["mask"] != 0
+                        for row in enabled_rows)
+            )
+            isolates_within_self = any(
+                (row[3]["mask"] & used_mask) == 0 for row in enabled_rows
+            )
+            fits = (
+                packable
+                and count <= len(free_bits)
+                and not (isolates_within_self and count >= 16)
+            )
+            if not fits:
+                overflow.append((arm, rows))
+                continue
+            slice_bits = free_bits[:count]
+            del free_bits[:count]
+            bit_map = dict(zip(used_bits, slice_bits))
+            slice_mask = sum(1 << bit for bit in slice_bits)
+            outside_mask = 0xFFFF ^ slice_mask
+            for uid, _bone, _settings, record, _parent in rows:
+                if record["enabled"]:
+                    hw_groups = sum(1 << bit_map[bit] for bit in used_bits
+                                    if (record["groups"] >> bit) & 1)
+                    hw_mask = sum(1 << bit_map[bit] for bit in used_bits
+                                  if (record["mask"] >> bit) & 1) | outside_mask
+                    records[uid] = {"enabled": True, "groups": hw_groups, "mask": hw_mask}
+                else:
+                    records[uid] = {"enabled": False, "groups": record["groups"],
+                                    "mask": record["mask"]}
+
+    for _arm, rows in overflow:
+        for uid, _bone, _settings, _record, _parent in rows:
+            records[uid] = {"enabled": False, "groups": 0, "mask": 0}
+        adjacent = _adjacent_excluded_pairs(rows)
+        fixed = {uid for uid, _bone, settings, _record, _parent in rows
+                 if _is_permanently_fixed(settings)}
+        for i in range(len(rows)):
+            uid, _b, _s, rec_u, _p = rows[i]
+            gu, mu = (rec_u["groups"], rec_u["mask"]) if rec_u["enabled"] else (0xFFFF, 0xFFFF)
+            for j in range(i + 1, len(rows)):
+                vid, _b2, _s2, rec_v, _p2 = rows[j]
+                pair = (uid, vid) if uid < vid else (vid, uid)
+                if pair in adjacent:
+                    continue
+                if uid in fixed and vid in fixed:
+                    continue
+                gv, mv = (rec_v["groups"], rec_v["mask"]) if rec_v["enabled"] else (0xFFFF, 0xFFFF)
+                if not ((gu & mv) and (gv & mu)):
+                    extra_pairs.add(pair)
+    return {"rule": RULE_V1, "objects": records}, tuple(sorted(extra_pairs))
+
+
+def collect_collision_filters(context):
+    return resolve_collision_filters(context)[0]
+
+
+def collect_per_armature_excluded_pairs(context):
+    return resolve_collision_filters(context)[1]
 
 
 class PPF_ObjectCollisionFilter(PropertyGroup):
@@ -176,7 +384,7 @@ class PPF_ObjectCollisionFilter(PropertyGroup):
 
 def register():
     _ppf_i18n.register_class(PPF_ObjectCollisionFilter)
-    bpy.types.Object.ppf_collision_filter = PointerProperty(type=PPF_ObjectCollisionFilter)
+    bpy.types.Object.s1_collision_filter = PointerProperty(type=PPF_ObjectCollisionFilter)
     bpy.app.handlers.load_post.append(bpy.app.handlers.persistent(remember_collision_contracts))
     bpy.app.handlers.undo_post.append(bpy.app.handlers.persistent(collision_settings_changed))
     bpy.app.handlers.redo_post.append(bpy.app.handlers.persistent(collision_settings_changed))
@@ -191,5 +399,8 @@ def unregister():
         if callback in handlers:
             handlers.remove(callback)
     _scene_contracts.clear()
-    del bpy.types.Object.ppf_collision_filter
-    bpy.utils.unregister_class(PPF_ObjectCollisionFilter)
+    del bpy.types.Object.s1_collision_filter
+    try:
+        bpy.utils.unregister_class(PPF_ObjectCollisionFilter)
+    except RuntimeError:
+        pass

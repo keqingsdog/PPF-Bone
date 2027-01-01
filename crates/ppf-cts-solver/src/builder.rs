@@ -585,6 +585,7 @@ pub fn build(
     constraint: Constraint,
     pdrd: PdrdSceneData<'_>,
     lock_data: LockSceneData<'_>,
+    pressure_caps: Option<&crate::shell_pressure_caps::Caps>,
 ) -> data::DataSet {
     let dt = clamp_substep_dt(sim_args.dt, sim_args.fps);
     // Every param table this function builds follows the same rule as the face
@@ -1640,6 +1641,10 @@ pub fn build(
                 insert(f[k1], f[k2]);
             }
         }
+    }
+    // Pressure-only sparsity. Do not append any cap to physical mesh adjacency.
+    if let Some(caps)=pressure_caps {
+        for f in caps.triangles() {for &i in f {for &j in f {insert(i,j);}}}
     }
     for hinge in mesh.mesh.mesh.hinge.column_iter() {
         for k1 in 0..4 {

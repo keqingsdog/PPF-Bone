@@ -16,7 +16,10 @@
 
 import collections
 import os
+import re
+import sys
 import threading
+import time
 
 import bpy  # pyright: ignore
 import numpy
@@ -28,12 +31,18 @@ from .pc2 import (
     append_pc2_frame,
     cache_placement_is_stale,
     clear_gap_tracking,
+    close_live_pc2_writer,
+    close_live_pc2_writers,
     create_pc2_file,
     ensure_curve_handler,
     fill_gap_frames,
+    fsync_pc2_paths,
     get_pc2_path,
     has_static_deform_animation,
     get_static_deform_cache,
+    live_append_pc2_frame,
+    live_overwrite_pc2_frame,
+    live_pc2_writer,
     load_curve_cache,
     mark_real_frame,
     needs_cache_visibility_keys,
@@ -42,6 +51,7 @@ from .pc2 import (
     overwrite_pc2_frame,
     read_pc2_frame_count,
     read_pc2_n_verts,
+    register_live_pc2_writer,
     setup_mesh_cache_modifier,
 )
 from .status import (
@@ -65,30 +75,245 @@ _ApplyTarget = collections.namedtuple(
 )
 
 _applying_animation = False
+_pending_fsync_pc2_paths: set[str] = set()
+_pc2_fsync_threads = []
+# Monotonic time of the most recent live PC2 append.  Idle FramePump ticks
+# between solver frames must not fsync 571 files after every single frame;
+# a quiet-period flush commits them once, while end/error/clear still flush.
+_last_pc2_write_at = 0.0
+_LIVE_FSYNC_QUIET_S = 2.0
+# obj.as_pointer() -> (uuid, blend_filepath, key, pc2_path).  Avoids re-running
+# object_pc2_key()/get_pc2_path() (and their disk existence probes) for every
+# object on every frame.
+_PC2_IDENTITY_CACHE: dict = {}
+# Last built apply-target list, reused across FramePump ticks of one session.
+_APPLY_TARGET_CACHE = {
+    "scene": None, "map": None, "epoch": None,
+    "targets": None, "any_per_frame": False,
+}
+# (session_id, packet_generation, epoch) once mesh ownership was proven.
+_OWNERSHIP_CONFIRMED = None
+# Live display-commit coalescing (see `_apply_animation_impl`).  The solver
+# output is persisted frame by frame immediately (bone pose cache, statistics,
+# PC2 files), but the expensive display commit — tagging every written mesh,
+# one `scene.frame_set` (full-scene depsgraph) and one viewport redraw — is
+# coalesced while a live backlog is draining, at most once per interval (or
+# immediately when the queue becomes empty so the final frame is never left
+# unshown).  ``_LIVE_DISPLAY_PENDING`` keeps the not-yet-displayed frame
+# across pump ticks; ``_last_commit`` stores the last commit timestamp.
+_LIVE_DISPLAY_MIN_INTERVAL_S = 0.75
+_LIVE_DISPLAY_PENDING: dict = {}
 
 
-def _needs_per_frame_matrix(obj):
-    """True if an object's matrix_world can vary across frames.
+def _flush_pending_pc2_fsync(background: bool = False) -> None:
+    if not _pending_fsync_pc2_paths:
+        return
+    paths = list(_pending_fsync_pc2_paths)
+    _pending_fsync_pc2_paths.clear()
+    if background:
+        # Live idle flush: 571 FlushFileBuffers calls can block the main
+        # thread for tens of seconds on Windows.  Durability is preserved,
+        # only the waiting moves off the UI thread.  The PC2 bytes were
+        # already written + flushed by the writer, so readers are unaffected.
+        def _run():
+            try:
+                fsync_pc2_paths(paths)
+            except Exception:
+                pass
+        thread = threading.Thread(target=_run, name="ppf-pc2-fsync", daemon=True)
+        _pc2_fsync_threads[:] = [t for t in _pc2_fsync_threads if t.is_alive()]
+        _pc2_fsync_threads.append(thread)
+        thread.start()
+        return
+    fsync_pc2_paths(paths)
 
-    Conservative: any frame-dependent source of motion makes us pay the
-    extra per-frame ``scene.frame_set`` cost. We use Blender's own
-    depsgraph eval (rather than re-implementing fcurve/NLA/driver math)
-    so this also covers parent chains, constraints, and drivers.
-    """
-    from .utils import get_id_fcurves
-    ad = obj.animation_data
-    if ad:
-        if get_id_fcurves(obj):
+
+def wait_for_pc2_fsync():
+    """Wait for submitted background flushes before a writer can close."""
+    for thread in _pc2_fsync_threads:
+        thread.join()
+    _pc2_fsync_threads.clear()
+
+
+def _cached_pc2_key_path(obj):
+    """Return (key, pc2_path) for obj with a per-object/per-UUID cache."""
+    from .uuid_registry import get_object_uuid
+    uid = get_object_uuid(obj)
+    if uid:
+        rec = _PC2_IDENTITY_CACHE.get(obj.as_pointer())
+        if rec is not None and rec[0] == uid and rec[1] == bpy.data.filepath:
+            return rec[2], rec[3]
+        key = object_pc2_key(obj)
+        path = get_pc2_path(key)
+        _PC2_IDENTITY_CACHE[obj.as_pointer()] = (uid, bpy.data.filepath, key, path)
+        return key, path
+    return object_pc2_key(obj), None
+
+
+def _invalidate_apply_target_cache() -> None:
+    global _OWNERSHIP_CONFIRMED
+    _APPLY_TARGET_CACHE["scene"] = None
+    _APPLY_TARGET_CACHE["map"] = None
+    _APPLY_TARGET_CACHE["epoch"] = None
+    _APPLY_TARGET_CACHE["targets"] = None
+    _APPLY_TARGET_CACHE["any_per_frame"] = False
+    _OWNERSHIP_CONFIRMED = None
+
+
+@bpy.app.handlers.persistent
+def clear_animation_caches(*_args):
+    """Drop snapshots whose Blender IDs can change on clear, undo, or load."""
+    _invalidate_apply_target_cache()
+    _PC2_IDENTITY_CACHE.clear()
+    _LIVE_DISPLAY_PENDING.clear()
+
+
+def _id_has_frame_dependency(id_block):
+    """Conservative check for a single ID (and its shape keys)."""
+    ad = getattr(id_block, "animation_data", None)
+    if ad is not None:
+        try:
+            if ad.action is not None or list(ad.nla_tracks) or list(ad.drivers):
+                return True
+        except Exception:
             return True
-        if list(ad.nla_tracks):
+    try:
+        if len(getattr(id_block, "constraints", ())) > 0:
             return True
-        if list(ad.drivers):
+    except Exception:
+        pass
+    try:
+        if getattr(id_block, "rigid_body", None) is not None:
             return True
-    if obj.parent is not None:
-        return True
-    if obj.constraints:
-        return True
+    except Exception:
+        pass
+    data = getattr(id_block, "data", None)
+    sk = getattr(data, "shape_keys", None) if data is not None else None
+    if sk is not None:
+        adk = getattr(sk, "animation_data", None)
+        if adk is not None:
+            try:
+                if adk.action is not None or list(adk.drivers):
+                    return True
+            except Exception:
+                return True
     return False
+
+
+def _known_mmd_ik_toggle_callback():
+    """Recognize the audited MMD callback that updates only bone constraints.
+
+    Unknown providers and versions retain the per-frame path. Inspect the
+    actual RNA descriptor callback, so an override is not mistaken for MMD.
+    """
+    try:
+        descriptor = getattr(bpy.types.PoseBone, "mmd_ik_toggle", None)
+        callback = descriptor.keywords.get("update") if descriptor is not None else None
+        module_name = getattr(callback, "__module__", "")
+        suffix = ".properties.pose_bone"
+        if not module_name.endswith("mmd_tools" + suffix):
+            return False
+        provider = sys.modules.get(module_name)
+        package = sys.modules.get(module_name[:-len(suffix)])
+        return (provider is not None and package is not None
+                and getattr(provider, "_pose_bone_update_mmd_ik_toggle", None) is callback
+                and getattr(package, "MMD_TOOLS_VERSION", None) == "4.5.7")
+    except (AttributeError, TypeError):
+        return False
+
+
+def _armature_action_pose_only(arm, get_id_fcurves, cache):
+    """Prove an armature OBJECT matrix is unaffected by its own action.
+
+    Layered actions must resolve the assigned slot; an unresolved slot and an
+    empty or unreadable action always take the conservative path.
+    """
+    action = arm.animation_data.action
+    slot = getattr(arm.animation_data, "action_slot", None)
+    key = (arm.as_pointer(), action.as_pointer(), slot.as_pointer() if slot is not None else None)
+    if key in cache:
+        return cache[key]
+    safe = False
+    try:
+        if getattr(action, "is_action_layered", False):
+            if slot is not None:
+                curves = []
+                for layer in action.layers:
+                    for strip in layer.strips:
+                        bag = strip.channelbag(slot)
+                        if bag is not None:
+                            curves.extend(bag.fcurves)
+            else:
+                curves = []
+        else:
+            curves = get_id_fcurves(arm) if get_id_fcurves is not None else []
+        def pose_path_does_not_move_object(fc):
+            path = str(fc.data_path)
+            if re.fullmatch(r'pose\.bones\["(?:[^"\\]|\\.)*"\]\.(?:location|rotation_euler|rotation_quaternion|rotation_axis_angle|scale)', path):
+                return True
+            # Re-evaluated at the next pump. An absent optional MMD property
+            # is inert; when present, only the audited provider is accepted.
+            if re.fullmatch(r'pose\.bones\["(?:[^"\\]|\\.)*"\]\.mmd_ik_toggle', path):
+                try:
+                    arm.path_resolve(path)
+                except (ValueError, AttributeError):
+                    return True
+                return _known_mmd_ik_toggle_callback()
+            return False
+        safe = bool(curves) and all(pose_path_does_not_move_object(fc) for fc in curves)
+    except Exception:
+        safe = False
+    cache[key] = safe
+    return safe
+
+
+def _needs_per_frame_matrix(obj, *, allow_pose_only=False, pose_cache=None):
+    """True only if obj's matrix_world can actually vary across frames.
+
+    Walk obj's own and parent-chain animation/constraints/drivers/rigid body.
+    A static OBJECT-parent chain with no animation keeps a constant matrix
+    and must not pay a per-frame ``scene.frame_set`` + inverse rebuild; bone
+    or vertex parenting and any animated/constrained/rigid-body link stay
+    on the conservative per-frame path.
+    """
+    try:
+        from .utils import get_id_fcurves
+    except Exception:
+        get_id_fcurves = None
+    cur = obj
+    depth = 0
+    if pose_cache is None:
+        pose_cache = {}
+    while cur is not None and depth < 64:
+        ad = getattr(cur, "animation_data", None)
+        if ad is not None:
+            if ad.action is not None:
+                if not (allow_pose_only and cur.type == "ARMATURE"
+                        and _armature_action_pose_only(cur, get_id_fcurves, pose_cache)):
+                    return True
+            elif get_id_fcurves is not None:
+                try:
+                    if get_id_fcurves(cur):
+                        return True
+                except Exception:
+                    return True
+            try:
+                if list(ad.nla_tracks) or list(ad.drivers):
+                    return True
+            except Exception:
+                return True
+        if len(getattr(cur, "constraints", ())) > 0:
+            return True
+        if getattr(cur, "rigid_body", None) is not None:
+            return True
+        parent = getattr(cur, "parent", None)
+        if parent is not None:
+            # Bone/vertex parenting follows deformed/skeletal data.
+            if getattr(cur, "parent_type", "OBJECT") != "OBJECT" or getattr(cur, "parent_bone", ""):
+                return True
+        cur = parent
+        depth += 1
+    return cur is not None
 
 
 def _apply_matrix_np(mat, positions):
@@ -126,6 +351,134 @@ def _group_type_of(obj):
     return None
 
 
+_STITCH_EDGE_CACHE: dict = {}
+
+
+def _cached_stitch_edges(mesh):
+    """Return cached (v1, v2) loose/st stitch edge endpoints for *mesh*, or None.
+
+    Keyed by mesh pointer and element counts; an edited topology (different
+    vertex/edge/loop count) or a new mesh datablock re-runs detection.
+    """
+    sig = (mesh.as_pointer(), len(mesh.vertices), len(mesh.edges), len(mesh.loops))
+    key = mesh.as_pointer()
+    entry = _STITCH_EDGE_CACHE.get(key)
+    if entry is not None and entry[0] == sig:
+        return entry[1]
+    from .encoder import detect_stitch_edges
+    sd = detect_stitch_edges(mesh)
+    edges = None
+    if sd:
+        Ind = sd[0]
+        edges = (numpy.asarray(Ind[:, 0], dtype=numpy.intp),
+                 numpy.asarray(Ind[:, 1], dtype=numpy.intp))
+    if len(_STITCH_EDGE_CACHE) > 4096:
+        _STITCH_EDGE_CACHE.clear()
+    _STITCH_EDGE_CACHE[key] = (sig, edges)
+    return edges
+
+
+_POST_SNAP_PLAN = {"key": None, "cross": [], "intra": [], "checks": []}
+
+
+def _post_snap_plan_key(scene, state):
+    """Cheap change detector for the cached post-snap stitch plan.
+
+    - scene identity / session (new scene or file reload resets),
+    - ``state.overlay_version`` (bumped by group/material edits),
+    - merge-pair cross-stitch payloads.
+    Per-object mesh topology is additionally verified on every call against
+    the cached pointer + element counts.
+    """
+    try:
+        merge_sig = tuple(getattr(p, "cross_stitch_json", "")
+                          for p in state.merge_pairs)
+    except Exception:
+        merge_sig = ()
+    return (scene.as_pointer(), int(scene.session_uid),
+            int(getattr(state, "overlay_version", 0)), merge_sig)
+
+
+def _get_post_snap_plan(scene):
+    """Build (once) and return the stitch-edge plan for the current scene."""
+    state = get_addon_data(scene).state
+    key = _post_snap_plan_key(scene, state)
+    cache = _POST_SNAP_PLAN
+    if cache.get("key") == key:
+        # bpy RNA reads are expensive (~0.1 ms x 571 objects); validate the
+        # cached topology at most every 5 s.  UI edits bump overlay_version
+        # (in the key) and rebuild immediately; a silent mesh-topology change
+        # during a live solve is picked up within this window.
+        now_m = time.monotonic()
+        if now_m - cache.get("checked_at", 0.0) < 5.0:
+            return cache
+        cache["checked_at"] = now_m
+        ok = True
+        for name, dptr, nv, ne, nl in cache["checks"]:
+            o = bpy.data.objects.get(name)
+            if (o is None or o.data is None
+                    or o.data.as_pointer() != dptr
+                    or len(o.data.vertices) != nv
+                    or len(o.data.edges) != ne
+                    or len(o.data.loops) != nl):
+                ok = False
+                break
+        if ok:
+            return cache
+    import json
+    from .encoder.mesh import use_object_contact_lengths
+    from .encoder.params import group_contact_lengths
+    from .uuid_registry import get_object_uuid, resolve_assigned
+    cross = []
+    for pair in state.merge_pairs:
+        if not pair.cross_stitch_json:
+            continue
+        try:
+            data = json.loads(pair.cross_stitch_json)
+        except Exception:
+            continue
+        src_uid = data.get("source_uuid")
+        tgt_uid = data.get("target_uuid")
+        if src_uid and tgt_uid:
+            cross.append((src_uid, tgt_uid, data))
+    intra = []
+    checks = []
+    for group in iterate_active_object_groups(scene):
+        # Skip ROD: every rod edge is "loose", so averaging endpoints would
+        # corrupt the rod.
+        if group.object_type == "ROD":
+            continue
+        per_object = use_object_contact_lengths(group)
+        threshold = None
+        for obj_ref in group.assigned_objects:
+            if not obj_ref.included:
+                continue
+            obj = resolve_assigned(obj_ref)
+            if not obj or obj.type != "MESH" or obj.data is None:
+                continue
+            uid = get_object_uuid(obj)
+            if not uid:
+                continue
+            mesh = obj.data
+            checks.append((obj.name, mesh.as_pointer(), len(mesh.vertices),
+                           len(mesh.edges), len(mesh.loops)))
+            edges = _cached_stitch_edges(mesh)
+            if edges is None:
+                continue
+            if per_object:
+                gap, offset = group_contact_lengths(group, obj=obj)
+                threshold = 2 * gap + offset
+            elif threshold is None:
+                gap, offset = group_contact_lengths(group)
+                threshold = 2 * gap + offset
+            intra.append((uid, edges[0], edges[1], float(threshold)))
+    cache = {"key": key, "cross": cross, "intra": intra, "checks": checks,
+             "checked_at": time.monotonic()}
+    _POST_SNAP_PLAN.clear()
+    _POST_SNAP_PLAN.update(cache)
+    return _POST_SNAP_PLAN
+
+
 def _apply_post_snap_closure(context, world_by_uuid):
     """Snap every stitched source vertex exactly onto its target, in world
     space, across the per-object reconstructed position arrays.
@@ -137,24 +490,23 @@ def _apply_post_snap_closure(context, world_by_uuid):
     snap/merge stitches (every supported type pair, solids reconstructed via
     surface embedding upstream) and the intra-object loose-edge stitches.
     The caller gates this on the global ``post_snap_exactly`` toggle.
+
+    The stitch plan (cross JSON rows, per-object loose-edge endpoint arrays
+    and contact thresholds) is cached; rebuilding it every frame used to cost
+    ~150 ms on the 571-target scene even when no stitches existed.
     """
     try:
-        import json
+        plan = _get_post_snap_plan(context.scene)
+        cross = plan["cross"]
+        intra = plan["intra"]
+        if not cross and not intra:
+            return
 
         # Snapshot so chained stitches read original (pre-move) targets.
         snap = {uid: arr.copy() for uid, arr in world_by_uuid.items()}
 
         # Cross-object stitches (snap/merge pairs, all supported type pairs).
-        state = get_addon_data(context.scene).state
-        for pair in state.merge_pairs:
-            if not pair.cross_stitch_json:
-                continue
-            try:
-                data = json.loads(pair.cross_stitch_json)
-            except Exception:
-                continue
-            src_uid = data.get("source_uuid")
-            tgt_uid = data.get("target_uuid")
+        for src_uid, tgt_uid, data in cross:
             if src_uid not in world_by_uuid or tgt_uid not in snap:
                 continue
             src_arr = world_by_uuid[src_uid]
@@ -183,40 +535,19 @@ def _apply_post_snap_closure(context, world_by_uuid):
                     continue
                 src_arr[si] = a * tgt[t0] + b * tgt[t1] + c * tgt[t2]
 
-        # Intra-object loose-edge stitches. Skip ROD: every rod edge is
-        # "loose", so averaging endpoints would corrupt the rod.
-        from .encoder import detect_stitch_edges
-        from .encoder.params import group_contact_lengths
-        from .uuid_registry import get_object_uuid, resolve_assigned
-        for group in iterate_active_object_groups(context.scene):
-            if group.object_type == "ROD":
+        # Intra-object loose-edge stitches.
+        for uid, v1, v2, thr in intra:
+            arr = world_by_uuid.get(uid)
+            if arr is None:
                 continue
-            gap, offset = group_contact_lengths(group)
-            thr = 2 * gap + offset
-            for obj_ref in group.assigned_objects:
-                if not obj_ref.included:
-                    continue
-                obj = resolve_assigned(obj_ref)
-                if not obj or obj.type != "MESH":
-                    continue
-                uid = get_object_uuid(obj)
-                if uid is None or uid not in world_by_uuid:
-                    continue
-                sd = detect_stitch_edges(obj.data)
-                if not sd:
-                    continue
-                arr = world_by_uuid[uid]
-                base = snap[uid]
-                Ind, _ = sd
-                v1 = numpy.asarray(Ind[:, 0], dtype=numpy.intp)
-                v2 = numpy.asarray(Ind[:, 1], dtype=numpy.intp)
-                ok = (v1 < len(arr)) & (v2 < len(arr))
-                v1, v2 = v1[ok], v2[ok]
-                close = numpy.linalg.norm(base[v1] - base[v2], axis=1) < thr
-                v1, v2 = v1[close], v2[close]
-                mid = 0.5 * (base[v1] + base[v2])
-                arr[v1] = mid
-                arr[v2] = mid
+            base = snap[uid]
+            ok = (v1 < len(arr)) & (v2 < len(arr))
+            v1f, v2f = v1[ok], v2[ok]
+            close = numpy.linalg.norm(base[v1f] - base[v2f], axis=1) < thr
+            v1f, v2f = v1f[close], v2f[close]
+            mid = 0.5 * (base[v1f] + base[v2f])
+            arr[v1f] = mid
+            arr[v2f] = mid
 
     except Exception as e:
         console.write(f"post-snap closure failed: {e}")
@@ -319,6 +650,10 @@ def _gap_fill_poses(obj, n_verts):
     matrix would silently bake in whichever frame the scene happened to be
     parked on; the caller does the per-frame projection.
     """
+    if obj.type == "CURVES":
+        from .hair_curves import eval_local_positions, local_positions
+        pose = eval_local_positions(obj, bpy.context)
+        return local_positions(obj) if pose is None else pose, None
     if obj.type == "CURVE":
         from .curve_rod import get_rod_rest_cvs
         return get_rod_rest_cvs(obj, bpy.context), None
@@ -392,17 +727,18 @@ def _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame):
         return
     rest_co, sd_cache_world = _gap_fill_poses(obj, n_verts)
     if sd_cache_world is None:
-        if obj.type != "MESH":
+        if obj.type not in ("MESH", "CURVES"):
             # CURVE gap frames use the rest CVs; rod playback has no
             # depsgraph-evaluated per-frame local pose to draw from.
             for _ in range(frame_idx):
-                append_pc2_frame(pc2_path, rest_co, n_verts)
+                append_pc2_frame(pc2_path, rest_co, n_verts, sync=False)
             return
         from .pc2 import display_only_modifier_names
         from .utils import eval_deform_local_positions
         hidden = display_only_modifier_names(obj, _group_type_of(obj))
         scene = bpy.context.scene
         saved_frame = scene.frame_current
+        saved_subframe = scene.frame_subframe
         try:
             for gap_i in range(frame_idx):
                 scene.frame_set(gap_i + start_frame)
@@ -413,10 +749,12 @@ def _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame):
                     co = rest_co
                 append_pc2_frame(
                     pc2_path, numpy.asarray(co, dtype=numpy.float64), n_verts,
+                    sync=False,
                 )
         finally:
-            if scene.frame_current != saved_frame:
-                scene.frame_set(saved_frame)
+            if (scene.frame_current != saved_frame
+                    or scene.frame_subframe != saved_subframe):
+                scene.frame_set(saved_frame, subframe=saved_subframe)
         return
 
     # A collider whose matrix_world is the same on every frame (no animation,
@@ -424,6 +762,7 @@ def _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame):
     per_frame = _needs_per_frame_matrix(obj)
     scene = bpy.context.scene
     saved_frame = scene.frame_current
+    saved_subframe = scene.frame_subframe
     constant_inv = (
         None if per_frame
         else numpy.array(inv_world_matrix(obj), dtype=numpy.float64)
@@ -431,7 +770,7 @@ def _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame):
     try:
         for gap_i in range(frame_idx):
             if gap_i >= sd_cache_world.shape[0]:
-                append_pc2_frame(pc2_path, rest_co, n_verts)
+                append_pc2_frame(pc2_path, rest_co, n_verts, sync=False)
                 continue
             if per_frame:
                 scene.frame_set(gap_i + start_frame)
@@ -439,28 +778,35 @@ def _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame):
             else:
                 inv = constant_inv
             local = sd_cache_world[gap_i] @ inv[:3, :3].T + inv[:3, 3]
-            append_pc2_frame(pc2_path, local, n_verts)
+            append_pc2_frame(pc2_path, local, n_verts, sync=False)
     finally:
-        if per_frame and scene.frame_current != saved_frame:
-            scene.frame_set(saved_frame)
+        if per_frame and (scene.frame_current != saved_frame
+                          or scene.frame_subframe != saved_subframe):
+            scene.frame_set(saved_frame, subframe=saved_subframe)
 
 
 def _write_mesh_frame_to_pc2(obj, map_vert, blender_frame, start_frame,
                               n_verts_override=None,
-                              place_after_deformers=False):
-    if obj.type == 'CURVE':
+                              place_after_deformers=False, validated=False,
+                              tag_objects=True):
+    if obj.type in ('CURVE', 'CURVES'):
         from .curve_output import legacy_new_output
         key=object_pc2_key(obj)
         with legacy_new_output(obj,key,get_pc2_path(key)):
             return _write_mesh_frame_to_pc2_impl(obj,map_vert,blender_frame,start_frame,
-                                                  n_verts_override,place_after_deformers)
+                                                  n_verts_override,place_after_deformers,
+                                                  validated=validated,
+                                                  tag_objects=tag_objects)
     return _write_mesh_frame_to_pc2_impl(obj,map_vert,blender_frame,start_frame,
-                                         n_verts_override,place_after_deformers)
+                                         n_verts_override,place_after_deformers,
+                                         validated=validated,
+                                         tag_objects=tag_objects)
 
 
 def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
                                    n_verts_override=None,
-                                   place_after_deformers=False):
+                                   place_after_deformers=False, validated=False,
+                                   tag_objects=True):
     """Write a single frame to the object's PC2 file.
 
     Works for both mesh objects (vertex positions) and curve objects
@@ -477,10 +823,16 @@ def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
     pre-real-frame display matches the depsgraph-baked pose at each
     gap frame, not the undeformed rest mesh.
     """
+    global _last_pc2_write_at
     n_verts = n_verts_override if n_verts_override is not None else len(obj.data.vertices)
-    _validate_pc2_positions(obj.name, map_vert, n_verts)
-    key = object_pc2_key(obj)
-    pc2_path = get_pc2_path(key)
+    if not validated:
+        _validate_pc2_positions(obj.name, map_vert, n_verts)
+    key, pc2_path = _cached_pc2_key_path(obj)
+    if not pc2_path:
+        pc2_path = get_pc2_path(key)
+    if obj.type == "CURVES":
+        from .curve_output import preflight_write
+        preflight_write(obj)
     if obj.type == "CURVE":
         from .curve_output import preflight_write
         preflight_write(obj)
@@ -494,6 +846,34 @@ def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
     # index and the timeline stay in step.
     frame_idx = blender_frame - start_frame
 
+    # Fast path: steady-state mesh frames use the cached unbuffered write
+    # handle.  No per-frame open/read-header/close, no exists() probes and no
+    # duplicate validation (Phase 3 already validated every output).  First
+    # creation, gaps and mismatched files fall through to the full path.
+    if obj.type == "MESH":
+        writer = live_pc2_writer(pc2_path, n_verts)
+        if writer is not None and writer.frame_count >= 1:
+            if frame_idx == writer.frame_count:
+                live_append_pc2_frame(writer, map_vert, n_verts, sync=False)
+                _pending_fsync_pc2_paths.add(pc2_path)
+                mark_real_frame(key, frame_idx)
+                _last_pc2_write_at = time.perf_counter()
+                if tag_objects:
+                    obj.update_tag(refresh={"DATA"})
+                return
+            if frame_idx < writer.frame_count:
+                live_overwrite_pc2_frame(writer, frame_idx, map_vert, n_verts)
+                mark_real_frame(key, frame_idx)
+                _last_pc2_write_at = time.perf_counter()
+                if tag_objects:
+                    obj.update_tag(refresh={"DATA"})
+                return
+            # frame_idx > writer.frame_count: fill_gap_frames must extend the
+            # file through the legacy path; release the cached handle first.
+            close_live_pc2_writer(pc2_path)
+        elif writer is not None:
+            close_live_pc2_writer(pc2_path)
+
     # If the cache on disk was recorded with a different vertex count
     # (e.g. the user edited the mesh and re-transferred), discard it and
     # start fresh — appending/overwriting against a stale header produces
@@ -504,6 +884,7 @@ def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
         except Exception:
             cached_n_verts = -1
         if cached_n_verts != n_verts:
+            close_live_pc2_writer(pc2_path)
             try:
                 os.remove(pc2_path)
             except OSError:
@@ -526,14 +907,27 @@ def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
     if not file_present:
         # First frame to arrive (or a 0-frame file we discard): create
         # PC2, gap-fill up to this frame, and write the real data.
+        close_live_pc2_writer(pc2_path)
         os.makedirs(os.path.dirname(pc2_path), exist_ok=True)
-        create_pc2_file(pc2_path, n_verts, start=0.0, sampling=1.0)
-        # Fill gap frames [0, frame_idx).
-        _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame)
-        # Write the actual simulation frame
-        append_pc2_frame(pc2_path, map_vert, n_verts)
+        if obj.type == "MESH" and frame_idx == 0:
+            from .pc2 import create_live_pc2_first_frame
+            create_live_pc2_first_frame(pc2_path, map_vert, n_verts)
+        else:
+            create_pc2_file(pc2_path, n_verts, start=0.0, sampling=1.0)
+            # Fill gap frames [0, frame_idx).
+            _append_leading_gap_frames(pc2_path, frame_idx, n_verts, obj, start_frame)
+            append_pc2_frame(pc2_path, map_vert, n_verts, sync=False)
+        _pending_fsync_pc2_paths.add(pc2_path)
         mark_real_frame(key, frame_idx)
-        if obj.type == "CURVE":
+        if obj.type == "CURVES":
+            from .pc2 import load_hair_cache
+            from .hair_curves import setup_cache_modifier
+            load_hair_cache(key)
+            setup_cache_modifier(obj)
+            ensure_curve_handler()
+            from .curve_output import commit_new_output
+            commit_new_output(obj, key, pc2_path)
+        elif obj.type == "CURVE":
             # Curves use persistent handlers (MESH_CACHE doesn't work with curves)
             load_curve_cache(key)
             ensure_curve_handler()
@@ -549,33 +943,47 @@ def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
                 )
             except Exception:
                 pass
+            if frame_idx != 0:
+                register_live_pc2_writer(pc2_path, n_verts)
     else:
         current_frame_count = read_pc2_frame_count(pc2_path)
         if frame_idx >= current_frame_count:
             if frame_idx > current_frame_count:
+                close_live_pc2_writer(pc2_path)
                 fill_gap_frames(
                     pc2_path, current_frame_count - 1, frame_idx, n_verts,
                     obj_key=key,
                 )
-            append_pc2_frame(pc2_path, map_vert, n_verts)
+            append_pc2_frame(pc2_path, map_vert, n_verts, sync=False)
+            _pending_fsync_pc2_paths.add(pc2_path)
         else:
             overwrite_pc2_frame(pc2_path, frame_idx, map_vert, n_verts)
-        if obj.type == "CURVE":
+        if obj.type == "CURVES":
+            from .pc2 import load_hair_cache
+            load_hair_cache(key)
+            ensure_curve_handler()
+            from .curve_output import commit_new_output
+            commit_new_output(obj, key, pc2_path)
+        elif obj.type == "CURVE":
             load_curve_cache(key)
             ensure_curve_handler()
             from .curve_output import commit_new_output
             commit_new_output(obj, key, pc2_path)
+        elif obj.type == "MESH":
+            register_live_pc2_writer(pc2_path, n_verts)
         mark_real_frame(key, frame_idx)
 
     # PC2 is external data: rewriting it at the current frame does not
     # automatically dirty Blender's evaluated mesh or the overlay snapshot.
     # Target only this object; the overlay producer observes the depsgraph update.
-    if obj.type == "CURVE":
+    if obj.type in ("CURVE", "CURVES"):
         from .playback_origin import CURVE_START_FRAME
         if obj.get(CURVE_START_FRAME) != start_frame:
             obj[CURVE_START_FRAME] = int(start_frame)
     elif obj.type == "MESH":
-        obj.update_tag(refresh={"DATA"})
+        if tag_objects:
+            obj.update_tag(refresh={"DATA"})
+    _last_pc2_write_at = time.perf_counter()
 
 
 # ---------------------------------------------------------------------------
@@ -588,9 +996,16 @@ def _write_mesh_frame_to_pc2_impl(obj, map_vert, blender_frame, start_frame,
 # bar advances visibly. Without a cap the worker thread refills the
 # queue as fast as the consumer drains it and the loop never exits,
 # blocking redraws for the entire fetch. Live uses a larger bounded batch.
-_BATCH_FRAMES_PER_TICK = 1
-_LIVE_FRAMES_PER_TICK = 8
-_LIVE_APPLY_BUDGET_S = 0.008
+_BATCH_FRAMES_PER_TICK = 2
+_LIVE_FRAMES_PER_TICK = 16
+# Blender 5.x: one completed frame costs ~30ms of PC2/stats Python writes,
+# while each apply call also pays one frame_set (~55-100ms) and one viewport
+# redraw (~120-250ms in Layout) after returning to the event loop.  A 16ms
+# budget stopped after a single frame per redraw, capping the GUI pipeline at
+# about 2-3.4 fps even though the solver delivers 4.27 fps.  Allow a bounded
+# batch (~2-3 frames) so the fixed frame_set/redraw cost is amortised while
+# still yielding to the event loop between ticks.
+_LIVE_APPLY_BUDGET_S = 0.080
 
 
 def _get_curve_cv_count(obj):
@@ -637,7 +1052,8 @@ def _display_pins_by_uuid(display_pin_map, display_pin_frame, n):
 
 def _apply_single_frame(context, n, vert, map_by_uuid, surface_map_by_uuid,
                         target_objects, world_inv_by_uuid, start_frame,
-                        curve_fit_cache=None, *, display_pins_by_uuid):
+                        curve_fit_cache=None, *, display_pins_by_uuid,
+                        tag_objects=True):
     """Process one simulation frame: write vertex/CV data to PC2 files.
 
     Both mesh and curve objects are written to PC2 without calling
@@ -699,6 +1115,15 @@ def _apply_single_frame(context, n, vert, map_by_uuid, surface_map_by_uuid,
             })
             continue
 
+        if obj.type == "CURVES":
+            from .hair_curves import point_count
+            points = numpy.asarray(map)
+            if points.ndim != 1 or len(points) != point_count(obj) or numpy.any(points < 0) or numpy.any(points >= len(vert)):
+                raise ValueError(f"Hair {obj.name!r}: invalid solver point mapping")
+            world_sim = numpy.asarray(vert[points], dtype=numpy.float64)
+            world_by_uuid[uid] = world_sim
+            records.append({"kind": "hair", "obj": obj, "mat": mat, "world": world_sim})
+            continue
         # STATIC colliders (and any cloth with a deforming modifier stack)
         # need their MESH_CACHE after the upstream deformers so PC2 wins.
         place_after_deformers = _needs_after_deformers(target.object_type, obj)
@@ -735,6 +1160,7 @@ def _apply_single_frame(context, n, vert, map_by_uuid, surface_map_by_uuid,
             mat_to_world = numpy.linalg.inv(numpy.array(mat, dtype=numpy.float64))
             world_vert = _apply_matrix_np(mat_to_world, map_vert_local)
         else:
+            # Hair Curves and legacy Curve targets were handled above.
             n_verts = len(obj.data.vertices)
             world_vert = numpy.array(vert[map[:n_verts]], dtype=numpy.float64)
         # A vertex an exact pin holds goes where its script puts it. The
@@ -784,11 +1210,17 @@ def _apply_single_frame(context, n, vert, map_by_uuid, surface_map_by_uuid,
                 n_cvs = _get_curve_cv_count(obj)
                 positions = curve_cvs[:n_cvs]
                 _validate_pc2_positions(obj.name, positions, n_cvs)
-                pending_writes.append((obj, positions, {"n_verts_override": n_cvs}))
+                pending_writes.append((obj, positions, {"n_verts_override": n_cvs, "validated": True, "tag_objects": tag_objects}))
+        elif rec["kind"] == "hair":
+            from .hair_curves import point_count
+            positions = _apply_matrix_np(mat, rec["world"])
+            count = point_count(obj)
+            _validate_pc2_positions(obj.name, positions, count)
+            pending_writes.append((obj, positions, {"n_verts_override": count, "validated": True, "tag_objects": tag_objects}))
         else:
             map_vert = _apply_matrix_np(mat, rec["world"])
             _validate_pc2_positions(obj.name, map_vert, len(obj.data.vertices))
-            pending_writes.append((obj, map_vert, {"place_after_deformers": rec["after"]}))
+            pending_writes.append((obj, map_vert, {"place_after_deformers": rec["after"], "validated": True, "tag_objects": tag_objects}))
 
     # Phase 4: numeric admission is complete. IO errors are still propagated;
     # this is not a general filesystem transaction or rollback guarantee.
@@ -799,6 +1231,43 @@ def _apply_single_frame(context, n, vert, map_by_uuid, surface_map_by_uuid,
 
 
 _heal_logged: set = set()
+
+
+def _heal_hair_cache(obj):
+    """Guarantee a Hair Curves object with a solve on disk carries a bound
+    ContactSolverCache at the cut of its stack.
+
+    The Hair Curves half of :func:`heal_mesh_caches_if_stale`: a modifier the
+    artist deleted comes back, and a stack that gained or lost a modifier in
+    front of the cache gets the cache re-placed, so no modifier in front of it
+    deforms the solver output a second time. A solve recorded with another
+    point count is left alone; the next fetch replaces its file.
+    """
+    key = object_pc2_key_readonly(obj)
+    if not key:
+        return
+    from .curve_output import detached, resolve_read_path
+    if detached(obj):
+        return
+    pc2 = resolve_read_path(obj)
+    if not pc2 or not os.path.exists(pc2):
+        return
+    from .hair_curves import cache_modifier_is_bound, setup_cache_modifier
+    if cache_modifier_is_bound(obj):
+        return
+    try:
+        if read_pc2_n_verts(pc2) != len(obj.data.points):
+            return
+        setup_cache_modifier(obj)
+    except Exception as e:
+        log_key = (pc2, type(e).__name__)
+        if log_key not in _heal_logged:
+            _heal_logged.add(log_key)
+            from ..models.console import console
+            console.write(
+                f"[heal_mesh_caches] skipping {obj.name}: could not bind "
+                f"its cache: {e}"
+            )
 
 
 def heal_mesh_caches_if_stale():
@@ -835,11 +1304,55 @@ def heal_mesh_caches_if_stale():
         # the timer can tick during addon register, and a bare raise here
         # would be swallowed by the outer except and silently stop healing.
         heal_frame_start = float(cache_start_frame(scene))
-        for g in iterate_active_object_groups(scene):
+        groups = list(iterate_active_object_groups(scene))
+        resolve_for_heal = resolve_assigned
+        if sum(len(group.assigned_objects) for group in groups) >= 128:
+            # One callback only; never retain RNA handles across timers/undo.
+            from . import uuid_registry as registry
+            by_uuid = {}
+            for object_in_file in bpy.data.objects:
+                uid = registry._safe_obj_uuid(object_in_file)
+                if uid:
+                    by_uuid.setdefault(uid, []).append(object_in_file)
+
+            def resolve_for_heal(assigned):
+                uid = getattr(assigned, "uuid", "")
+                if not uid:
+                    raise ValueError(f"resolve_assigned: AssignedObject has empty UUID (name={getattr(assigned, 'name', '?')})")
+                owners = by_uuid.get(uid)
+                if not owners:
+                    return None
+                obj = registry.resolve_uuid_owner(owners, registry._prev_names.get(uid))
+                if obj is None:
+                    raise registry._unresolved_uuid(uid)
+                if (registry._owner_session_uids.get(uid) != int(obj.session_uid)
+                        or registry._cache.get(uid) != obj.name):
+                    registry._remember_uuid_owner(uid, obj)
+                if hasattr(assigned, "name") and assigned.name != obj.name:
+                    registry._sync_all_names(uid, obj.name)
+                return obj
+
+        for g in groups:
             for assigned in g.assigned_objects:
                 if not assigned.included:
                     continue
-                obj = resolve_assigned(assigned)
+                try:
+                    obj = resolve_for_heal(assigned)
+                except Exception as e:
+                    # A bad or ambiguous assignment must not starve every
+                    # following object in the same repair pass.
+                    log_key = ("resolve-assigned", getattr(assigned, "uuid", ""), type(e).__name__)
+                    if log_key not in _heal_logged:
+                        _heal_logged.add(log_key)
+                        try:
+                            from ..models.console import console
+                            console.write(f"[heal_mesh_caches] skipping ambiguous or invalid assignment: {e}")
+                        except Exception:
+                            pass
+                    continue
+                if obj is not None and obj.type == "CURVES":
+                    _heal_hair_cache(obj)
+                    continue
                 if obj is None or obj.type != "MESH":
                     continue
                 # Read-only key: this timer fires every 0.1s, and the
@@ -850,15 +1363,12 @@ def heal_mesh_caches_if_stale():
                 key = object_pc2_key_readonly(obj)
                 if not key:
                     continue
-                pc2 = get_pc2_path(key)
-                if not os.path.exists(pc2):
-                    continue
                 # Decide whether the modifier needs (re)binding BEFORE
                 # touching the PC2 file. In steady state every modifier is
                 # already healthy, so this skips the per-object PC2 header
                 # read (1.6k file reads/tick on a large scene) that only
                 # exists to validate vertex count before a rebind.
-                mod = obj.modifiers.get("ContactSolverCache")
+                mod = obj.modifiers.get("SHOWER1ContactSolverCache")
                 if mod is None:
                     # Undo restores RNA, but cannot remove external PC2 files.
                     # A file alone must not resurrect an undone playback session
@@ -897,6 +1407,9 @@ def heal_mesh_caches_if_stale():
                 )
                 if not needs_setup:
                     continue
+                pc2 = get_pc2_path(key)
+                if not os.path.exists(pc2):
+                    continue
                 try:
                     if read_pc2_n_verts(pc2) != len(obj.data.vertices):
                         continue
@@ -928,29 +1441,95 @@ def heal_mesh_caches_if_stale():
 
 def _capture_paused_bone_display(scene, receipt):
     """Keep the visible rig at a time the pose cache cannot replay exactly."""
-    from .rigid_pose import _targets
+    from .rigid_pose import _targets, is_constrained_kinematic_bone
     arms = {arm for _row, arm, _pb in _targets(scene, receipt)}
     return [(arm, [(pb.name, pb.matrix_basis.copy(), bool(pb.bone.use_connect),
-                    pb.bone.inherit_scale) for pb in arm.pose.bones]) for arm in arms]
+                    pb.bone.inherit_scale)
+                   for pb in arm.pose.bones if not is_constrained_kinematic_bone(pb)])
+            for arm in arms]
 
 
 def _restore_paused_bone_display(display):
-    from .rigid_pose import _write_connections
+    from .rigid_pose import _write_connections, is_constrained_kinematic_bone
     connections = {}
     for arm, bones in display:
         for name, _basis, connected, _inherit in bones:
             pb = arm.pose.bones.get(name)
-            if pb is not None and bool(pb.bone.use_connect) != connected:
+            if (pb is not None and not is_constrained_kinematic_bone(pb)
+                    and bool(pb.bone.use_connect) != connected):
                 connections.setdefault(arm, {})[name] = connected
     _write_connections(connections)
     # Edit-mode connection writes can invalidate PoseBone references.
     for arm, bones in display:
         for name, basis, _connected, inherit in bones:
             pb = arm.pose.bones.get(name)
-            if pb is not None:
+            if pb is not None and not is_constrained_kinematic_bone(pb):
                 pb.bone.inherit_scale = inherit
                 pb.matrix_basis = basis
         arm.update_tag()
+
+
+def _build_apply_targets(context, map_by_uuid):
+    targets = []
+    pose_cache = {}
+    for group in iterate_active_object_groups(context.scene):
+        for assigned in group.assigned_objects:
+            if not assigned.uuid:
+                raise ValueError(
+                    f"client: assigned object has empty UUID"
+                    f" (name={getattr(assigned, 'name', '?')})"
+                )
+            if assigned.uuid in map_by_uuid:
+                from .uuid_registry import get_object_by_uuid
+                obj = get_object_by_uuid(assigned.uuid)
+                if obj is None or obj.type not in ("MESH", "CURVE", "CURVES"):
+                    continue
+                # ROD sims fold faces freely, so the Wireframe modifier's
+                # even-offset compensation produces huge frame-to-frame
+                # extrusion jumps. Force it off on every fetch so existing
+                # scenes (and any user-added Wireframe modifier) stay stable.
+                if group.object_type == "ROD" and obj.type == "MESH":
+                    for m in obj.modifiers:
+                        if m.type == "WIREFRAME" and m.use_even_offset:
+                            m.use_even_offset = False
+                # Any mesh whose matrix_world actually varies across frames
+                # needs the per-frame inverse; a static parent chain does not.
+                needs_per_frame = (
+                    obj.type in ("MESH", "CURVES") and _needs_per_frame_matrix(
+                        obj, allow_pose_only=(group.object_type == "PDRD" and bool(obj.get("s1_bone_proxy_owned"))),
+                        pose_cache=pose_cache)
+                )
+                constant_inv = (
+                    None if needs_per_frame
+                    else numpy.array(inv_world_matrix(obj), dtype=numpy.float64)
+                )
+                targets.append(_ApplyTarget(
+                    uuid=assigned.uuid,
+                    obj=obj,
+                    map=map_by_uuid[assigned.uuid],
+                    object_type=group.object_type,
+                    needs_per_frame=needs_per_frame,
+                    constant_inv=constant_inv,
+                ))
+    return targets
+
+
+def _pose_proxy_targets_valid(targets):
+    """Recheck static proxy assumptions after author edits, before consumption."""
+    pose_cache = {}
+    for target in targets:
+        obj = target.obj
+        if target.needs_per_frame or target.object_type != "PDRD" or obj.type != "MESH":
+            continue
+        # A previously owned proxy can lose its marker after an edit. Its old
+        # fixed matrix must then be proved under ordinary object rules too.
+        owned = bool(obj.get("s1_bone_proxy_owned"))
+        if _needs_per_frame_matrix(obj, allow_pose_only=owned, pose_cache=pose_cache):
+            return False
+        if not numpy.array_equal(numpy.asarray(inv_world_matrix(obj), dtype=numpy.float64),
+                                 target.constant_inv):
+            return False
+    return True
 
 
 def _apply_animation_impl(context=None):
@@ -975,11 +1554,12 @@ def _apply_animation_impl(context=None):
     context) — Blender 5.x denies the State / modifier / scene.frame_*
     ID writes this performs when called from bpy.app.timers callbacks.
     """
+    global _OWNERSHIP_CONFIRMED
     context = context if context is not None else bpy.context
     producer_scene = context.scene
     # Retire the old generation, including in-flight producers and backlog,
     # before they can write to the newly baked author scene.
-    if context.scene.get("ppf_single_bake_session_stale"):
+    if context.scene.get("s1_single_bake_session_stale"):
         from .state import Activity
         runner = communicator._runner
         pending = (runner.has_pending_animation_frames()
@@ -1034,7 +1614,8 @@ def _apply_animation_impl(context=None):
         # build_fit_cache runs once per curve and is reused across every
         # frame in the loop below.
         curve_fit_cache = {}
-        max_blender_frame = 0
+        max_blender_frame = None
+        last_bone_packet = None
         last_applied = 0
         last_total = 0
         # Snapshot before we start filling the set: if it was empty,
@@ -1047,6 +1628,8 @@ def _apply_animation_impl(context=None):
         first_apply_in_run = len(state.fetched_frame) == 0
         applied_this_tick = 0
         any_per_frame = False
+        last_written_objects = []
+        display_committed = False
         import time
         apply_started = time.perf_counter()
 
@@ -1066,8 +1649,6 @@ def _apply_animation_impl(context=None):
                     packet_generation != com._runner.animation_epoch()[0]
                     or packet_sid != com.session_id):
                 raise RuntimeError("Animation producer session changed before frame application")
-            from .animation import validate_fetch_scene_membership
-            validate_fetch_scene_membership(context.scene, map_by_uuid)
             if total == 0:
                 live_timeline.begin(context.scene, epoch)
             bone_packet = frame[4] if len(frame) > 4 else None
@@ -1078,8 +1659,22 @@ def _apply_animation_impl(context=None):
                 if paused_follow and paused_bone_display is None:
                     paused_bone_display = _capture_paused_bone_display(
                         context.scene, bone_packet['receipt'])
+                # Never pre-plan bone display transforms before scene.frame_set()
+                # has evaluated the target frame: arm.matrix_world, non-physical
+                # parent matrices, and constrained kinematic bones still reflect
+                # the previous frame here. Validate and persist the frame now;
+                # bone_pose_frame_change builds the exact plan once frame_set()
+                # lands on the target frame.
                 with live_timeline.own_frame_change():
-                    accept_frame(context.scene, bone_packet)
+                    accept_frame(
+                        context.scene,
+                        bone_packet,
+                        apply_now=False,
+                        flush_index=False,
+                        cache_prepared=True,
+                        prepare_display=False,
+                    )
+                last_bone_packet = bone_packet
             elif has_enabled_bones(context.scene):
                 raise ValueError("Bone physics frames require the current build binding receipt; transfer and build this scene again")
 
@@ -1106,61 +1701,23 @@ def _apply_animation_impl(context=None):
                     )
 
             if target_objects is None:
-                target_objects = []
-                for group in iterate_active_object_groups(context.scene):
-                    for assigned in group.assigned_objects:
-                        if not assigned.uuid:
-                            raise ValueError(
-                                f"client: assigned object has empty UUID"
-                                f" (name={getattr(assigned, 'name', '?')})"
-                            )
-                        if assigned.uuid in map_by_uuid:
-                            from .uuid_registry import get_object_by_uuid
-                            obj = get_object_by_uuid(assigned.uuid)
-                            if obj is None or obj.type not in ("MESH", "CURVE"):
-                                continue
-                            # ROD sims fold faces freely, so the Wireframe
-                            # modifier's even-offset compensation produces
-                            # huge frame-to-frame extrusion jumps. Force it
-                            # off on every fetch so existing scenes (and any
-                            # user-added Wireframe modifier) stay stable.
-                            if (
-                                group.object_type == "ROD"
-                                and obj.type == "MESH"
-                            ):
-                                for m in obj.modifiers:
-                                    if m.type == "WIREFRAME" and m.use_even_offset:
-                                        m.use_even_offset = False
-                            # Any mesh whose matrix_world varies across
-                            # frames needs the per-frame inverse, whatever
-                            # its object type. MESH_CACHE re-applies the
-                            # object's animated transform at display time,
-                            # so localizing frame N with any other frame's
-                            # matrix displaces the displayed mesh by the
-                            # object's travel between the two frames. A
-                            # fully pinned SOLID collider parented to an
-                            # animated armature shipped this bug: the cloth
-                            # appeared to penetrate it by exactly one frame
-                            # of root motion during live fetch.
-                            needs_per_frame = (
-                                obj.type == "MESH"
-                                and _needs_per_frame_matrix(obj)
-                            )
-                            constant_inv = (
-                                None if needs_per_frame
-                                else numpy.array(
-                                    inv_world_matrix(obj), dtype=numpy.float64,
-                                )
-                            )
-                            target_objects.append(_ApplyTarget(
-                                uuid=assigned.uuid,
-                                obj=obj,
-                                map=map_by_uuid[assigned.uuid],
-                                object_type=group.object_type,
-                                needs_per_frame=needs_per_frame,
-                                constant_inv=constant_inv,
-                            ))
-                any_per_frame = any(t.needs_per_frame for t in target_objects)
+                _tc = _APPLY_TARGET_CACHE
+                if (_tc["targets"] is not None
+                        and _tc["scene"] is context.scene
+                        and _tc["map"] is map_by_uuid
+                        and _tc["epoch"] == epoch
+                        and _pose_proxy_targets_valid(_tc["targets"])):
+                    target_objects = _tc["targets"]
+                    any_per_frame = _tc["any_per_frame"]
+                else:
+                    from .animation import validate_fetch_scene_membership
+                    validate_fetch_scene_membership(context.scene, map_by_uuid)
+                    target_objects = _build_apply_targets(context, map_by_uuid)
+                    any_per_frame = any(t.needs_per_frame for t in target_objects)
+                    _tc.update(
+                        scene=context.scene, map=map_by_uuid, epoch=epoch,
+                        targets=target_objects, any_per_frame=any_per_frame,
+                    )
 
             # For targets whose matrix_world varies per frame, we must
             # evaluate Blender's depsgraph at frame N to read the true
@@ -1170,8 +1727,17 @@ def _apply_animation_impl(context=None):
             # fcurves/parents/constraints without drift.
             world_inv_by_uuid = {}
             if any_per_frame:
-                with live_timeline.own_frame_change():
-                    context.scene.frame_set(n + start_frame)
+                if bone_packet is not None:
+                    from . import rigid_pose
+                    before_serial = rigid_pose.playback_apply_serial()
+                    with live_timeline.own_frame_change(), rigid_pose.propagate_playback_errors():
+                        context.scene.frame_set(n + start_frame)
+                    if rigid_pose.playback_apply_serial() == before_serial:
+                        with live_timeline.own_frame_change(), rigid_pose.propagate_playback_errors():
+                            rigid_pose.bone_pose_frame_change(context.scene)
+                else:
+                    with live_timeline.own_frame_change():
+                        context.scene.frame_set(n + start_frame)
                 for t in target_objects:
                     if t.needs_per_frame:
                         world_inv_by_uuid[t.uuid] = numpy.array(
@@ -1183,6 +1749,11 @@ def _apply_animation_impl(context=None):
                         packet_generation != com._runner.animation_epoch()[0]
                         or packet_sid != com.session_id))):
                 raise RuntimeError("Animation scene or producer session changed before frame application")
+            # Live frames are persisted to their caches immediately; the
+            # display tags/frame_set/redraw are coalesced after the loop so a
+            # draining backlog does not pay one full-scene depsgraph + one
+            # viewport redraw per frame.
+            defer_display = (total == 0 and not any_per_frame and not paused_follow)
             with live_timeline.own_frame_change():
                 bf, written_objects = _apply_single_frame(
                     context, n, vert, map_by_uuid, surface_map_by_uuid,
@@ -1191,10 +1762,13 @@ def _apply_animation_impl(context=None):
                     display_pins_by_uuid=_display_pins_by_uuid(
                         display_pin_map, display_pin_frame, n,
                     ),
+                    tag_objects=not defer_display,
                 )
+            last_written_objects = written_objects
             if (packet_sid and packet_sid == com.session_id
                     and packet_generation == com._runner.animation_epoch()[0]
-                    and context.scene == producer_scene and bpy.context.scene == producer_scene):
+                    and context.scene == producer_scene and bpy.context.scene == producer_scene
+                    and _OWNERSHIP_CONFIRMED != (packet_sid, packet_generation, epoch)):
                 from . import pc2
                 # Build only when a frame has multiple written objects; a
                 # single target retains the original early-exit scan.
@@ -1220,7 +1794,7 @@ def _apply_animation_impl(context=None):
                         continue
                     owned = obj.type == "MESH" and pc2.mesh_output_matches_session(
                         context.scene, obj, packet_sid)
-                    if obj.type == "CURVE":
+                    if obj.type in ("CURVE", "CURVES"):
                         from . import curve_output
                         from .curve_rod import curve_data_external_users
                         owned = (not obj.library and not obj.data.library
@@ -1231,8 +1805,9 @@ def _apply_animation_impl(context=None):
                                  == os.path.realpath(pc2.get_pc2_path(key)))
                     if owned:
                         state.last_session_id = packet_sid
+                        _OWNERSHIP_CONFIRMED = (packet_sid, packet_generation, epoch)
                         break
-            max_blender_frame = max(max_blender_frame, bf)
+            max_blender_frame = bf if max_blender_frame is None else max(max_blender_frame, bf)
             state.add_fetched_frame(n)
             applied_this_tick += 1
             # Yield between batches, including a live backlog accumulated
@@ -1242,7 +1817,9 @@ def _apply_animation_impl(context=None):
                     or time.perf_counter() - apply_started >= _LIVE_APPLY_BUDGET_S):
                 break
 
-        if max_blender_frame > 0:
+        if max_blender_frame is not None:
+            from . import rigid_pose
+            rigid_pose.flush_dirty_indices(force=(last_total > 0 and last_applied >= last_total))
             context.scene.frame_start = start_frame
             # Track the latest fetched frame; first apply in a run
             # overwrites Blender's 250 default, later calls clamp
@@ -1254,33 +1831,98 @@ def _apply_animation_impl(context=None):
                 context.scene.frame_end = max(
                     context.scene.frame_end, max_blender_frame
                 )
-            if not paused_follow:
-                with live_timeline.own_frame_change():
-                    context.scene.frame_set(max_blender_frame)
-            # Rods play back via a frame_change_post handler, not MESH_CACHE.
-            # A per-frame frame_set earlier in this tick (STATIC per-frame
-            # matrices) can run that handler before this tick's curve cache
-            # was loaded, leaving the rod a frame behind the meshes during
-            # live fetch. Force a fresh curve apply at the final frame so
-            # rods stay in lockstep.
-            from .pc2 import refresh_curves_at_current_frame
-            if not paused_follow:
+            commit_display = True
+            coalesce_live = (last_total == 0 and not any_per_frame
+                             and not paused_follow)
+            if coalesce_live:
+                scene_ptr = context.scene.as_pointer()
+                last_commit = _LIVE_DISPLAY_PENDING.get("_last_commit", 0.0)
+                queue_empty = not com.has_pending_animation_frames()
+                now_t = time.perf_counter()
+                commit_display = (
+                    queue_empty
+                    or (now_t - last_commit) >= _LIVE_DISPLAY_MIN_INTERVAL_S
+                )
+                if commit_display:
+                    # Tag only the objects of the frame that is actually put on
+                    # screen now; intermediate frames' PC2 data is already on
+                    # disk and will be evaluated when the playhead reaches them.
+                    if last_written_objects:
+                        for _obj in last_written_objects:
+                            if _obj.type == "MESH":
+                                _obj.update_tag(refresh={"DATA"})
+                    _LIVE_DISPLAY_PENDING.pop(scene_ptr, None)
+            if commit_display:
+                # For per-frame targets the loop already ran frame_set on the
+                # last processed frame (and its handler already displayed it);
+                # do not pay a second full-scene depsgraph for the same frame.
+                already_on_frame = (
+                    any_per_frame
+                    and context.scene.frame_current == max_blender_frame
+                    and context.scene.frame_subframe == 0.0
+                )
+                if not paused_follow and not already_on_frame:
+                    before_serial = rigid_pose.playback_apply_serial()
+                    with live_timeline.own_frame_change(), rigid_pose.propagate_playback_errors():
+                        context.scene.frame_set(max_blender_frame)
+                    if (last_bone_packet is not None
+                            and rigid_pose.playback_apply_serial() == before_serial):
+                        with live_timeline.own_frame_change(), rigid_pose.propagate_playback_errors():
+                            rigid_pose.bone_pose_frame_change(context.scene)
+                # Rods play back via a frame_change_post handler, not MESH_CACHE.
+                # A per-frame frame_set earlier in this tick (STATIC per-frame
+                # matrices) can run that handler before this tick's curve cache
+                # was loaded, leaving the rod a frame behind the meshes during
+                # live fetch. Force a fresh curve apply at the final frame so
+                # rods stay in lockstep.
+                from .pc2 import refresh_curves_at_current_frame
+                if not paused_follow:
+                    refresh_curves_at_current_frame(context.scene)
+                else:
+                    with live_timeline.own_frame_change():
+                        context.scene.frame_set(original_frame, subframe=original_subframe)
+                    if paused_bone_display is not None:
+                        from . import rigid_pose
+                        index = rigid_pose._cache.get(context.scene.get(rigid_pose.CACHE_KEY), {})
+                        selected = original_frame - index.get('receipt', {}).get('start_frame', original_frame)
+                        exact_pose = (original_subframe == 0.0
+                                      and str(selected) in index.get('frames', {}))
+                        if not exact_pose:
+                            _restore_paused_bone_display(paused_bone_display)
+                    refresh_curves_at_current_frame(context.scene)
+                _LIVE_DISPLAY_PENDING["_last_commit"] = time.perf_counter()
+                display_committed = True
+            elif coalesce_live:
+                # Keep the accepted frame's pending prepared pose and remember
+                # what still needs to go on screen on the next pump tick.
+                _LIVE_DISPLAY_PENDING[scene_ptr] = {
+                    "max_frame": max_blender_frame,
+                    "has_bone": last_bone_packet is not None,
+                    "objects": tuple((obj.name, obj.session_uid) for obj in last_written_objects),
+                }
+        elif not paused_follow:
+            scene_ptr = context.scene.as_pointer()
+            pending = _LIVE_DISPLAY_PENDING.get(scene_ptr)
+            if pending is not None:
+                from . import rigid_pose
+                for name, session_uid in pending["objects"]:
+                    obj = bpy.data.objects.get(name)
+                    if obj is not None and obj.session_uid == session_uid and obj.type == "MESH":
+                        obj.update_tag(refresh={"DATA"})
+                before_serial = rigid_pose.playback_apply_serial()
+                with live_timeline.own_frame_change(), rigid_pose.propagate_playback_errors():
+                    context.scene.frame_set(pending["max_frame"])
+                if pending["has_bone"] and rigid_pose.playback_apply_serial() == before_serial:
+                    with live_timeline.own_frame_change(), rigid_pose.propagate_playback_errors():
+                        rigid_pose.bone_pose_frame_change(context.scene)
+                from .pc2 import refresh_curves_at_current_frame
                 refresh_curves_at_current_frame(context.scene)
-            else:
-                with live_timeline.own_frame_change():
-                    context.scene.frame_set(original_frame, subframe=original_subframe)
-                if paused_bone_display is not None:
-                    from . import rigid_pose
-                    index = rigid_pose._cache.get(context.scene.get(rigid_pose.CACHE_KEY), {})
-                    selected = original_frame - index.get('receipt', {}).get('start_frame', original_frame)
-                    exact_pose = (original_subframe == 0.0
-                                  and str(selected) in index.get('frames', {}))
-                    if not exact_pose:
-                        _restore_paused_bone_display(paused_bone_display)
-                refresh_curves_at_current_frame(context.scene)
+                _LIVE_DISPLAY_PENDING.pop(scene_ptr, None)
+                _LIVE_DISPLAY_PENDING["_last_commit"] = time.perf_counter()
 
         if last_total > 0:
             if last_applied >= last_total:
+                _flush_pending_pc2_fsync()
                 from .events import AllFramesApplied
                 engine.dispatch(AllFramesApplied())
             else:
@@ -1294,9 +1936,25 @@ def _apply_animation_impl(context=None):
                     engine.dispatch(ProgressUpdated(
                         progress=last_applied / last_total
                     ))
+        elif applied_this_tick == 0 and _pending_fsync_pc2_paths:
+            # Live frames arrive tens of ms apart; do not fsync hundreds of
+            # PC2 files on the very first idle tick between two frames.
+            # Commit once the stream has been quiet for a couple of seconds
+            # (end/error paths still flush explicitly).
+            if time.perf_counter() - _last_pc2_write_at >= _LIVE_FSYNC_QUIET_S:
+                _flush_pending_pc2_fsync(background=True)
     except Exception as e:
-        # Restore the playhead so the user isn't stranded on whatever
-        # frame the per-frame scene.frame_set last set before the error.
+        # Flush any already-accepted bone frames and PC2 writes so on-disk
+        # caches stay consistent, then restore the playhead.
+        try:
+            _flush_pending_pc2_fsync()
+        except Exception:
+            pass
+        try:
+            from .rigid_pose import flush_dirty_indices
+            flush_dirty_indices(force=True)
+        except Exception:
+            pass
         try:
             if (context.scene.frame_current != original_frame
                     or context.scene.frame_subframe != original_subframe):

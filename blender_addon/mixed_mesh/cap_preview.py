@@ -18,15 +18,19 @@ def enabled_for(record, obj, context):
         return False
     if obj.hide_viewport or not obj.visible_get(view_layer=context.view_layer, viewport=context.space_data):
         return False
-    cfg = getattr(obj, "ppfmix_settings", None)
+    cfg = getattr(obj, "s1mix_settings", None)
     if cfg is None:
         return False
-    return any(slot.solid_cap_preview and matches_slot(record,slot) for slot in cfg.material_slots)
+    return any((slot.shell_cap_preview if slot.kind == "SHELL" else slot.solid_cap_preview)
+               and matches_slot(record,slot) for slot in cfg.material_slots)
 
 
 def matches_slot(record,slot):
     kind=record.get("cap_kind","SOLID")
     if kind=="EMPTY":return False
+    if slot.kind=="SHELL":
+        return (kind=="SHELL" and slot.shell_open_base and slot.enable_pressure and slot.pressure > 0 and
+                int(slot.uid) in record.get("shell_slots", ()))
     if slot.kind=="RIGID":
         return bool(record.get("rigid")) and (kind=="SHARED" or slot.rigid_open_base)
     if slot.kind!="SOLID":return False
@@ -42,9 +46,21 @@ def matches_slot(record,slot):
 def preview_status(slot):
     from ..core.facade import communicator
     obj=slot.id_data
-    uid=obj.get("_solver_uuid") if obj else None
+    uid=obj.get("_s1_solver_uuid") if obj else None
     records=[r for r in communicator.info.exemptions
              if isinstance(r,dict) and r.get("type")==_TAG and uid and r.get("object_uuid")==uid]
+    if slot.kind == "SHELL":
+        from ..i18n import iface
+        matches = [r for r in records if matches_slot(r, slot)]
+        if not matches:
+            return iface("No matching pressure lid in the last Build; Transfer and Build if needed")
+        count = sum(int(r.get("count", 0)) for r in matches if not r.get("unavailable"))
+        if not count:
+            return iface("Pressure lid built but exceeds the preview limit")
+        label = iface("Pressure-only lid: {count} triangles").format(count=count)
+        if any(r.get("unavailable") for r in matches):
+            label += " · " + iface("Partial preview limit")
+        return label
     if not records:
         return "尚无匹配的构建记录；请传输并构建，无需运行模拟"
     matches=[r for r in records if matches_slot(r,slot)]
@@ -120,7 +136,8 @@ def draw_caps(context):
             gpu.state.depth_test_set("NONE")  # internal caps must be visible
             gpu.state.depth_mask_set(False)
             sh.bind()
-            colors={"SHARED":((1.0,.56,.08,.34),(1.,.65,.12,.95)), "RIGID":((.72,.34,1.,.28),(.83,.48,1.,.85))}
+            colors={"SHARED":((1.0,.56,.08,.34),(1.,.65,.12,.95)), "RIGID":((.72,.34,1.,.28),(.83,.48,1.,.85)),
+                    "SHELL":((.03,.82,.85,.30),(.03,1.,.98,.85))}
             fill_color,wire_color=colors.get(rec.get("cap_kind"),(_FILL,_WIRE))
             sh.uniform_float("color", fill_color)
             fill.draw(sh)

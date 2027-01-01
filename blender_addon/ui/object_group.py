@@ -30,6 +30,17 @@ from .state_types import (
 )
 
 
+def _get_contact_distance_mode(group):
+    if not group.use_group_bounding_box_diagonal:
+        return 0
+    return 2 if group.relative_contact_per_object else 1
+
+
+def _set_contact_distance_mode(group, value):
+    group.use_group_bounding_box_diagonal = value != 0
+    group.relative_contact_per_object = value == 2
+
+
 def _build_assigned_object_enum_items(group) -> list:
     """Build EnumProperty items for the included assigned objects of a group.
 
@@ -363,6 +374,8 @@ class ObjectGroup(PropertyGroup):
         self.material_profile_selection = "NONE"
         self.pin_profile_path = ""
         self.pin_profile_selection = "NONE"
+        self.fluid_sim = ""
+        self.fluid_strand_diameter = OBJECT_GROUP_DEFAULTS["fluid_strand_diameter"]
         from ..core.pin_picker_identity import clear
         clear(self)
 
@@ -684,13 +697,25 @@ class ObjectGroup(PropertyGroup):
         description="Use group bounding box diagonal to calculate contact gap",
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
+    # Old files and scripts still author the same relative/absolute switch.
+    relative_contact_per_object: BoolProperty(default=False, options={"HIDDEN"})
+    contact_distance_mode: EnumProperty(
+        name="接触距离尺度",
+        items=(
+            ("ABSOLUTE", "绝对距离", "使用输入的间隙和偏移长度", 0),
+            ("GROUP", "相对 · 按组（旧版）", "使用整组包围盒对角线，包含同组物体之间的距离", 1),
+            ("OBJECT", "相对 · 按物体", "每个物体使用自己的包围盒对角线，间距不会放大接触距离", 2),
+        ),
+        get=_get_contact_distance_mode, set=_set_contact_distance_mode,
+        options=NOT_ANIMATABLE,
+    )
     contact_gap_rat: FloatProperty(
         name="Contact Gap Ratio",
         default=OBJECT_GROUP_DEFAULTS["contact_gap_rat"],
         min=1e-5,
         max=1.0,
         precision=5,
-        description="Contact gap as ratio of group bounding box diagonal",
+        description="接触间隙占所选包围盒对角线的比例",
     )  # pyright: ignore
     contact_offset: FloatProperty(
         name="Contact Offset",
@@ -706,7 +731,7 @@ class ObjectGroup(PropertyGroup):
         min=0.0,
         max=1.0,
         precision=5,
-        description="Contact offset as ratio of group bounding box diagonal",
+        description="接触偏移占所选包围盒对角线的比例",
     )  # pyright: ignore
     enable_strain_limit: BoolProperty(
         name="Enable Strain Limit",
@@ -1087,6 +1112,25 @@ class ObjectGroup(PropertyGroup):
         soft_max=10000.0,
         precision=2,
         description="Stiffness factor for stitch constraints",
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    fluid_sim: StringProperty(
+        name="流体模拟器",
+        default=OBJECT_GROUP_DEFAULTS["fluid_sim"],
+        description="将本物体组纳入指定的二维/三维流体模拟器进行双向耦合（留空则仅受普通空气阻力影响）",
+        update=_invalidate_overlay_from_group,
+        options=NOT_ANIMATABLE,
+    )  # pyright: ignore
+    fluid_strand_diameter: FloatProperty(
+        name="物理发丝直径 (m)",
+        default=OBJECT_GROUP_DEFAULTS["fluid_strand_diameter"],
+        min=1e-6,
+        soft_min=1e-5,
+        soft_max=0.02,
+        max=1.0,
+        precision=6,
+        subtype="DISTANCE",
+        description="杆/发丝用于流体耦合阻力的单股等效直径（物理米，默认 0.08 mm 头发直径）",
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
     show_parameters: BoolProperty(

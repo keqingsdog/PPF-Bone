@@ -33,7 +33,7 @@ _LEGACY = {
 
 def count_legacy_dyn_params(scene) -> int:
     """How many legacy entries are still waiting to be converted."""
-    root = getattr(scene, "zozo_contact_solver", None)
+    root = getattr(scene, "shower1_contact_solver", None)
     state = getattr(root, "state", None)
     items = getattr(state, "dyn_params", None)
     if not items:
@@ -55,7 +55,7 @@ def convert_legacy_dyn_params(scene) -> str:
     """
     from .encoder import resolve_start_frame
 
-    root = getattr(scene, "zozo_contact_solver", None)
+    root = getattr(scene, "shower1_contact_solver", None)
     state = getattr(root, "state", None)
     items = getattr(state, "dyn_params", None)
     if not items:

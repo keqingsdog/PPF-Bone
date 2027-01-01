@@ -27,6 +27,7 @@ _PARAM_PROPS = {
     "enable_strain_limit", "strain_limit_percent",
     "enable_inflate", "inflate_pressure",
     "force_field_weight",
+    "fluid_sim", "fluid_strand_diameter",
     "enable_plasticity", "plasticity", "plasticity_threshold",
     "enable_bend_plasticity", "bend_plasticity", "bend_plasticity_threshold",
     "bend_rest_angle_source", "bend_rest_from_reference",
@@ -314,7 +315,15 @@ class _Group:
 
     @blender_api
     def add(self, *object_names: str) -> "_Group":
-        """Add mesh objects to this group by name.
+        """Add objects to this group by name.
+
+        Every group type takes meshes. A ROD group also takes curves and
+        Hair Curves objects, both of which are simulated as rods. A Hair
+        Curves point is a rod vertex, so the hair is simulated as it is
+        groomed, and when it is the first object of the group the group
+        takes the settings hair implies: the rest angle from the groom and a
+        zero contact offset. Hair attached to a surface gets its ``Roots``
+        pin, which holds the first segment of every curve.
 
         Args:
             *object_names: One or more Blender object names.
@@ -328,7 +337,7 @@ class _Group:
         """
         import json
 
-        bpy.ops.zozo_contact_solver.add_objects_to_group(
+        bpy.ops.shower1_contact_solver.add_objects_to_group(
             group_uuid=self._uuid, object_names=json.dumps(list(object_names))
         )
         return self
@@ -347,7 +356,7 @@ class _Group:
 
             group.remove("Sleeve")
         """
-        bpy.ops.zozo_contact_solver.remove_object_from_group(
+        bpy.ops.shower1_contact_solver.remove_object_from_group(
             group_uuid=self._uuid, object_name=object_name,
         )
         return self
@@ -523,30 +532,46 @@ class _Group:
 
     @blender_api
     def create_pin(self, object_name: str, vertex_group_name: str,
-                   indices: list[int] | None = None) -> _Pin:
-        """Pin a vertex group (mesh) or set of control points (curve).
+                   indices: list[int] | None = None,
+                   weights: list[float] | None = None) -> _Pin:
+        """Pin a vertex group (mesh), a set of control points (curve) or a
+        set of points (Hair Curves).
 
         Args:
-            object_name: Name of the mesh or curve object.
+            object_name: Name of the mesh, curve or Hair Curves object.
             vertex_group_name: For meshes, the name of an existing vertex
                 group on the object.  For curves, the logical name used
                 for the curve's ``_pin_<vertex_group_name>`` custom
-                property holding the pinned control-point indices.
-            indices: Control-point indices for curves only.  When given,
-                the curve's ``_pin_<vertex_group_name>`` property is
-                written before the pin is registered, so the same call
-                both defines and binds the pin.  Must be ``None`` for
-                meshes (meshes use existing vertex groups).
+                property holding the pinned control-point indices.  For
+                Hair Curves, the name of a point attribute, or ``"Roots"``,
+                which holds the first segment of every curve and needs no
+                attribute.  A boolean attribute holds the points it marks; a
+                float one holds every point with a weight above zero.
+            indices: Control-point indices of a curve, or point indices of
+                a Hair Curves object.  When given, the curve's
+                ``_pin_<vertex_group_name>`` property, or the Hair Curves
+                object's point attribute of that name, is written before the
+                pin is registered, so the same call both defines and binds
+                the pin.  Must be ``None`` for meshes (meshes use existing
+                vertex groups).
+            weights: One weight per entry of ``indices``, each above 0 and
+                at most 1, for a Hair Curves object only.  The pin is then
+                stored as a float point attribute, and once the pin pulls
+                (:meth:`Pin.pull`) each point is pulled with the strength
+                times its own weight.  A pin that holds exactly holds every
+                listed point alike.
 
         Returns:
             A :class:`Pin` proxy for the newly created pin.
 
         Raises:
-            ValueError: If the object is missing, not a mesh or curve,
-                the vertex group does not exist on a mesh, the
-                ``_pin_<name>`` property is missing on a curve and no
-                ``indices`` were supplied, or ``indices`` is passed for
-                a mesh.
+            ValueError: If the object is missing, not a mesh, curve or
+                Hair Curves object, the vertex group does not exist on a
+                mesh, the ``_pin_<name>`` property is missing on a curve
+                and no ``indices`` were supplied, a Hair Curves object has
+                no attribute of that name and the name is not ``"Roots"``,
+                ``indices`` is passed for a mesh, or ``weights`` is passed
+                for anything but a Hair Curves object with ``indices``.
 
         Example::
 
@@ -565,14 +590,22 @@ class _Group:
         if obj is not None:
             validate_pin_name_for_write(obj, vertex_group_name)
         validate_stored_pin_items(self._get_group().pin_vertex_groups)
+        if weights is not None and (obj is None or obj.type != "CURVES" or indices is None):
+            raise ValueError("Weights require Hair Curves with point indices")
         if obj is not None and indices is not None:
-            if obj.type != "CURVE":
+            if obj.type not in ("CURVE", "CURVES"):
                 raise ValueError(
                     f"'indices' is only valid for curve objects; "
                     f"'{object_name}' is {obj.type}"
                 )
-            import json
-            obj[f"_pin_{vertex_group_name}"] = json.dumps(list(indices))
+            if obj.type == "CURVES":
+                from ...core.hair_curves import store_pin_indices
+                store_pin_indices(obj, vertex_group_name, indices, weights)
+            else:
+                if weights is not None:
+                    raise ValueError("Weights require Hair Curves")
+                import json
+                obj[f"_pin_{vertex_group_name}"] = json.dumps(list(indices))
 
         # Validation + locking + raw mutation all go through
         # core.mutation so scripts and MCP clients share one gate.
@@ -612,7 +645,7 @@ class _Group:
 
             group.delete()
         """
-        bpy.ops.zozo_contact_solver.delete_group(group_uuid=self._uuid)
+        bpy.ops.shower1_contact_solver.delete_group(group_uuid=self._uuid)
 
     def __repr__(self):
         try:

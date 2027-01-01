@@ -409,7 +409,7 @@ fn prepare_attempt_inputs(
     prepared: Option<crate::driver::HostPreparedPlan>, integration_h: f32, history_h: f32,
     fem_events: bool, host_fem_retry: bool, collision_windows_enabled: bool, start_membership: bool,
     rest_shape_keyframes: &[RestShapeKeyframe], material_keyframes: Option<&[MaterialKeyframe]>,
-) -> Result<(), crate::driver::HostFatal> {
+) -> Result<f64, crate::driver::HostFatal> {
             // Pin target = end-of-step time. The implicit integrator
             // pulls pinned vertices toward this constraint during the
             // step, so picking pin_at(state.time + dt) means the
@@ -540,7 +540,7 @@ fn prepare_attempt_inputs(
                 }
             }
             if host_fem_retry {if collision_windows_enabled {crate::driver::host_refresh_collision_active(start_time as f32)?;}}else{unsafe { refresh_collision_active(start_time as f32) }};
-    Ok(())
+    Ok(target_time)
 }
 
 /// One precomputed rest-shape keyframe: `(time, inv_rest2x2, inv_rest3x3,
@@ -764,6 +764,8 @@ impl TwistCheckpointContext {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Backend {
+    #[serde(skip)]
+    shell_pressure_caps_binding: Option<String>,
     pub mesh: MeshSet,
     pub state: State,
     #[serde(skip)]
@@ -981,6 +983,7 @@ mod fem_pose_publication_tests {
             records: Vec::new(),
             extensions: None,
             connected_collision: None,
+            root_body_indices: Vec::new(),
         }
     }
 
@@ -1045,7 +1048,7 @@ impl Backend {
             "#v = {}, #f = {}, #tet = {}",
             mesh.mesh.mesh.vertex_count, num_face, num_tet
         );
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,display_anchors:Vec::new(),drive_input:None,resume_drive:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, shell_pressure_caps_binding:None, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,display_anchors:Vec::new(),drive_input:None,resume_drive:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
@@ -1092,6 +1095,7 @@ impl Backend {
         let path_state=format!("{dirpath}/{}",ppf_cts_formats::files::state_filename(frame));
         let bytes=std::fs::read(&path_state).expect("checkpoint State read");
         let decoded=crate::checkpoint_state_marker::decode(&bytes).unwrap_or_else(|e|panic!("{e}"));
+        if decoded.shell_pressure_caps_binding.is_some(){panic!("CHECKPOINT_SHELL_PRESSURE_CAPS_REQUIRED: use validated capsule resume path");}
         if decoded.drive.is_some() {
             panic!("PDRD_OBJECT_DRIVE_RESUME: use validated keyed resume path");
         }
@@ -1108,7 +1112,7 @@ impl Backend {
         let path_mesh=format!("{dirpath}/{}",ppf_cts_formats::files::MESHSET);
         let mesh=super::read(&super::read_gz(&path_mesh));
         let state=super::read(payload);
-        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,display_anchors:Vec::new(),drive_input:None,resume_drive:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, shell_pressure_caps_binding:None, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,resume_mesh_friction:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,display_anchors:Vec::new(),drive_input:None,resume_drive:None,spring_program:Vec::new(),resume_spring:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
@@ -1407,6 +1411,21 @@ impl Backend {
             );
         }
         drop(_stats_phase);
+        // The air of the fluid sims, in place BEFORE vert_<frame>.bin so any
+        // client alerted by vert_<frame>.bin is guaranteed fluid_<frame>.bin exists.
+        if let Some(sims) = crate::driver::fluid_sim_frames() {
+            let fluid_path = std::path::Path::new(&program_args.output)
+                .join(ppf_cts_formats::files::fluid_frame_filename(frame));
+            crate::fluid_sim_frame::write(&fluid_path, &sims)
+                .unwrap_or_else(|why| panic!("cannot write the fluid frame: {why}"));
+            super::remove_old_files(
+                &program_args.output,
+                ppf_cts_formats::files::FLUID_FRAME_PREFIX,
+                ppf_cts_formats::files::FLUID_FRAME_SUFFIX,
+                sim_args.keep_verts,
+                frame,
+            );
+        }
         // Build the final path explicitly rather than stripping ".tmp" with
         // String::replace, which would also rewrite any ".tmp" inside the
         // output directory path. This mirrors the temp-path construction above
@@ -1811,7 +1830,8 @@ impl Backend {
             }
             display_pins = Some(bytes);
         }
-        publisher.submit(crate::frame_output::FramePacket { frame, vertices, statistics:statistics_bytes, rigid_pose, #[cfg(neutral_driver)] rigid_pose_job, fem_pose, display_pins, keep_verts:sim_args.keep_verts, progress:if publish_progress {Some(t_curr)} else {None} }).expect("publish immutable frame snapshot");
+        let fluid_frames = crate::driver::fluid_sim_frames();
+        publisher.submit(crate::frame_output::FramePacket { frame, vertices, statistics:statistics_bytes, rigid_pose, #[cfg(neutral_driver)] rigid_pose_job, fem_pose, display_pins, fluid_frames, keep_verts:sim_args.keep_verts, progress:if publish_progress {Some(t_curr)} else {None} }).expect("publish immutable frame snapshot");
         // Save a resumable state when this frame hits the auto-save cadence
         // or appears in the explicit checkpoint list. Both use the same
         // `frame` convention so a checkpoint saves the exact frame the
@@ -1843,6 +1863,11 @@ impl Backend {
         // Refresh actual device curr/prev/dynamic history, never a stale frame mirror.
         self.fetch_state(dataset,param);
         if self.state.time.to_bits()!=param.time.to_bits(){panic!("CHECKPOINT_CLOCK_INVALID: host/device accepted boundary differs");}
+        let state_path = Path::new(&program_args.output).join(files::state_filename(self.state.curr_frame));
+        let state_exists = state_path.try_exists().unwrap_or_else(|err| panic!("{}: {err}", state_path.display()));
+        if state_exists {
+            self.save_fluid_sims(program_args, true);
+        }
         let drive = self.drive_input.map(|input| {
             let snapshot = crate::driver::export_object_drive()
                 .unwrap_or_else(|e| panic!("{}", e.detail));
@@ -1863,7 +1888,8 @@ impl Backend {
             let inner = crate::checkpoint_state_marker::bind_plastic(encoded, plastic)?;
             let inner = crate::checkpoint_state_marker::bind_spring(inner, spring.as_deref())?;
             let inner = crate::checkpoint_state_marker::bind_mesh_friction(inner, mesh_friction.as_deref())?;
-            crate::checkpoint_state_marker::bind_drive(inner, drive.as_deref())
+            let inner=crate::checkpoint_state_marker::bind_drive(inner, drive.as_deref())?;
+            crate::checkpoint_state_marker::bind_shell_pressure_caps(inner,self.shell_pressure_caps_binding.as_deref())
         };
         let history=self.checkpoint_context.as_ref().map(|(scene_uuid,scene_inputs_sha256,param_bytes)|{
             let runtime=crate::driver::export_checkpoint(self.state.time).unwrap_or_else(|e|panic!("{}",e.detail));
@@ -2094,6 +2120,9 @@ impl Backend {
         // crash between the two leaves a rest shape with no state, which is an
         // inert orphan, rather than a state with no rest shape, which is the
         // one combination that cannot be resumed.
+        if !state_exists {
+            self.save_fluid_sims(program_args, false);
+        }
         if let Some((mut state_bytes,history_bytes,plastic,_payload))=transaction {
             let output=Path::new(&program_args.output);
             if let Some(mask)=sand_mask.as_ref() {
@@ -2106,6 +2135,7 @@ impl Backend {
             let saved_before_pruning=ppf_cts_core::datamodel::list_saved_states(output);
             super::remove_old_files(&program_args.output,files::STATE_PREFIX,files::STATE_SUFFIX,sim_args.keep_states,self.state.curr_frame);
             super::remove_old_files(&program_args.output,files::PLASTIC_PREFIX,files::PLASTIC_SUFFIX,sim_args.keep_states,self.state.curr_frame);
+            super::remove_old_files(&program_args.output,files::FLUIDSTATE_PREFIX,files::FLUIDSTATE_SUFFIX,sim_args.keep_states,self.state.curr_frame);
             for frame in saved_before_pruning {if !output.join(files::state_filename(frame as i32)).exists(){
                 std::fs::remove_file(output.join(crate::checkpoint_commit::history_name(frame as i32))).unwrap_or(());
             }}
@@ -2128,6 +2158,7 @@ impl Backend {
         let state=bind_extensions(&state,plastic.as_deref()).expect("State extensions");
         crate::checkpoint_commit::publish_without_history(Path::new(&program_args.output),self.state.curr_frame,&state,plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
         super::remove_old_files(&program_args.output,files::PLASTIC_PREFIX,files::PLASTIC_SUFFIX,sim_args.keep_states,self.state.curr_frame);
+        super::remove_old_files(&program_args.output,files::FLUIDSTATE_PREFIX,files::FLUIDSTATE_SUFFIX,sim_args.keep_states,self.state.curr_frame);
         super::remove_old_files(
             &program_args.output,
             files::STATE_PREFIX,
@@ -2141,15 +2172,99 @@ impl Backend {
         info!("<<< save state done.");
     }
 
-    /// Write `plastic_<frame>.bin.gz`, this frame's rest shape, for a scene
-    /// where plasticity creeps it away from the build-time values the dataset
-    /// holds.
-    ///
-    /// Only the enabled kernels' arrays are pulled back from the device and
-    /// only those are stored, so a scene with no plastic material does no DtoH
-    /// copy and writes no file. Retention matches the state checkpoints, so a
-    /// `state_<N>.bin.gz` that survives pruning still has its rest shape beside
-    /// it.
+    /// Write `fluidstate_<frame>.bin`, the air of the scene's fluid sims, before
+    /// publishing `state_<frame>.bin.gz`.
+    fn save_fluid_sims(&self, program_args: &ProgramArgs, state_exists: bool) {
+        let Some(sims) = crate::driver::fluid_sims_snapshot() else {
+            return;
+        };
+        if !fluid_checkpoint_clock_matches(sims.time(), self.state.time) {
+            panic!("FLUID_CHECKPOINT_CLOCK_INVALID: air at {:.17e}, solid at {:.17e}", sims.time(), self.state.time);
+        }
+        let path = std::path::Path::new(&program_args.output)
+            .join(ppf_cts_formats::files::fluidstate_filename(self.state.curr_frame));
+        let encoded = sims.encode();
+        // State is the discovery marker. Never replace its fluid predecessor
+        // following a second Save/Quit or an interrupted checkpoint write.
+        match std::fs::read(&path) {
+            Ok(existing) if existing == encoded => return,
+            Ok(_) => panic!("CHECKPOINT_FRAME_IMMUTABLE: {} holds different air", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !state_exists => {}
+            Err(err) => panic!("cannot read {}: {err}", path.display()),
+        }
+        info!("saving the fluid simulators' air to {}", path.display());
+        let tmp = path.with_extension(format!("stage.{}", std::process::id()));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .unwrap_or_else(|err| panic!("cannot create {}: {err}", tmp.display()));
+        let written = std::io::Write::write_all(&mut file, &encoded).and_then(|_| file.sync_all());
+        drop(file);
+        let published = written.and_then(|_| std::fs::hard_link(&tmp, &path));
+        let cleanup = std::fs::remove_file(&tmp);
+        published.unwrap_or_else(|err| panic!("cannot publish {}: {err}", path.display()));
+        cleanup.unwrap_or_else(|err| panic!("cannot remove {}: {err}", tmp.display()));
+    }
+
+    /// Read, check and install the session's fluid sims, once, after initialize().
+    fn install_fluid_sims(
+        &self,
+        program_args: &ProgramArgs,
+        sim_args: &SimArgs,
+        dataset: &DataSet,
+    ) -> bool {
+        use ppf_cts_formats::files;
+        let loaded = crate::fluid_sim::load(
+            &program_args.path,
+            dataset.vertex.curr.size as usize,
+            dataset.constraint.mesh.vertex.size as usize,
+        )
+        .unwrap_or_else(|message| panic!("fluid simulator: {message}"));
+        let path = std::path::Path::new(&program_args.output)
+            .join(files::fluidstate_filename(program_args.load));
+        let resumed = program_args.load > 0;
+        let saved: Option<crate::driver::fluid_sim::run::SavedSims> =
+            (resumed && path.exists()).then(|| {
+                info!("Loading the fluid simulators' air from {}...", path.display());
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+                let saved = crate::driver::fluid_sim::run::SavedSims::decode(&bytes).unwrap_or_else(|err| {
+                    panic!("{} cannot be read: {err}. Run the scene from the start", path.display())
+                });
+                if !fluid_checkpoint_clock_matches(saved.time(), self.state.time) {
+                    panic!("FLUID_CHECKPOINT_CLOCK_INVALID: {} has air at {:.17e}, solid at {:.17e}",
+                        path.display(), saved.time(), self.state.time);
+                }
+                saved
+            });
+        match (&loaded, &saved) {
+            (Some(_), None) if resumed => panic!(
+                "checkpoint {} has no matching {}: the scene has a fluid simulator, and its air \
+                 at this frame is not on disk, so it cannot be resumed; run it from the start",
+                files::state_filename(program_args.load),
+                files::fluidstate_filename(program_args.load)
+            ),
+            (None, Some(_)) => panic!(
+                "{} cannot be resumed: the checkpoint holds the air of a fluid simulator and \
+                 the scene has none; run it from the start",
+                path.display()
+            ),
+            _ => {}
+        }
+        if let Some(data) = loaded {
+            info!("{}", data.describe());
+            crate::driver::install_fluid_sims(
+                dataset,
+                &self.mesh.vertex,
+                &data,
+                sim_args.world_scaling,
+                saved.as_ref(),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Write `plastic_<frame>.bin.gz` for the enabled plasticity kernels.
     fn save_plastic_state(
         &self,
         program_args: &ProgramArgs,
@@ -2361,7 +2476,15 @@ impl Backend {
         }
         let mut collision_windows_enabled=false;
         let object_controls_installed;
+        let fluid_active;
         if unsafe { initialize(&dataset, &param) } {
+            crate::driver::install_shell_pressure_caps(scene.shell_pressure_caps.as_ref(),&dataset).unwrap_or_else(|e|panic!("{}",e.detail));
+            self.shell_pressure_caps_binding=scene.shell_pressure_caps.as_ref().map(|caps|caps.intrinsic_binding(&dataset).unwrap_or_else(|e|panic!("{e}")));
+            if let Some(caps)=&scene.shell_pressure_caps {
+                caps.bind_checkpoint(&program_args.output,&dataset,resuming).unwrap_or_else(|e|panic!("{e}"));
+            } else if !resuming {
+                crate::shell_pressure_caps::Caps::clear_marker(&program_args.output).unwrap_or_else(|e|panic!("{e}"));
+            }
             if let Some(accepted) = self.resume_mesh_friction.take() {
                 crate::driver::import_mesh_friction_history(&dataset, &accepted)
                     .unwrap_or_else(|e| panic!("mesh friction checkpoint restore: {}", e.detail));
@@ -2520,9 +2643,6 @@ impl Backend {
             }
             crate::driver::configure_mesh_residual_policy(self.mesh_residual_policy)
                 .unwrap_or_else(|e| panic!("{}", e.detail));
-            // Destructive tail cleanup is deferred until both static preflight
-            // and this real import/readback gate have succeeded.
-            if resuming {crate::prune_output_prefix(program_args);}
             // Initialize collision windows on GPU
             let cw = scene.build_collision_window_table();
             collision_windows_enabled=cw.has_windows;
@@ -2558,6 +2678,12 @@ impl Backend {
                 Ok(None) => {}
                 Err(message) => panic!("force field: {message}"),
             }
+            fluid_active = self.install_fluid_sims(program_args, sim_args, &dataset);
+            crate::driver::escape::configure(&program_args.path,&program_args.output,&dataset)
+                .unwrap_or_else(|e|crate::driver::report_host_fatal(e));
+            // A rejected rewind must not discard good later frames, especially
+            // when the requested solid state has missing or incompatible air.
+            if resuming {crate::prune_output_prefix(program_args);}
             write_current_time_to_file(initialize_finish_path.to_str().unwrap()).unwrap();
             let _status_phase = crate::driver::phase::start("solver.host_status_progress");
             crate::status_writer::progress(
@@ -2807,7 +2933,9 @@ impl Backend {
         }
         animation_events.sort_unstable_by(f64::total_cmp);
         animation_events.dedup_by(|a, b| a.to_bits() == b.to_bits());
-        let time_sensitive_inputs = scene.has_time_sensitive_inputs();
+        // A fluid field lives on an adaptive topology. A displayed snapshot
+        // cannot be linearly interpolated like a set of fixed vertex indices.
+        let time_sensitive_inputs = fluid_active || scene.has_time_sensitive_inputs();
         let static_contact_inputs = !time_sensitive_inputs && !collision_windows_enabled
             && rest_shape_keyframes.is_empty() && !scene.has_material_animation()
             && !crate::plastic_state::PlasticKinds::of(&dataset).any();
@@ -3051,6 +3179,14 @@ impl Backend {
             let host_seed_snapshot=std::rc::Rc::new(std::cell::RefCell::new(HostSeedSnapshotGuard::new()));
             let host_attempt_seed=host_seed_snapshot.clone();let host_finish_seed=host_seed_snapshot.clone();
             let domain_reprepare=std::cell::Cell::new(false);
+            let next_scene_boundary = if object_controls_installed || host_kinematics_retry {
+                let next_frame = frame_at_or_before(logical_start_time, sim_args.fps)
+                    .checked_add(1).map(|frame| f64::from(frame) / sim_args.fps);
+                let authored = scene.next_discrete_input_event(logical_start_time, next_frame);
+                if fluid_active {
+                    authored.into_iter().chain(next_frame).min_by(f64::total_cmp)
+                } else { authored }
+            } else { None };
             let mut prepare = |candidate_h, _retry_index, continuation, remaining_rejections| -> Result<crate::driver::HostAdvanceOutcome,crate::driver::HostFatal> {
             if host_newton_root_retry && continuation!=0 && save_and_quit_path.exists() {
                 host_attempt_seed.borrow_mut().capture_or_restore()?;
@@ -3061,8 +3197,7 @@ impl Backend {
             #[cfg(all(test, feature="cpu"))]
             let private_old_cap = backend_save_fixture::cap_if_armed(continuation, param);
             let prepared=if object_controls_installed || host_kinematics_retry {
-                let boundary=scene.next_discrete_input_event(self.state.time);
-                Some(unsafe{crate::driver::prepare_kinematics_plan(continuation,candidate_h,boundary)}?)
+                Some(unsafe{crate::driver::prepare_kinematics_plan(continuation,candidate_h,next_scene_boundary)}?)
             }else if domain_reprepare.get(){Some(unsafe{crate::driver::prepare_host_plan(continuation,candidate_h)}?)}else if host_newton_root_retry {Some(unsafe{crate::driver::prepare_initial_newton_root_plan(candidate_h)}?)}else{None};
             let integration_h=prepared.map_or(candidate_h,|p|p.integration_h());
             let _attempt_control_phase = crate::driver::phase::start("solver.host_control_before_advance");
@@ -3073,10 +3208,11 @@ impl Backend {
                 unsafe { attempt_seed.borrow_mut().capture_or_restore() };
             }
 
-            prepare_attempt_inputs(&scene, self.state.time, candidate_h, param.playback,
+            let target_time = prepare_attempt_inputs(&scene, self.state.time, candidate_h, param.playback,
                 prepared, integration_h, param.prev_dt, soft_owned.as_ref().is_some_and(|o|o.control_events.is_some()),
                 host_domain_retry, collision_windows_enabled, host_kinematics_retry, &rest_shape_keyframes,
                 material_keyframes.as_deref())?;
+            let soft_pull = scene.soft_pull_sampler(self.state.time, target_time, host_kinematics_retry);
             #[cfg(all(test, feature="cpu"))]
             backend_save_fixture::override_prev_if_armed(continuation, integration_h, &dataset)?;
             drop(_attempt_control_phase);
@@ -3090,22 +3226,31 @@ impl Backend {
                     && _retry_index < crate::driver::adaptive_retry::ORDINARY_MAX_REJECTIONS);
                 unsafe { crate::driver::advance_host_impl(
                     continuation, remaining_rejections, allow_cg, host_fem_retry || host_material_retry,
-                    host_swing_retry, prepared, host_kinematics_retry, None,
+                    host_swing_retry, prepared, host_kinematics_retry, None, soft_pull.as_ref(),
                 ) }
             } else if host_kinematics_retry {
                 let affine_pins = prepared.and_then(|plan| {
                     scene.affine_pin_prefix(logical_start_time, plan.end_s(), collision_windows_enabled)
                 });
-                unsafe { crate::driver::advance_host_kinematics(
-                    continuation, remaining_rejections, retry_for_cg, prepared, affine_pins.as_ref(),
+                unsafe { crate::driver::advance_host_impl(
+                    continuation, remaining_rejections, retry_for_cg, false, false,
+                    prepared, true, affine_pins.as_ref(), soft_pull.as_ref(),
                 ) }
             } else if host_fem_retry || host_material_retry {
-                unsafe { crate::driver::advance_host(continuation,remaining_rejections,retry_for_cg,true,prepared) }
+                let allow_fem_cg = retry_for_cg
+                    || !std::env::var_os("PPF_ADAPTIVE_CG_RETRY").is_some_and(|v| v == "0");
+                unsafe { crate::driver::advance_host_impl(continuation,remaining_rejections,allow_fem_cg,
+                    true,false,prepared,false,None,soft_pull.as_ref()) }
             } else if host_swing_retry {
-                unsafe { crate::driver::advance_host_swing(continuation,remaining_rejections,retry_for_cg,prepared) }
+                unsafe { crate::driver::advance_host_impl(continuation,remaining_rejections,retry_for_cg,
+                    false,true,prepared,false,None,soft_pull.as_ref()) }
             } else {
                 let mut result=StepResult::default();
-                let returned=if ordinary_retry {
+                let returned=if let Some(sampler) = soft_pull.as_ref() {
+                    unsafe { crate::driver::advance_with_soft_pulls(&mut result,
+                        (ordinary_retry || retry_for_cg).then_some((continuation, remaining_rejections)),
+                        ordinary_retry, retry_for_cg && static_contact_inputs, sampler) }
+                } else if ordinary_retry {
                     unsafe { crate::driver::advance_ordinary_inputs(&mut result, continuation, remaining_rejections) }
                 } else if retry_for_cg && static_contact_inputs {
                     unsafe {crate::driver::advance_static_inputs(&mut result,
@@ -3124,6 +3269,10 @@ impl Backend {
             };
             let work_scope = (animation_active && work_animation).then(animation_work::WorkScope::begin);
             let first_h = if host_domain_retry || retry_for_cg {initial_trial_h} else {nominal_h};
+            let first_h = if fluid_active {
+                air_frame_request(logical_start_time, sim_args.fps, first_h,
+                    host_kinematics_retry || object_controls_installed)
+            } else { first_h };
             #[cfg(all(test, feature="cpu"))]
             let first_h = crate::driver::controlled_retry_test::first_h(first_h);
             let budget = if ordinary_retry {crate::driver::adaptive_retry::ORDINARY_MAX_REJECTIONS}
@@ -3164,8 +3313,7 @@ impl Backend {
                 let rejections = run.retry_count.saturating_add(run.result.retry_rejections);
                 let authored_boundary = eager_animation && (animation_events
                     .binary_search_by(|t| t.total_cmp(&run.result.time)).is_ok()
-                    || (host_kinematics_retry && scene.next_discrete_input_event(logical_start_time)
-                        .is_some_and(|t| t.to_bits() == run.result.time.to_bits())));
+                    || next_scene_boundary.is_some_and(|t| t.to_bits() == run.result.time.to_bits()));
                 if let Some(work) = measured_work {
                     work_steps.observe(nominal_h, accepted_h, work, rejections);
                 } else if eager_animation {
@@ -3268,7 +3416,7 @@ impl Backend {
             self.checkpoint_intervals.clone_from(&adaptive_intervals);
             self.checkpoint_adaptive_start=logical_start_time;
             let t_curr = self.state.time;
-            let new_frame = (self.state.time * sim_args.fps).floor() as i32;
+            let new_frame = frame_at_or_before(self.state.time, sim_args.fps);
             let write_running_receipt = if host_io_opt_enabled() {
                 !running_receipt_written
                     || new_frame > self.state.curr_frame
@@ -3363,6 +3511,7 @@ drop(_wphase);
                 "runtime":runtime});
             std::fs::write(std::path::Path::new(&program_args.output).join(if seal.is_some(){"restoring_curves_native_receipt.json"}else{"cross_links_native_receipt.json"}),serde_json::to_vec_pretty(&receipt).expect("restoring receipt serialize")).expect("restoring receipt write");
         }
+        crate::driver::escape::finish().unwrap_or_else(|e|crate::driver::report_host_fatal(e));
         write_current_time_to_file(finished_path.to_str().unwrap()).unwrap();
     }
 }
@@ -3391,6 +3540,51 @@ fn read_hold(output: &str) -> Option<(i32, std::time::Duration)> {
             text
         ),
     }
+}
+
+/// Keep the comparison in the same clock used for the requested frame.
+/// Multiplying `(frame / fps)` back by `fps` can land one ULP below the frame.
+fn frame_at_or_before(time: f64, fps: f64) -> i32 {
+    let frame = (time * fps).floor() as i32;
+    if f64::from(frame) / fps > time {
+        frame.saturating_sub(1)
+    } else if let Some(next) = frame.checked_add(1).filter(|&next| f64::from(next) / fps <= time) {
+        next
+    } else {
+        frame
+    }
+}
+
+/// Avoid a nearly whole frame of overshoot and pathological sliver steps at
+/// a boundary. Never exceed the nominal step, including the builder's 0.9999
+/// frame ceiling. Event-clock routes land on the exact f64 tick. Native-only
+/// domains take the least f32 covering the gap, within the existing h cap.
+fn air_frame_request(start: f64, fps: f64, h: f32, exact_plan: bool) -> f32 {
+    if !(h > 0.0 && h.is_finite() && fps > 0.0 && fps.is_finite() && start.is_finite()) {
+        return h;
+    }
+    let Some(next) = frame_at_or_before(start, fps).checked_add(1) else {return h;};
+    let gap = f64::from(next) / fps - start;
+    if !(gap > 0.0 && gap.is_finite()) { return h; }
+    let full = f64::from(h);
+    // A planned clock can land on a tick in the same rounding cell.
+    if exact_plan && gap as f32 == h {return h;}
+    if gap <= full {
+        if exact_plan {return h;} // prepare_kinematics_plan cuts the step itself
+        let rounded = gap as f32;
+        let cover = if f64::from(rounded) < gap {rounded.next_up()} else {rounded};
+        return cover.min(h);
+    }
+    // Split a too-short tail with the preceding step, preserving the frame
+    // period without changing the configured step used by later frames.
+    if gap < full * 1.25 { (gap * 0.5) as f32 } else { h }
+}
+
+/// Accept only binary64 roundoff from an earlier fluid clock implementation.
+/// A rejected, shortened, or missing integration interval is material here.
+fn fluid_checkpoint_clock_matches(air: f64, solid: f64) -> bool {
+    air.is_finite() && solid.is_finite() && air >= 0.0 && solid >= 0.0
+        && (solid.next_down().next_down()..=solid.next_up().next_up()).contains(&air)
 }
 
 /// Interpolation weight that places an output frame at its exact frame time.
@@ -3785,7 +3979,48 @@ mod rest_shape_tests {
 
 #[cfg(test)]
 mod frame_interp_tests {
-    use super::frame_interp_alpha;
+    use super::{fluid_checkpoint_clock_matches, frame_at_or_before, frame_interp_alpha};
+
+    #[test]
+    fn fluid_checkpoint_allows_roundoff_but_no_extra_trial_time() {
+        let accepted = 0.0625_f64;
+        assert!(fluid_checkpoint_clock_matches(accepted, accepted));
+        assert!(fluid_checkpoint_clock_matches(accepted.next_up(), accepted));
+        assert!(!fluid_checkpoint_clock_matches(accepted + 0.001, accepted));
+        assert!(!fluid_checkpoint_clock_matches(accepted - 0.001, accepted));
+        assert!(!fluid_checkpoint_clock_matches(f64::NAN, accepted));
+    }
+
+    #[test]
+    fn air_splits_the_legacy_almost_full_step_without_increasing_it() {
+        for fps in [24.0, 29.97, 32.0, 48.0, 59.94] {
+            let h = 0.9999_f32 / fps as f32;
+            for f in [0, 1, 10, 4321] {
+                let start = f64::from(f) / fps;
+                let end = f64::from(f + 1) / fps;
+                for exact in [false, true] {
+                    let first = super::air_frame_request(start, fps, h, exact);
+                    assert_eq!(first, ((end - start) * 0.5) as f32);
+                    let midway = start + f64::from(first);
+                    let second = super::air_frame_request(midway, fps, h, exact);
+                    assert!(first <= h && second <= h && midway + f64::from(second) >= end);
+                    if !exact {assert!(midway + f64::from(second) - end < 5.0e-9);}
+                }
+                assert_eq!(super::air_frame_request(start, fps, h * 0.1, true), h * 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_solved_frames_publish_before_the_next_step() {
+        for fps in [24.0, 29.97, 48.0, 59.94] {
+            for frame in 1..120 {
+                let end = f64::from(frame) / fps;
+                assert_eq!(frame_at_or_before(end, fps), frame);
+                assert_eq!(frame_at_or_before(end.next_down(), fps), frame - 1);
+            }
+        }
+    }
 
     // dt=0.01, fps=30 (3.333 substeps/frame): the step that crosses frame 1
     // runs from t=0.03 to 0.04, and the exact boundary 1/30 = 0.03333 sits one
@@ -3847,7 +4082,7 @@ mod collision_checkpoint_save_tests {
                 _=>crate::checkpoint_layout::record(&dir),
             }
             let before=fs::read(&path).unwrap();let marker_before=fs::read(&marker).ok();
-            let args=ProgramArgs{twist_resume_mode:None,path:source.to_string_lossy().into_owned(),output:dir.to_string_lossy().into_owned(),load:0,require_collision_filter_v1:false,require_pcg_precision_v1:false,require_restoring_curves_v1:false,restoring_curves_mass_query:None,target_frame:None,resume_capability_json:false,async_output:false,mesh_pcg_acceptance:None,require_pdrd_object_animation_v1:false,require_pdrd_object_force_v1:false,require_pdrd_object_spring_v1:false,require_pdrd_shape_guard:false};
+            let args=ProgramArgs{require_shell_pressure_caps_v1:false,twist_resume_mode:None,path:source.to_string_lossy().into_owned(),output:dir.to_string_lossy().into_owned(),load:0,require_collision_filter_v1:false,require_pcg_precision_v1:false,require_restoring_curves_v1:false,restoring_curves_mass_query:None,target_frame:None,resume_capability_json:false,async_output:false,mesh_pcg_acceptance:None,require_pdrd_object_animation_v1:false,require_pdrd_object_force_v1:false,require_pdrd_object_spring_v1:false,require_pdrd_shape_guard:false};
             let mut param=crate::builder::make_param(&config.param);
             param.time=backend.state.time;
             let result=catch_unwind(AssertUnwindSafe(||backend.save_state(&args,&config.param,&dataset,&param)));

@@ -21,6 +21,7 @@ pub struct Stats {
     pub max_front: usize,
     pub charged_bytes: usize,
     pub max_asymmetry: f64,
+    pub stabilized: bool,
 }
 
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -79,6 +80,54 @@ fn cholesky(a: Block) -> Result<Block> {
     Ok(l)
 }
 
+/// Factor a 6x6 symmetric block with bounded modified-Cholesky stabilization.
+/// Exact Cholesky is always tried first; stabilization applies only when an
+/// ill-conditioned Schur complement loses positive-definiteness from fp32
+/// Hessian/projection round-off, while strongly negative diagonals are still
+/// rejected. Callers certify every solve against the exact unmodified operator.
+pub(super) fn cholesky_stabilized(a: Block) -> Result<(Block, bool)> {
+    if let Ok(l) = cholesky(a) {
+        return Ok((l, false));
+    }
+    if a.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("nonpositive or nonfinite pivot");
+    }
+    let mut scale = 0.0_f64;
+    let mut row_scale = [0.0_f64; 6];
+    for i in 0..6 {
+        let mut r = 0.0_f64;
+        for j in 0..6 {
+            let v = (0.5 * (a[i][j] + a[j][i])).abs();
+            r = r.max(v);
+            scale = scale.max(v);
+        }
+        row_scale[i] = r;
+    }
+    if scale == 0.0 || !scale.is_finite() {
+        return Err("nonpositive or nonfinite pivot");
+    }
+    for i in 0..6 {
+        let rs = row_scale[i].max(scale * 1e-12);
+        row_scale[i] = rs;
+        if a[i][i] < -0.05 * rs {
+            return Err("nonpositive or nonfinite pivot");
+        }
+    }
+    const SHIFTS: [f64; 12] = [
+        1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 5e-2,
+    ];
+    for shift_rel in SHIFTS {
+        let mut shifted = a;
+        for i in 0..6 {
+            shifted[i][i] = shifted[i][i].max(0.0) + shift_rel * row_scale[i];
+        }
+        if let Ok(l) = cholesky(shifted) {
+            return Ok((l, true));
+        }
+    }
+    Err("nonpositive or nonfinite pivot")
+}
+
 fn solve_block(l: &Block, mut x: BodyVector) -> BodyVector {
     for i in 0..6 {
         for j in 0..i { x[i] -= l[i][j] * x[j]; }
@@ -102,15 +151,36 @@ impl Factor {
 
     pub fn build_compute_bounded(
         bodies: usize, directed: &BTreeMap<Key, [[f32; 6]; 6]>, budget: Budget,
-        mut remaining_updates: usize,
+        remaining_updates: usize,
+    ) -> Result<Self> {
+        let mut f64_map = BTreeMap::new();
+        for (&key, block) in directed {
+            if block.iter().flatten().any(|x| !x.is_finite()) {
+                return Err("invalid directed block");
+            }
+            f64_map.insert(key, block.map(|row| row.map(f64::from)));
+        }
+        Self::build_compute_bounded_f64_inner(bodies, &f64_map, budget, remaining_updates, false)
+    }
+
+    pub fn build_compute_bounded_f64_stabilized(
+        bodies: usize, directed: &BTreeMap<Key, [[f64; 6]; 6]>, budget: Budget,
+        remaining_updates: usize,
+    ) -> Result<Self> {
+        Self::build_compute_bounded_f64_inner(bodies, directed, budget, remaining_updates, true)
+    }
+
+    fn build_compute_bounded_f64_inner(
+        bodies: usize, directed: &BTreeMap<Key, [[f64; 6]; 6]>, budget: Budget,
+        mut remaining_updates: usize, stabilize: bool,
     ) -> Result<Self> {
         if bodies == 0 { return Err("empty domain"); }
         charge(bodies, directed.len(), budget)?;
-        let zero = [[0.0; 6]; 6];
+        let zero = [[0.0_f64; 6]; 6];
         let mut entries = BTreeMap::<Key, Block>::new();
         let mut stats = Stats {
             original_edges: 0, fill_edges: 0, max_front: 0, charged_bytes: 0,
-            max_asymmetry: 0.0,
+            max_asymmetry: 0.0, stabilized: false,
         };
         for (&(row, col), block) in directed {
             if row >= bodies || col >= bodies || block.iter().flatten().any(|x| !x.is_finite()) {
@@ -123,7 +193,7 @@ impl Factor {
             let mut reduced = [[0.0; 6]; 6];
             for i in 0..6 {
                 for j in 0..6 {
-                    let (x, y) = (f64::from(a[i][j]), f64::from(b[j][i]));
+                    let (x, y) = (a[i][j], b[j][i]);
                     stats.max_asymmetry = stats.max_asymmetry.max((x-y).abs());
                     reduced[i][j] = 0.5 * (x+y);
                 }
@@ -150,7 +220,14 @@ impl Factor {
                 .ok_or("work extent")? / 2;
             remaining_updates = remaining_updates.checked_sub(updates).ok_or("work budget")?;
             stats.max_front = stats.max_front.max(degree);
-            let l = cholesky(entries.remove(&(pivot, pivot)).ok_or("missing diagonal")?)?;
+            let diag_block = entries.remove(&(pivot, pivot)).ok_or("missing diagonal")?;
+            let l = if stabilize {
+                let (l, used) = cholesky_stabilized(diag_block)?;
+                stats.stabilized |= used;
+                l
+            } else {
+                cholesky(diag_block)?
+            };
             let neighbors = std::mem::take(&mut adjacency[pivot]);
             let mut front = reserve(degree)?;
             let mut multipliers = reserve(degree)?;
@@ -205,7 +282,18 @@ impl Factor {
         work: usize,
         cache: &mut SymbolicCache,
     ) -> Result<(Self, bool)> {
-        let (factor, stats, hit) = compact::Compact::build(bodies, directed, budget, work, cache)?;
+        let (factor, stats, hit) = compact::Compact::build(bodies, directed, budget, work, cache, false)?;
+        Ok((Self { storage: Storage::Compact(factor), stats }, hit))
+    }
+
+    pub fn build_compact_f64_stabilized(
+        bodies: usize,
+        directed: &BTreeMap<Key, [[f64; 6]; 6]>,
+        budget: Budget,
+        work: usize,
+        cache: &mut SymbolicCache,
+    ) -> Result<(Self, bool)> {
+        let (factor, stats, hit) = compact::Compact::build_f64(bodies, directed, budget, work, cache, true)?;
         Ok((Self { storage: Storage::Compact(factor), stats }, hit))
     }
 
@@ -216,7 +304,18 @@ impl Factor {
         work: usize,
         cache: &mut SymbolicCache,
     ) -> Result<(Self, bool)> {
-        let (factor, stats, hit) = compact::Compact::build_flat(bodies, directed, budget, work, cache)?;
+        let (factor, stats, hit) = compact::Compact::build_flat(bodies, directed, budget, work, cache, false)?;
+        Ok((Self { storage: Storage::Compact(factor), stats }, hit))
+    }
+
+    pub fn build_compact_flat_f64_stabilized(
+        bodies: usize,
+        directed: &[(Key, [[f64; 6]; 6])],
+        budget: Budget,
+        work: usize,
+        cache: &mut SymbolicCache,
+    ) -> Result<(Self, bool)> {
+        let (factor, stats, hit) = compact::Compact::build_flat_f64(bodies, directed, budget, work, cache, true)?;
         Ok((Self { storage: Storage::Compact(factor), stats }, hit))
     }
 
@@ -305,6 +404,34 @@ mod tests {
         assert!(matches!(Factor::build(1, &matrix, Budget { bytes: 128, fill_blocks: 0 }), Err("workspace budget")));
         assert!(matches!(Factor::build(1, &matrix, Budget { bytes: 1 << 20, fill_blocks: 0 }),
             Err("nonpositive or nonfinite pivot")));
+    }
+
+    #[test]
+    fn stabilized_f64_recovers_roundoff_pivot_and_rejects_strongly_negative() {
+        let budget = Budget { bytes: 1 << 20, fill_blocks: 16 };
+        let mut cache = SymbolicCache::default();
+        // Strongly negative diagonal must still be rejected even with stabilization.
+        let bad = [[0.0_f64; 6]; 6];
+        let mut neg = bad;
+        for i in 0..6 { neg[i][i] = -1.0; }
+        assert_eq!(
+            Factor::build_compact_flat_f64_stabilized(1, &[((0, 0), neg)], budget, 100, &mut cache).err(),
+            Some("nonpositive or nonfinite pivot")
+        );
+        // Tiny negative roundoff pivot on an extreme stiffness/inertia block recovers cleanly.
+        let mut roundoff = [[0.0_f64; 6]; 6];
+        for i in 0..3 { roundoff[i][i] = 1.0e8; }
+        roundoff[3][3] = 1.0e-4;
+        roundoff[4][4] = 1.0e-4;
+        roundoff[5][5] = -1.0e-7;
+        roundoff[0][5] = 1.0;
+        roundoff[5][0] = 1.0;
+        let (factor, _hit) = Factor::build_compact_flat_f64_stabilized(
+            1, &[((0, 0), roundoff)], budget, 100, &mut cache
+        ).expect("stabilized cholesky recovers tiny roundoff pivot");
+        assert!(factor.stats.stabilized);
+        let sol = factor.solve(&[[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]).expect("finite solve");
+        assert!(sol[0].iter().all(|v| v.is_finite()));
     }
 }
 

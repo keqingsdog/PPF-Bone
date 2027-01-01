@@ -48,7 +48,7 @@ def _invoke_profile_save(operator, context, owner, kind, default_filename):
 class SCENE_OT_OpenSceneProfile(Operator):
     """Open a TOML scene parameter profile file."""
 
-    bl_idname = "scene.open_scene_profile"
+    bl_idname = "s1_scene.open_scene_profile"
     bl_label = "Open Scene Profile"
 
     filepath: StringProperty(subtype="FILE_PATH")  # pyright: ignore
@@ -84,7 +84,7 @@ class SCENE_OT_OpenSceneProfile(Operator):
 class SCENE_OT_ClearSceneProfile(Operator):
     """Clear the loaded scene parameter profile."""
 
-    bl_idname = "scene.clear_scene_profile"
+    bl_idname = "s1_scene.clear_scene_profile"
     bl_label = "Clear Scene Profile"
 
     def execute(self, context):
@@ -98,7 +98,7 @@ class SCENE_OT_ClearSceneProfile(Operator):
 class OBJECT_OT_OpenMaterialProfile(Operator):
     """Open a TOML material parameter profile file."""
 
-    bl_idname = "object.open_material_profile"
+    bl_idname = "s1_object.open_material_profile"
     bl_label = "Open Material Profile"
 
     filepath: StringProperty(subtype="FILE_PATH")  # pyright: ignore
@@ -140,7 +140,7 @@ class OBJECT_OT_OpenMaterialProfile(Operator):
 class OBJECT_OT_ClearMaterialProfile(Operator):
     """Clear the loaded material parameter profile."""
 
-    bl_idname = "object.clear_material_profile"
+    bl_idname = "s1_object.clear_material_profile"
     bl_label = "Clear Material Profile"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -159,7 +159,7 @@ class OBJECT_OT_ClearMaterialProfile(Operator):
 class SCENE_OT_ReloadSceneProfile(Operator):
     """Re-apply the currently selected scene profile."""
 
-    bl_idname = "scene.reload_scene_profile"
+    bl_idname = "s1_scene.reload_scene_profile"
     bl_label = "Reload Scene Profile"
 
     def execute(self, context):
@@ -182,7 +182,7 @@ class SCENE_OT_ReloadSceneProfile(Operator):
 class SCENE_OT_SaveSceneProfile(Operator):
     """Save current scene parameters to a profile."""
 
-    bl_idname = "scene.save_scene_profile"
+    bl_idname = "s1_scene.save_scene_profile"
     bl_label = "Save Scene Profile"
 
     filepath: StringProperty(subtype="FILE_PATH", options={'SKIP_SAVE'})  # pyright: ignore
@@ -215,7 +215,7 @@ class SCENE_OT_SaveSceneProfile(Operator):
 class OBJECT_OT_ReloadMaterialProfile(Operator):
     """Re-apply the currently selected material profile."""
 
-    bl_idname = "object.reload_material_profile"
+    bl_idname = "s1_object.reload_material_profile"
     bl_label = "Reload Material Profile"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -242,7 +242,7 @@ class OBJECT_OT_ReloadMaterialProfile(Operator):
 class OBJECT_OT_SaveMaterialProfile(Operator):
     """Save current material parameters to a profile."""
 
-    bl_idname = "object.save_material_profile"
+    bl_idname = "s1_object.save_material_profile"
     bl_label = "Save Material Profile"
 
     filepath: StringProperty(subtype="FILE_PATH", options={'SKIP_SAVE'})  # pyright: ignore
@@ -279,7 +279,7 @@ class OBJECT_OT_SaveMaterialProfile(Operator):
 class OBJECT_OT_CopyMaterialParams(Operator):
     """Copy material parameters to clipboard."""
 
-    bl_idname = "object.copy_material_params"
+    bl_idname = "s1_object.copy_material_params"
     bl_label = "Copy Material Params"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -289,9 +289,9 @@ class OBJECT_OT_CopyMaterialParams(Operator):
         if group is None:
             return {"CANCELLED"}
         wm = context.window_manager
-        copy_scalar_props(group, wm.material_clipboard, exclude=MATERIAL_CLIPBOARD_EXCLUDE)
-        wm.material_clipboard_src_type = group.object_type
-        wm.material_clipboard_valid = True
+        copy_scalar_props(group, wm.s1_material_clipboard, exclude=MATERIAL_CLIPBOARD_EXCLUDE)
+        wm.s1_material_clipboard_src_type = group.object_type
+        wm.s1_material_clipboard_valid = True
         self.report({"INFO"}, iface_("Material params copied"))
         return {"FINISHED"}
 
@@ -299,14 +299,14 @@ class OBJECT_OT_CopyMaterialParams(Operator):
 class OBJECT_OT_PasteMaterialParams(Operator):
     """Paste material parameters from clipboard."""
 
-    bl_idname = "object.paste_material_params"
+    bl_idname = "s1_object.paste_material_params"
     bl_label = "Paste Material Params"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
 
     @classmethod
     def poll(cls, context):
-        return getattr(context.window_manager, "material_clipboard_valid", False)
+        return getattr(context.window_manager, "s1_material_clipboard_valid", False)
 
     def execute(self, context):
         group = get_group_from_index(context.scene, self.group_index)
@@ -316,14 +316,14 @@ class OBJECT_OT_PasteMaterialParams(Operator):
         # Filter model-specific params by the source's object_type so
         # cross-type pastes don't overwrite the target's unused
         # shell_*/solid_*/rod_* fields with the source's defaults.
-        src_type = wm.material_clipboard_src_type or group.object_type
+        src_type = wm.s1_material_clipboard_src_type or group.object_type
         # A locked parameter is skipped, which is what the padlock beside it
         # promises: the lock guards the value from the tools that overwrite a
         # whole group at once, exactly as Transform > Location's lock guards
         # against transform tools. It does not mute an F-curve.
         locked = locked_props(group)
         copy_scalar_props(
-            wm.material_clipboard,
+            wm.s1_material_clipboard,
             group,
             exclude=MATERIAL_CLIPBOARD_EXCLUDE,
             filter_fn=lambda n: material_param_applies(n, src_type)
@@ -358,7 +358,7 @@ def _get_selected_pin(context, group_index):
 class OBJECT_OT_OpenPinProfile(Operator):
     """Open a TOML pin operations profile file."""
 
-    bl_idname = "object.open_pin_profile"
+    bl_idname = "s1_object.open_pin_profile"
     bl_label = "Open Pin Operations Profile"
 
     filepath: StringProperty(subtype="FILE_PATH")  # pyright: ignore
@@ -405,7 +405,7 @@ class OBJECT_OT_OpenPinProfile(Operator):
 class OBJECT_OT_ClearPinProfile(Operator):
     """Clear the loaded pin operations profile."""
 
-    bl_idname = "object.clear_pin_profile"
+    bl_idname = "s1_object.clear_pin_profile"
     bl_label = "Clear Pin Profile"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -424,7 +424,7 @@ class OBJECT_OT_ClearPinProfile(Operator):
 class OBJECT_OT_ReloadPinProfile(Operator):
     """Re-apply the currently selected pin operations profile."""
 
-    bl_idname = "object.reload_pin_profile"
+    bl_idname = "s1_object.reload_pin_profile"
     bl_label = "Reload Pin Profile"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -451,7 +451,7 @@ class OBJECT_OT_ReloadPinProfile(Operator):
 class OBJECT_OT_SavePinProfile(Operator):
     """Save current pin operations to a profile."""
 
-    bl_idname = "object.save_pin_profile"
+    bl_idname = "s1_object.save_pin_profile"
     bl_label = "Save Pin Operations Profile"
 
     filepath: StringProperty(subtype="FILE_PATH", options={'SKIP_SAVE'})  # pyright: ignore
@@ -500,7 +500,7 @@ def _copy_operations_collection(src_ops, dst_ops):
 class OBJECT_OT_CopyPinOps(Operator):
     """Copy pin operations to clipboard."""
 
-    bl_idname = "object.copy_pin_ops"
+    bl_idname = "s1_object.copy_pin_ops"
     bl_label = "Copy Pin Operations"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
@@ -511,8 +511,8 @@ class OBJECT_OT_CopyPinOps(Operator):
             self.report({"WARNING"}, iface_("No pin vertex group selected"))
             return {"CANCELLED"}
         wm = context.window_manager
-        _copy_operations_collection(pin_item.operations, wm.pin_ops_clipboard.operations)
-        wm.pin_ops_clipboard_valid = True
+        _copy_operations_collection(pin_item.operations, wm.s1_pin_ops_clipboard.operations)
+        wm.s1_pin_ops_clipboard_valid = True
         self.report({"INFO"}, iface_("Copied {count} operations").format(count=len(pin_item.operations)))
         return {"FINISHED"}
 
@@ -520,14 +520,14 @@ class OBJECT_OT_CopyPinOps(Operator):
 class OBJECT_OT_PastePinOps(Operator):
     """Paste pin operations from clipboard."""
 
-    bl_idname = "object.paste_pin_ops"
+    bl_idname = "s1_object.paste_pin_ops"
     bl_label = "Paste Pin Operations"
 
     group_index: IntProperty(options={"HIDDEN"})  # pyright: ignore
 
     @classmethod
     def poll(cls, context):
-        return getattr(context.window_manager, "pin_ops_clipboard_valid", False)
+        return getattr(context.window_manager, "s1_pin_ops_clipboard_valid", False)
 
     def execute(self, context):
         _, pin_item = _get_selected_pin(context, self.group_index)
@@ -537,11 +537,11 @@ class OBJECT_OT_PastePinOps(Operator):
         wm = context.window_manager
         from ...core.profile import read_pin_operations, validate_pin_source_replacement
         try:
-            validate_pin_source_replacement(read_pin_operations(wm.pin_ops_clipboard), pin_item)
+            validate_pin_source_replacement(read_pin_operations(wm.s1_pin_ops_clipboard), pin_item)
         except (ValueError, TypeError, AttributeError) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        _copy_operations_collection(wm.pin_ops_clipboard.operations, pin_item.operations)
+        _copy_operations_collection(wm.s1_pin_ops_clipboard.operations, pin_item.operations)
         invalidate_overlays()
         redraw_all_areas(context)
         self.report({"INFO"}, iface_("Pin operations pasted"))
@@ -579,22 +579,25 @@ def register():
     # which matches clipboard semantics.
     from ..state_types import PinVertexGroupItem
     from ..object_group import ObjectGroup
-    bpy.types.WindowManager.material_clipboard = PointerProperty(type=ObjectGroup)
-    bpy.types.WindowManager.material_clipboard_valid = BoolProperty(default=False)
-    bpy.types.WindowManager.material_clipboard_src_type = StringProperty(default="")
-    bpy.types.WindowManager.pin_ops_clipboard = PointerProperty(type=PinVertexGroupItem)
-    bpy.types.WindowManager.pin_ops_clipboard_valid = BoolProperty(default=False)
+    bpy.types.WindowManager.s1_material_clipboard = PointerProperty(type=ObjectGroup)
+    bpy.types.WindowManager.s1_material_clipboard_valid = BoolProperty(default=False)
+    bpy.types.WindowManager.s1_material_clipboard_src_type = StringProperty(default="")
+    bpy.types.WindowManager.s1_pin_ops_clipboard = PointerProperty(type=PinVertexGroupItem)
+    bpy.types.WindowManager.s1_pin_ops_clipboard_valid = BoolProperty(default=False)
 
 
 def unregister():
     for attr in (
-        "material_clipboard",
-        "material_clipboard_valid",
-        "material_clipboard_src_type",
-        "pin_ops_clipboard",
-        "pin_ops_clipboard_valid",
+        "s1_material_clipboard",
+        "s1_material_clipboard_valid",
+        "s1_material_clipboard_src_type",
+        "s1_pin_ops_clipboard",
+        "s1_pin_ops_clipboard_valid",
     ):
         if hasattr(bpy.types.WindowManager, attr):
             delattr(bpy.types.WindowManager, attr)
     for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

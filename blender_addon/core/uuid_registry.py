@@ -8,13 +8,14 @@ from .pin_reference import decode_stored_pin_identifier, PinReferenceError, enco
 # Vertex groups are identified by a content hash of their vertex indices,
 # enabling recovery after renames.
 
+from contextlib import contextmanager
 import hashlib
 import struct
 import uuid as _uuid
 
 import bpy  # pyright: ignore
 
-_OBJ_UUID_KEY = "_solver_uuid"
+_OBJ_UUID_KEY = "_s1_solver_uuid"
 
 
 def _is_writable(obj: bpy.types.Object) -> bool:
@@ -32,11 +33,31 @@ def _is_writable(obj: bpy.types.Object) -> bool:
 # Runtime-only ownership: Blender names and Python RNA wrappers are not identity.
 # Never persist these session IDs into the .blend or trust them across load/Undo.
 _owner_session_uids: dict[str, int] = {}
+_vertex_group_names: dict[int, tuple[str, ...]] = {}
 
 
 def _remember_uuid_owner(uid, obj):
-    _owner_session_uids[uid] = int(obj.session_uid)
+    session_uid = int(obj.session_uid)
+    _owner_session_uids[uid] = session_uid
     _cache[uid] = obj.name
+    if obj.type == "MESH":
+        _vertex_group_names.setdefault(session_uid, tuple(vg.name for vg in obj.vertex_groups))
+
+
+def _safe_obj_uuid(obj) -> str:
+    """Read an object's UUID without failing on freed RNA or bad encoding."""
+    try:
+        uid = obj.get(_OBJ_UUID_KEY)
+        return str(uid) if uid else ""
+    except (ReferenceError, UnicodeDecodeError):
+        return ""
+
+
+def _safe_obj_session_uid(obj) -> "int | None":
+    try:
+        return int(obj.session_uid)
+    except ReferenceError:
+        return None
 
 
 def resolve_uuid_owner(
@@ -49,13 +70,25 @@ def resolve_uuid_owner(
     or cold collision is unresolved, including a copy using the former name.
     ``prev_name`` remains a display-cache argument, not ownership evidence.
     """
-    if not objs:
+    live = []
+    uid = ""
+    for obj in objs:
+        obj_uid = _safe_obj_uuid(obj)
+        if not uid and obj_uid:
+            uid = obj_uid
+        if _safe_obj_session_uid(obj) is not None:
+            live.append(obj)
+    if not live:
         return None
-    uid = str(objs[0].get(_OBJ_UUID_KEY, ""))
     known = _owner_session_uids.get(uid)
     if known is not None:
-        return next((o for o in objs if int(o.session_uid) == known), None)
-    return objs[0] if len(objs) == 1 else None
+        match = next((o for o in live if _safe_obj_session_uid(o) == known), None)
+        if match is not None:
+            return match
+        # A restored ID may receive a new session ID after Undo/Redo.  If the
+        # former session owner is gone and exactly one live object carries the
+        # UUID, ownership is still unambiguous.
+    return live[0] if len(live) == 1 else None
 
 
 class UUIDOwnershipError(ValueError):
@@ -95,7 +128,7 @@ def get_or_create_object_uuid(obj: bpy.types.Object) -> str:
         # more than one object may share it; handle >2-way collisions too.
         objs = [
             o for o in bpy.data.objects
-            if str(o.get(_OBJ_UUID_KEY, "")) == uid
+            if _safe_obj_uuid(o) == uid
         ]
         owner = resolve_uuid_owner(objs, _prev_names.get(uid))
         # Read-only does not mean identity-safe: returning another object's
@@ -140,6 +173,18 @@ def get_object_uuid(obj: bpy.types.Object) -> str:
 _cache: dict[str, str] = {}  # uuid -> object name (lazy, warm)
 
 
+def _warm_unambiguous_uuid_cache() -> None:
+    """Single O(N) pass to index all unambiguous object UUIDs, preventing O(N^2) cold storms."""
+    by_uid: dict[str, list] = {}
+    for obj in bpy.data.objects:
+        u = _safe_obj_uuid(obj)
+        if u:
+            by_uid.setdefault(u, []).append(obj)
+    for u, objs in by_uid.items():
+        if len(objs) == 1:
+            _remember_uuid_owner(u, objs[0])
+
+
 def get_object_by_uuid(uid: str) -> "bpy.types.Object | None":
     """Find a Blender object by its UUID. O(1) when cached."""
     if not uid:
@@ -152,8 +197,15 @@ def get_object_by_uuid(uid: str) -> "bpy.types.Object | None":
         if (obj and obj.get(_OBJ_UUID_KEY) == uid
                 and _owner_session_uids.get(uid) == int(obj.session_uid)):
             return obj
+    _warm_unambiguous_uuid_cache()
+    name = _cache.get(uid)
+    if name:
+        obj = bpy.data.objects.get(name)
+        if (obj and obj.get(_OBJ_UUID_KEY) == uid
+                and _owner_session_uids.get(uid) == int(obj.session_uid)):
+            return obj
     matches = [obj for obj in bpy.data.objects
-               if str(obj.get(_OBJ_UUID_KEY, "")) == uid]
+               if _safe_obj_uuid(obj) == uid]
     if not matches:
         return None
     owner = resolve_uuid_owner(matches, _prev_names.get(uid))
@@ -265,6 +317,19 @@ def plan_pin_reference(pin_item, obj=None):
     return obj, old_vg, current_vg, encode_pin_pair(obj.name, current_vg)
 
 
+def resolve_pin_readonly(pin_item) -> "bpy.types.Object | None":
+    """Return a warm, still-owned pin object without scanning or changing RNA."""
+    uid = getattr(pin_item, "object_uuid", "")
+    name = _cache.get(uid)
+    if not name:
+        return None
+    obj = bpy.data.objects.get(name)
+    if (obj is None or obj.get(_OBJ_UUID_KEY) != uid
+            or _owner_session_uids.get(uid) != int(obj.session_uid)):
+        return None
+    return obj
+
+
 def resolve_pin(pin_item) -> "bpy.types.Object | None":
     """Resolve a PinVertexGroupItem's object by UUID, syncing stale names."""
     plan = plan_pin_reference(pin_item)
@@ -324,6 +389,9 @@ def compute_vg_hash(obj: bpy.types.Object, vg_name: str) -> int:
     """Compute a 64-bit content hash from vertex/pin indices."""
     if obj.type == "CURVE":
         return _hash_indices(_get_curve_pin_indices(obj, vg_name))
+    if obj.type == "CURVES":
+        from .hair_curves import pin_indices
+        return _hash_indices(pin_indices(obj, vg_name))
     return _hash_indices(_get_vg_indices(obj, vg_name))
 
 
@@ -337,6 +405,10 @@ def _iter_vg_candidates(obj: bpy.types.Object):
             if key.startswith("_pin_"):
                 name = key[5:]
                 yield name, _hash_indices(_get_curve_pin_indices(obj, name))
+    elif obj.type == "CURVES":
+        from .hair_curves import pin_indices, pin_names
+        for name in pin_names(obj):
+            yield name, _hash_indices(pin_indices(obj, name))
 
 
 def _vg_slot_exists(obj: bpy.types.Object, vg_name: str) -> bool:
@@ -348,6 +420,9 @@ def _vg_slot_exists(obj: bpy.types.Object, vg_name: str) -> bool:
         return obj.vertex_groups.get(vg_name) is not None
     if obj.type == "CURVE":
         return obj.get(f"_pin_{vg_name}") is not None
+    if obj.type == "CURVES":
+        from .hair_curves import pin_exists
+        return pin_exists(obj, vg_name)
     return False
 
 
@@ -402,6 +477,21 @@ def resolve_vg_name(obj: bpy.types.Object, stored_name: str, stored_hash: int) -
 
 _prev_names: dict[str, str] = {}  # uuid -> last known name
 _duplicate_detected: list[bool] = [False]  # set by handler, consumed after loop
+_depsgraph_sync_suspend_depth = 0
+
+
+@contextmanager
+def suspend_depsgraph_uuid_sync():
+    """Suppress full-scene depsgraph UUID scans during batch authoring."""
+    global _depsgraph_sync_suspend_depth
+    _depsgraph_sync_suspend_depth += 1
+    try:
+        yield
+    finally:
+        _depsgraph_sync_suspend_depth = max(0, _depsgraph_sync_suspend_depth - 1)
+
+
+_last_object_count: int = -1
 
 
 @bpy.app.handlers.persistent
@@ -416,6 +506,9 @@ def _on_depsgraph_update(scene, depsgraph):
     per-update duplicate checks are O(1) instead of O(M), giving
     O(N+M) total instead of the previous O(N*M).
     """
+    from .capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active() or _depsgraph_sync_suspend_depth > 0:
+        return
     # During animation playback objects are never renamed or duplicated,
     # yet a frame change reports every animated object as updated — which
     # would run the full O(N+M) rename/duplicate scan on every frame for
@@ -424,23 +517,66 @@ def _on_depsgraph_update(scene, depsgraph):
     screen = getattr(bpy.context, "screen", None)
     if screen is not None and screen.is_animation_playing:
         return
-    # Fast path: skip the O(M) index build when no object was updated.
-    has_object_update = False
+    global _last_object_count
+    # Fast path: skip the O(M) index build when no object was updated, OR when
+    # object count is unchanged and every updated object is already a known
+    # owner with unchanged name (e.g. pose-bone rotation or object transform drag).
+    cur_obj_count = len(bpy.data.objects)
+    # Some Blender builds do not publish VertexGroup.name via msgbus. The
+    # depsgraph identifies changed objects, so compare only their group names.
     for update in depsgraph.updates:
-        if isinstance(update.id, bpy.types.Object):
-            has_object_update = True
+        try:
+            obj = update.id
+            if (not isinstance(obj, bpy.types.Object) or obj.type != "MESH"
+                    or not update.is_updated_geometry):
+                continue
+            obj = obj.original
+            uid = _safe_obj_uuid(obj)
+            session_uid = int(obj.session_uid)
+            if not uid or _owner_session_uids.get(uid) != session_uid:
+                continue
+            names = tuple(vg.name for vg in obj.vertex_groups)
+            previous = _vertex_group_names.get(session_uid)
+            _vertex_group_names[session_uid] = names
+            if previous is not None and previous != names:
+                _queue_pin_name_reconciliation()
+        except (ReferenceError, AttributeError):
+            continue
+    has_object_update = False
+    needs_full_scan = (cur_obj_count != _last_object_count)
+    for update in depsgraph.updates:
+        try:
+            update_id = update.id
+        except ReferenceError:
+            continue
+        if not isinstance(update_id, bpy.types.Object):
+            continue
+        has_object_update = True
+        if needs_full_scan:
             break
-    if not has_object_update:
+        try:
+            obj = update_id.original
+            uid = _safe_obj_uuid(obj)
+            if uid:
+                if (_owner_session_uids.get(uid) != int(obj.session_uid)
+                        or _prev_names.get(uid) != obj.name):
+                    needs_full_scan = True
+                    break
+        except (ReferenceError, UnicodeDecodeError):
+            needs_full_scan = True
+            break
+    if not has_object_update or not needs_full_scan:
         return
+    _last_object_count = cur_obj_count
 
     # Build a UUID -> owner index once: O(M). Copies carry custom properties,
     # but names and collection iteration order cannot identify their source.
     # Retain a previously observed live Blender ID; leave cold ambiguity intact.
     by_uuid: dict[str, list[bpy.types.Object]] = {}
     for obj in bpy.data.objects:
-        uid = obj.get(_OBJ_UUID_KEY)
+        uid = _safe_obj_uuid(obj)
         if uid:
-            by_uuid.setdefault(str(uid), []).append(obj)
+            by_uuid.setdefault(uid, []).append(obj)
 
     uuid_index: dict[str, bpy.types.Object | None] = {}
     for uid, objs in by_uuid.items():
@@ -450,7 +586,11 @@ def _on_depsgraph_update(scene, depsgraph):
             # Cold ambiguity: do not mutate either UUID or displayed membership.
             # Public consumers will refuse instead of choosing a shorter name.
             continue
-        _remember_uuid_owner(uid, owner)
+        try:
+            _remember_uuid_owner(uid, owner)
+        except (ReferenceError, UnicodeDecodeError):
+            uuid_index.pop(uid, None)
+            continue
         if len(objs) == 1:
             continue
         # Strip UUID from every non-owner now — the copy may not
@@ -460,28 +600,35 @@ def _on_depsgraph_update(scene, depsgraph):
         for o in objs:
             if o == owner:
                 continue
-            if _is_writable(o):
-                del o[_OBJ_UUID_KEY]
-                _duplicate_detected[0] = True
+            try:
+                if _is_writable(o):
+                    del o[_OBJ_UUID_KEY]
+                    _duplicate_detected[0] = True
+            except ReferenceError:
+                continue
 
-    # Prune _prev_names for deleted objects.  The index already contains
-    # every live UUID, so anything absent is stale.
-    stale = [u for u in (_prev_names.keys() | _owner_session_uids.keys())
+    # Prune _prev_names / _cache / _owner_session_uids for deleted objects.
+    # The index already contains every live UUID, so anything absent is stale.
+    stale = [u for u in (_prev_names.keys() | _owner_session_uids.keys() | _cache.keys())
              if u not in uuid_index]
     for u in stale:
         _prev_names.pop(u, None)
         _cache.pop(u, None)
-        _owner_session_uids.pop(u, None)
+        session_uid = _owner_session_uids.pop(u, None)
+        _vertex_group_names.pop(session_uid, None)
 
     renamed = False
     for update in depsgraph.updates:
-        if not isinstance(update.id, bpy.types.Object):
+        try:
+            update_id = update.id
+            if not isinstance(update_id, bpy.types.Object):
+                continue
+            obj = update_id.original
+            uid = _safe_obj_uuid(obj)
+        except ReferenceError:
             continue
-        obj = update.id.original
-        uid = obj.get(_OBJ_UUID_KEY)
         if not uid:
             continue
-        uid = str(uid)
         # Duplicate check: O(1) lookup.  uuid_index's owner was
         # already resolved above via a live session ID; anything else is a
         # copy whose UUID the collision pass should have stripped.
@@ -490,19 +637,26 @@ def _on_depsgraph_update(scene, depsgraph):
         owner = uuid_index.get(uid)
         if owner is None:
             continue
-        if owner != obj:
-            if _is_writable(obj):
-                del obj[_OBJ_UUID_KEY]
-                _duplicate_detected[0] = True
+        try:
+            if owner != obj:
+                if _is_writable(obj):
+                    del obj[_OBJ_UUID_KEY]
+                    _duplicate_detected[0] = True
+                continue
+            # Genuine rename or first encounter
+            obj_name = obj.name
+        except (ReferenceError, UnicodeDecodeError):
             continue
-        # Genuine rename or first encounter
         prev = _prev_names.get(uid)
-        if prev != obj.name:
-            _cache[uid] = obj.name
-            _sync_all_names(uid, obj.name)
+        if prev != obj_name:
+            _cache[uid] = obj_name
+            # Only a known prior name establishes an actual rename.  After a
+            # cold start or Undo boundary, first observation of every object
+            # must not trigger _sync_all_names for the whole scene (O(N^2)).
             if prev is not None:
+                _sync_all_names(uid, obj_name)
                 renamed = True
-        _prev_names[uid] = obj.name
+        _prev_names[uid] = obj_name
 
     if _duplicate_detected[0]:
         _duplicate_detected[0] = False
@@ -525,43 +679,112 @@ def _on_depsgraph_update(scene, depsgraph):
 
 @bpy.app.handlers.persistent
 def _clear_uuid_runtime_identity(*_args):
-    """RNA IDs may be replaced by load/Undo/Redo; never carry hot authority over."""
+    """RNA IDs may be replaced by load; never carry hot authority over."""
+    global _depsgraph_sync_suspend_depth, _last_object_count
     _prev_names.clear()
     _cache.clear()
     _owner_session_uids.clear()
+    _vertex_group_names.clear()
     _duplicate_detected[0] = False
+    _depsgraph_sync_suspend_depth = 0
+    _last_object_count = -1
+
+
+_vertex_group_msgbus_owner = object()
+
+
+def _subscribe_vertex_group_names():
+    bpy.msgbus.clear_by_owner(_vertex_group_msgbus_owner)
+    bpy.msgbus.subscribe_rna(
+        key=(bpy.types.VertexGroup, "name"),
+        owner=_vertex_group_msgbus_owner,
+        args=(),
+        notify=_queue_pin_name_reconciliation,
+    )
+
+
+def _queue_pin_name_reconciliation():
+    if not bpy.app.timers.is_registered(_reconcile_pin_names):
+        bpy.app.timers.register(_reconcile_pin_names, first_interval=0.0)
+
+
+def _reconcile_pin_names():
+    """Follow vertex-group renames once after Blender emits a name change."""
+    from .capture_origin import is_timeline_batch_active
+    if is_timeline_batch_active() or getattr(bpy.data, "objects", None) is None:
+        return 0.1
+    from ..models.groups import iterate_object_groups
+    changed = False
+    for scene in bpy.data.scenes:
+        for group in iterate_object_groups(scene):
+            for pin in group.pin_vertex_groups:
+                try:
+                    obj = resolve_pin_readonly(pin)
+                    if obj is None and pin.object_uuid:
+                        obj = get_object_by_uuid(pin.object_uuid)
+                    if obj is None:
+                        continue
+                    _, vg_name = decode_stored_pin_identifier(pin.name)
+                    if not _vg_slot_exists(obj, vg_name):
+                        old_name = pin.name
+                        resolve_pin(pin)
+                        changed = changed or pin.name != old_name
+                except (PinReferenceError, ValueError, RuntimeError, ReferenceError):
+                    continue
+    if changed:
+        from .utils import redraw_all_windows
+        redraw_all_windows("VIEW_3D")
+        redraw_all_windows("PROPERTIES")
+    return None
+
+
+def _warm_uuid_after_register():
+    # add-on registration runs under RestrictBlend and cannot read bpy.data.
+    if getattr(bpy.data, "objects", None) is None:
+        return 0.1
+    _warm_unambiguous_uuid_cache()
+    return None
+
+
+@bpy.app.handlers.persistent
+def _warm_uuid_runtime_identity(*_args):
+    """Index unambiguous owners and restore subscriptions after ID reloads."""
+    _warm_unambiguous_uuid_cache()
+    _subscribe_vertex_group_names()
 
 
 def _identity_boundary_handlers():
-    return (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre,
-            bpy.app.handlers.redo_pre)
+    # Undo/Redo restores IDs in place (same Object/session_uid) and usually
+    # restores the same names.  Retaining the hot name/owner caches makes the
+    # post-undo depsgraph rename check O(1) per updated object instead of a
+    # full-scene UUID rebuild and rename propagation on every Ctrl+Z.
+    return (bpy.app.handlers.load_pre,)
 
 
 def register():
-    """Register the rename detection handler."""
-    handlers = bpy.app.handlers.depsgraph_update_post
-    # Drop any stale copies left by a previous reload (function identity
-    # changes across reloads, so `in` alone wouldn't find them).
-    for h in list(handlers):
-        if getattr(h, "__name__", "") == "_on_depsgraph_update":
-            handlers.remove(h)
-    handlers.append(_on_depsgraph_update)
+    """Register the rename detection handler with strict ownership isolation."""
+    from .handler_utils import register_handler
+    register_handler(bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update)
     _clear_uuid_runtime_identity()
     for boundary in _identity_boundary_handlers():
-        for h in list(boundary):
-            if getattr(h, "__name__", "") == "_clear_uuid_runtime_identity":
-                boundary.remove(h)
-        boundary.append(_clear_uuid_runtime_identity)
+        register_handler(boundary, _clear_uuid_runtime_identity)
+    for boundary in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        register_handler(boundary, _warm_uuid_runtime_identity)
+    _subscribe_vertex_group_names()
+    if not bpy.app.timers.is_registered(_warm_uuid_after_register):
+        bpy.app.timers.register(_warm_uuid_after_register, first_interval=0.0)
 
 
 def unregister():
-    """Unregister the rename detection handler."""
-    handlers = bpy.app.handlers.depsgraph_update_post
-    for h in list(handlers):
-        if getattr(h, "__name__", "") == "_on_depsgraph_update":
-            handlers.remove(h)
-    for boundary in _identity_boundary_handlers():
-        for h in list(boundary):
-            if getattr(h, "__name__", "") == "_clear_uuid_runtime_identity":
-                boundary.remove(h)
+    """Unregister only this add-on's rename detection handlers."""
+    from .handler_utils import unregister_handler
+    unregister_handler(bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update)
+    for boundary in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        unregister_handler(boundary, "_clear_uuid_runtime_identity")
+    for boundary in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        unregister_handler(boundary, _warm_uuid_runtime_identity)
+    bpy.msgbus.clear_by_owner(_vertex_group_msgbus_owner)
+    for timer in (_warm_uuid_after_register, _reconcile_pin_names):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
     _clear_uuid_runtime_identity()

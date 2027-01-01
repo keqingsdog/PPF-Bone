@@ -751,7 +751,7 @@ def trigger_full_reload_now():
 
 
 
-_RESTART_STATE_KEY = "_ppf_restart_servers"
+_RESTART_STATE_KEY = "_s1_restart_servers"
 
 
 def _save_server_state_before_reload():

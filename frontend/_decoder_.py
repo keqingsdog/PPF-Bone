@@ -31,7 +31,7 @@ _PIN_WEIGHT_EPS = 1e-4
 _DEFAULT_FIX_WEIGHT_THRESHOLD = 0.5
 
 
-def _apply_static_deformation(pin, vert_frames, solver_fps):
+def _apply_static_deformation(pin, vert_frames, solver_fps, rows=slice(None)):
     """One Static clock and native position target for full or selected rows.
 
     The first frame is the rest pose. Subsequent deltas compose at the
@@ -42,7 +42,7 @@ def _apply_static_deformation(pin, vert_frames, solver_fps):
     times = [k / solver_fps for k in range(n_frames)]
     for k in range(n_frames - 1):
         delta = np.ascontiguousarray(
-            vert_frames[k + 1] - vert_frames[k], dtype=np.float64,
+            vert_frames[k + 1, rows] - vert_frames[k, rows], dtype=np.float64,
         )
         pin.move_by(
             delta,
@@ -498,6 +498,7 @@ class BlenderApp:
         self._report_progress(0.82, "Applying invisible colliders...")
         param_decoder.apply_invisible_colliders(self._scene, verbose=self._verbose)
         param_decoder.apply_force_field(self._scene, verbose=self._verbose)
+        param_decoder.apply_fluid_sim(self._scene, verbose=self._verbose)
         param_decoder.prepare_automatic_parent_anchors(self._scene)
         self._report_progress(0.84, "Building scene: preparing objects...")
         self._fixed_scene = self._scene.build(
@@ -514,7 +515,11 @@ class BlenderApp:
         if solver_mode != "strict":
             raise ValueError("animation solver_mode is no longer supported")
         self._fixed_scene._solver_mode = solver_mode
+        self._fixed_scene._ppf_escape_enabled = param_decoder.ppf_escape_request is not None
         bone_receipt = param_decoder.apply_bones(self._fixed_scene)
+        from ._ppf_escape_ import configure_session, resolve_request
+        escape_config = resolve_request(param_decoder.ppf_escape_request, bone_receipt, self._fixed_scene)
+        self._fixed_scene._ppf_escape_finish_priority = (escape_config or {}).get("finish_priority") is True
         from ._pdrd_object_motion_ import install as install_pdrd_object_motion
         install_pdrd_object_motion(self._fixed_scene, param_decoder._data)
         if getattr(self._fixed_scene, "_mixed_anchor_rows", None):
@@ -541,6 +546,7 @@ class BlenderApp:
         if bone_receipt is not None:
             from ._blender_bones_ import write_receipt
             self._blender_bone_bindings = write_receipt(self._fixed_session, bone_receipt)
+        configure_session(self._fixed_session.info.path, escape_config)
         self._report_progress(0.99, "Saving build state...")
         self._persist_app_state()
         self._report_progress(1.0, "Build decode complete.")
@@ -668,6 +674,8 @@ class ParamDecoder:
         from . import _cbor_bridge_ as _cbor
 
         self._data = _cbor.load_param_file(filepath)
+        from ._ppf_escape_ import parse_request
+        self.ppf_escape_request = parse_request(self._data)
         from ._restoring_curves_ import validate_author
         self.restoring_curves = self._data.get("restoring_curves_v1")
         validate_author(self.restoring_curves)
@@ -790,6 +798,7 @@ class ParamDecoder:
         anim_times = self._data.get("param_anim_times")
         if anim_times:
             scene.set_param_anim_times(list(anim_times))
+        from . import _object_contact_lengths_ as object_contact_lengths
         for group_position, group_entry in enumerate(self._data["group"]):
             params, objects = group_entry[0], group_entry[1]
             # Third tuple slot holds UUIDs aligned with ``objects``.
@@ -797,12 +806,15 @@ class ParamDecoder:
             # windows) are keyed on UUID by the encoder.
             _rust.validate_param_group_has_uuids(len(group_entry))
             obj_uuids = group_entry[2]
+            contact_by_object = object_contact_lengths.decode(params, obj_uuids, anim_times)
             for obj_name, obj_uuid in zip(objects, obj_uuids):
                 _rust.validate_param_object_uuid(obj_name, obj_uuid)
                 if verbose:
                     print(f"*** name: {obj_name} (uuid={obj_uuid}) ***")
                 obj = scene.select(obj_uuid)
                 obj.param.clear_all()
+                if contact_by_object is not None:
+                    object_contact_lengths.apply(obj, contact_by_object[obj_uuid])
                 mixed = getattr(obj, "_mixed_mesh", None)
                 if mixed is not None and getattr(mixed, "weight_fields", None):
                     mixed.weight_times = tuple(anim_times or ())
@@ -811,6 +823,8 @@ class ParamDecoder:
                 # of the payload is one group, so its position names it.
                 obj.group(f"addon-group-{group_position}")
                 for key, val in params.items():
+                    if key == object_contact_lengths.FIELD:
+                        continue
                     if verbose:
                         print(f"  {key}: {val}")
                     if key == "velocity":
@@ -2553,6 +2567,39 @@ class ParamDecoder:
             print(f"=== Force field: {len(ff.get('grids', []))} grid(s), "
                   f"{len(ff.get('scripts', []))} script(s) ===")
 
+    def apply_fluid_sim(self, scene, verbose: bool = False):
+        """Give the scene the add-on's fluid sims, through ``scene.fluid_sim``."""
+        payload = self._data.get("fluid_sim")
+        if not payload:
+            return
+        unknown = sorted(set(payload) - {"sims"})
+        if unknown:
+            raise ValueError(f"the fluid sims arrived with unknown entries {unknown}")
+        for given in payload["sims"]:
+            args = dict(given)
+            objects = args.pop("objects", [])
+            emitters = args.pop("emitters", [])
+            strands = dict(args.pop("strand_diameter", {}))
+            sim = scene.fluid_sim.add(args.pop("name"), **args)
+            for name in objects:
+                sim.influence(name, strand_diameter=strands.pop(name, None))
+            if strands:
+                raise ValueError(
+                    f"fluid sim '{sim.name}' has a strand diameter for objects it does not "
+                    f"influence: {sorted(strands)}"
+                )
+            for k, entry in enumerate(emitters):
+                e = dict(entry)
+                what = f"fluid sim '{sim.name}': emitter {e.get('name', k)!r}"
+                V = _wire_array(e.pop("vert"), "<f4", (3,), f"{what}: vert")
+                F = _wire_array(e.pop("face"), "<u4", (3,), f"{what}: face")
+                transforms = e.pop("transforms", None)
+                if transforms is not None:
+                    transforms = _wire_array(transforms, "<f4", (3, 4), f"{what}: transforms")
+                sim.emitter(V, F, transforms=transforms, **e)
+        if verbose:
+            print(f"=== Fluid Simulator: {len(payload['sims'])} sim(s) ===")
+
     def apply_invisible_colliders(self, scene, verbose: bool = False):
         """Create invisible wall and sphere colliders on the scene from the loaded pickle data.
 
@@ -2592,6 +2639,33 @@ class ParamDecoder:
                 sphere.transform_to(kf["position"], kf["radius"], kf["time"])
             if verbose:
                 print(f"  Sphere: pos={s['position']}, r={s['radius']}, inv={s.get('invert')}, hemi={s.get('hemisphere')}, kf={len(keyframes)}")
+
+
+def _joined_bytes(value, what: str) -> bytes:
+    """A byte string sent whole or as a list of chunks."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, list):
+        for i, chunk in enumerate(value):
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError(f"{what}: chunk {i} is {type(chunk).__name__}, not bytes")
+        return b"".join(value)
+    raise ValueError(f"{what} is {type(value).__name__}; expected bytes or a list of bytes")
+
+
+def _wire_array(value, dtype: str, tail: tuple, what: str):
+    """An array sent as raw bytes (whole or in chunks) or as nested lists."""
+    import numpy as np
+
+    if isinstance(value, (bytes, bytearray)) or (
+        isinstance(value, list) and value and isinstance(value[0], (bytes, bytearray))
+    ):
+        data = _joined_bytes(value, what)
+        row = 4 * int(np.prod(tail))
+        if len(data) % row:
+            raise ValueError(f"{what} is {len(data)} bytes, not a whole number of {row}-byte rows")
+        return np.frombuffer(data, dtype=dtype).reshape(-1, *tail)
+    return np.asarray(value)
 
 
 def _apply_common_collider_params(collider, spec, kind):
@@ -3629,6 +3703,21 @@ class SceneDecoder:
         transform_anim = obj.get("transform_animation", None)
         static_ops = obj.get("static_ops", []) or []
         static_deform = obj.get("static_deform_animation", None)
+        painted = None
+        loki_mode = False
+        if soft_stiffness is not None:
+            from ._soft_static_ import loki_pins, painted_pins
+
+            document = obj.get("static_soft_compliance_v1")
+            loki_mode = isinstance(document, dict) and "loki_surface_density_kg_m2" in document
+            if loki_mode:
+                painted = loki_pins(document, local_vert, face, transform, name)
+            else:
+                soft_stiffness = float(soft_stiffness)
+                if not np.isfinite(soft_stiffness) or soft_stiffness <= 0.0:
+                    raise ValueError(f"STATIC '{name}' soft stiffness must be finite and strictly positive.")
+                if "static_soft_compliance_v1" in obj:
+                    painted = painted_pins(document, soft_stiffness, vert, face, name)
         _rust.validate_static_anim_xor_ops(
             name,
             transform_anim is not None,
@@ -3688,63 +3777,47 @@ class SceneDecoder:
             )
             return _o, rest_t
 
-        def _driven_pin(_o):
-            """Pin holder for a collider that moves. Every one of its vertices is
-            prescribed by the user's animation, and an ordinary (non-pull) pin is
-            now an exact Dirichlet boundary condition, so no marking is needed:
-            the solver eliminates these DOF and the collider tracks its keyframes
-            exactly instead of being pushed off them by contact.
-
-            With soft constraints the same vertices are held by Hookean springs
-            instead: the DOF stay in the system and the pin contributes
-            ``force = k * (target - x)`` with Hessian ``k * I``, so contact can
-            push the collider off its animated path where it pushes harder than
-            ``k``. That is what a group asks for when its geometry closes onto
-            cloth harder than the cloth can escape.
-            """
-            _p = _o.pin()
-            if soft_stiffness is not None:
-                _k = float(soft_stiffness)
-                if not _k > 0.0:
-                    # `pull_w == 0` is the solver's fix/pull discriminator, so
-                    # this would hand back an exact pin under a soft label.
-                    raise ValueError(
-                        f"STATIC '{name}' soft-constraint stiffness {_k} must "
-                        "be strictly positive; zero is how the solver spells "
-                        "an exact pin."
-                    )
-                _p.pull(_k)
-            return _p
+        def _driven_pins(_o):
+            """Create disjoint Dirichlet and quasistatic holders for one track."""
+            if painted is None:
+                pin = _o.pin()
+                if soft_stiffness is not None:
+                    pin.pull(soft_stiffness)
+                return [(pin, slice(None))]
+            hard, soft, values = painted
+            holders = []
+            if len(hard):
+                holders.append((_o.pin(hard.tolist()), hard))
+            if len(soft):
+                pin = _o.pin(soft.tolist())
+                if loki_mode:
+                    pin.pull_loki_mass(values)
+                else:
+                    pin.pull(soft_stiffness).pull_per_vertex(values)
+                holders.append((pin, soft))
+            return holders
 
         if transform_anim is not None:
-            # Case 1: Blender keyframes drive the pose. The simulator
-            # enforces the pin as a soft constraint, so its output
-            # vertices drift slightly from the input keyframes. The
-            # dynamics were resolved against the drifted positions, so
-            # we must display those — not the keyframes — to keep the
-            # collider visually consistent with the cloth. Include in
-            # output PC2.
             _obj, rest_translation = _setup_pin_shell()
-            _driven_pin(_obj).transform_keyframes(
-                local_vert=local_vert,
-                # Frame offsets on the wire; seconds derived from the Param
-                # payload's fps (the Time-Scaled solver rate).
-                times=[float(o) / solver_fps
-                       for o in transform_anim["frame_offset"]],
-                translations=transform_anim["translation"],
-                quaternions=transform_anim["quaternion"],
-                scales=transform_anim["scale"],
-                segments=transform_anim.get("segments", []),
-                rest_translation=rest_translation,
-            )
+            times = [float(offset) / solver_fps for offset in transform_anim["frame_offset"]]
+            for pin, rows in _driven_pins(_obj):
+                pin.transform_keyframes(
+                    local_vert=np.asarray(local_vert)[rows],
+                    times=times,
+                    translations=transform_anim["translation"],
+                    quaternions=transform_anim["quaternion"],
+                    scales=transform_anim["scale"],
+                    segments=transform_anim.get("segments", []),
+                    rest_translation=rest_translation,
+                )
             return _obj
         if static_ops:
             # Case 2: UI-assigned move/spin/scale ops. Blender has no
             # fcurves, so the remote sim is the source of truth (include
             # in output so PC2 can play it back).
             _obj, _ = _setup_pin_shell()
-            pin = _driven_pin(_obj)
-            for op in static_ops:
+
+            def apply_op(pin, op):
                 # Frame offsets on the wire -> seconds via the Param fps.
                 t_start = float(op["frame_offset_start"]) / solver_fps
                 t_end = float(op["frame_offset_end"]) / solver_fps
@@ -3781,6 +3854,10 @@ class SceneDecoder:
                     )
                 else:
                     _rust.validate_static_op_type(op["op_type"])
+
+            for pin, _ in _driven_pins(_obj):
+                for op in static_ops:
+                    apply_op(pin, op)
             return _obj
         if static_deform is not None:
             # Case 3: per-frame depsgraph-baked vertex stream from the
@@ -3816,11 +3893,12 @@ class SceneDecoder:
                     f"{len(local_vert)}"
                 )
             _obj, _ = _setup_pin_shell()
-            pin = _driven_pin(_obj)
-            _apply_static_deformation(pin, vert_frames, solver_fps)
+            for pin, rows in _driven_pins(_obj):
+                _apply_static_deformation(pin, vert_frames, solver_fps, rows)
             return _obj
         # Case 4: rest-pose static (never moves).
-        if is_stitch_endpoint or soft_stiffness is not None:
+        has_soft_vertices = soft_stiffness is not None and (painted is None or painted[1].size > 0)
+        if is_stitch_endpoint or has_soft_vertices:
             # A soft constraint promotes for the same structural reason a
             # cross-stitch endpoint does: the thing being softened is the pin,
             # and a non-promoted rest-pose static has none (it is a disjoint
@@ -3846,7 +3924,7 @@ class SceneDecoder:
             # Carries no operations, so its pins never move: every vertex is
             # held at its rest pose, exactly when the pin is a fix and by a
             # spring of the group's stiffness when soft constraints are on.
-            _driven_pin(_obj)
+            _driven_pins(_obj)
             # A promoted STATIC is a cross-stitch TARGET (a collider), never a
             # CIPC stitch SOURCE. The encoder auto-detects intra-mesh
             # loose-edge stitches for any mesh (mesh.py:detect_stitch_edges),

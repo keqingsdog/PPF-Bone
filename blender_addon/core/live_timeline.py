@@ -89,7 +89,7 @@ def _reset_on_load(*_args):
 
 
 class PPF_OT_ResumeLiveFollow(Operator):
-    bl_idname = "ppf.resume_live_follow"
+    bl_idname = "s1_ppf.resume_live_follow"
     bl_label = "恢复实时跟随"
     bl_description = "重新跟随最新回传的模拟帧"
 
@@ -127,27 +127,18 @@ class PPF_OT_ResumeLiveFollow(Operator):
 
 
 def register():
+    from .handler_utils import register_handler
     reset()
-    for handlers, handler in (
-        (bpy.app.handlers.frame_change_post, _observe_frame_change),
-        (bpy.app.handlers.load_post, _reset_on_load),
-    ):
-        for old in list(handlers):
-            if getattr(old, "__name__", "") == handler.__name__:
-                handlers.remove(old)
-        handlers.append(handler)
+    register_handler(bpy.app.handlers.frame_change_post, _observe_frame_change)
+    register_handler(bpy.app.handlers.load_post, _reset_on_load)
     _ppf_i18n.register_class(PPF_OT_ResumeLiveFollow)
 
 
 def unregister():
+    from .handler_utils import unregister_handler
     reset()
-    for handlers, name in (
-        (bpy.app.handlers.frame_change_post, "_observe_frame_change"),
-        (bpy.app.handlers.load_post, "_reset_on_load"),
-    ):
-        for handler in list(handlers):
-            if getattr(handler, "__name__", "") == name:
-                handlers.remove(handler)
+    unregister_handler(bpy.app.handlers.frame_change_post, _observe_frame_change)
+    unregister_handler(bpy.app.handlers.load_post, _reset_on_load)
     try:
         bpy.utils.unregister_class(PPF_OT_ResumeLiveFollow)
     except RuntimeError:

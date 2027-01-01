@@ -1,6 +1,6 @@
 """Origins of installed animation, independent of the next Transfer."""
 
-CURVE_START_FRAME = "_ppf_curve_start_frame_v1"
+CURVE_START_FRAME = "_s1_curve_start_frame_v1"
 
 
 def _mesh_and_bone_origins(scene):
@@ -11,7 +11,7 @@ def _mesh_and_bone_origins(scene):
     origins = {int(index["receipt"]["start_frame"])} if index is not None else set()
     for obj in scene.objects:
         for mod in obj.modifiers:
-            if mod.type == "MESH_CACHE" and mod.name == "ContactSolverCache" and mod.filepath:
+            if mod.type == "MESH_CACHE" and mod.name == "SHOWER1ContactSolverCache" and mod.filepath:
                 origins.add(int(mod.frame_start))
     return origins
 
