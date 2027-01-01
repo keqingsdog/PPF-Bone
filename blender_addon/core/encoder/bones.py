@@ -1474,10 +1474,11 @@ def sample_prepared_bones_steps(context, state, fps, start_frame, plan, *, chunk
                 yield ("Sampling bone motion: {done}/{total} frames", frame_count, frame_count)
             return finish_transport_bones(plan)
         from ..frame_time import set_scene_frame
-        from .sampling_scope import needs_view_layer_update, sampling_fast_scope
+        from .sampling_scope import IsolationBudget, needs_view_layer_update, sampling_fast_scope
         scene = context.scene
         previous, subframe = scene.frame_current, scene.frame_subframe
         rest_cache = {}
+        isolation_budget = IsolationBudget()
         dynamic_anchors = [request for request in anchors.values()
                            if id(request) not in static_anchors]
         dynamic_roots = [entry for entry in roots if id(entry[3]) not in static_roots]
@@ -1489,7 +1490,7 @@ def sample_prepared_bones_steps(context, state, fps, start_frame, plan, *, chunk
                 # Transfer and Run must evaluate every frame in exactly the same
                 # isolation scope: display modifiers are hidden only around
                 # this single evaluated frame and restored immediately after.
-                with sampling_fast_scope(context, isolate_display=True):
+                with sampling_fast_scope(context, isolate_display=True, isolation_budget=isolation_budget):
                     scene.frame_set(sample_frame)
                     if needs_view_layer_update():
                         context.view_layer.update()

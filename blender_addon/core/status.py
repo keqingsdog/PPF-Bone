@@ -153,7 +153,8 @@ class RemoteStatus(Enum):
             RemoteStatus.UNKNOWN: "ERROR",
             RemoteStatus.PROTOCOL_VERSION_MISMATCH: "ERROR",
         }
-        return icons.get(self, "INFO_LARGE")
+        # INFO_LARGE is unavailable in Blender 4.2 and aborts panel drawing.
+        return icons.get(self, "INFO")
 
 
 @dataclass

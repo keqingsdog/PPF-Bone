@@ -46,6 +46,13 @@ _AXIS_MAP = {"X": 0, "Y": 1, "Z": 2}
 _AXIS_NAMES = ("X", "Y", "Z")
 
 
+def invalidate_fluid_overlay():
+    """Discard only the pre-run grid; fetched flow and tracer caches stay intact."""
+    _preview_cache["key"] = None
+    _preview_cache["data"] = None
+    _hud_state["grid_legend"] = None
+
+
 def _line_shader(smooth: bool = False):
     name = "SMOOTH_COLOR" if smooth else "UNIFORM_COLOR"
     try:
@@ -185,6 +192,9 @@ def _draw_preview_grid(context, state):
     frac = float(state.fluid_grid_position)
     _, pv, _ = get_cache_versions()
     key = (
+        context.scene.as_pointer(),
+        int(state.overlay_version),
+        sim.as_pointer(),
         sim.name,
         sim.cell_from,
         round(float(sim.cell_size), 6),

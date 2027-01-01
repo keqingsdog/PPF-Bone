@@ -1,7 +1,7 @@
 """Explicit Bone MASS: uniform-point PDRD total mass; legacy absent is untouched."""
 from copy import copy,deepcopy
 from dataclasses import dataclass
-import json,math,os,struct,uuid
+import json,math,numbers,os,struct,uuid
 import numpy as np
 
 KEY='bone_mass_intent_v1'
@@ -98,6 +98,28 @@ def prepare(fixed,document,param_data):
         plan.append(RowPlan(uid,index,count,target,per_vertex))
     return PreparedIntent(json.dumps(intent,sort_keys=True,separators=(',',':'),allow_nan=False),tuple(plan))
 
+def density_matches(fixed, body_uuid, group_density, author_density):
+    """Permit small derived-density drift only inside a validated MASS transaction."""
+    try:
+        if (isinstance(group_density, (bool, np.bool_)) or not isinstance(group_density, numbers.Real)
+                or isinstance(author_density, (bool, np.bool_)) or not isinstance(author_density, numbers.Real)):
+            return False
+        group_value = float(group_density)
+        author_value = float(author_density)
+        if not math.isfinite(group_value) or not math.isfinite(author_value):
+            return False
+        if group_value <= 0 or author_value <= 0:
+            return False
+        author_f32 = positive_f32(author_value, 'author density')
+        positive_f32(group_value, 'group density')
+    except (ValueError, OverflowError, TypeError):
+        return False
+    if group_value == author_f32:
+        return True
+    return (getattr(fixed, '_bone_mass_transaction_active', False) is True
+            and body_uuid in getattr(fixed, '_bone_mass_density_bodies', ())
+            and math.isclose(group_value, author_f32, rel_tol=2e-6, abs_tol=0.0))
+
 def transaction(fixed,document,param_data,installer):
     if KEY not in document:return installer(fixed,document,param_data)
     if getattr(fixed,'_bone_mass_transaction_active',False):return installer(fixed,document,param_data)
@@ -110,11 +132,13 @@ def transaction(fixed,document,param_data,installer):
             setattr(candidate,name,deepcopy(value))
     candidate._bone_mass_transaction_active=True
     candidate._bone_mass_authority_v1=prepared
+    candidate._bone_mass_density_bodies=frozenset(row.body_uuid for row in prepared.rows)
     candidate._pdrd_body_rows=list(candidate._pdrd_body_rows)
     for row in prepared.rows:candidate._pdrd_body_rows[row.runtime_body_index*23+15]=row.mass_per_vertex_kg
     # Any later strict binding/frame/root/joint failure discards this private state.
     result=installer(candidate,document,param_data)
     del candidate._bone_mass_transaction_active
+    del candidate._bone_mass_density_bodies
     fixed.__dict__.update(candidate.__dict__)
     return result
 

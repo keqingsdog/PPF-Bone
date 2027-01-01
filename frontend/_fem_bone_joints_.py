@@ -63,8 +63,9 @@ def _install_mixed(fixed,document,param_data):
     for r in rows:
         uid=r['body_uuid'];source=[g for g in param_data['group'] if uid in g[2]]
         if len(source)!=1:bb.fail('body_uuid','missing material group')
-        physical=r['physics'];rho=float(physical['density_kg_per_m3'])
-        if float(source[0][0]['density'])!=float(np.float32(rho)):bb.fail('density_kg_per_m3')
+        physical=r['physics'];rho=physical['density_kg_per_m3']
+        from ._bone_mass_authority_ import density_matches
+        if not density_matches(fixed,uid,source[0][0]['density'],rho):bb.fail('density_kg_per_m3')
         B=bb.S@bb.matrix(r['bone_world_matrix_blender'],'bone_world_matrix')
         if uid in native:
             if 'fem_root_control_v1' in r or 'fem_root_control_events_v1' in r:bb.fail('FEM.control','PDRD cannot declare FEM control')

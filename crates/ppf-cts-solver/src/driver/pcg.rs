@@ -5427,6 +5427,15 @@ fn mixed_cuda_device_only(backend: &str, n_cloth: usize, bodies: usize) -> bool 
     )
 }
 
+#[inline]
+fn small_cuda_schur_domain(backend:&str,n_cloth:usize,bodies:usize,device_only:bool,
+    toggle:MixedPrecondToggle)->bool {
+    backend=="cuda" && device_only && (1..=256).contains(&n_cloth)
+        && (1..=4).contains(&bodies) && toggle!=MixedPrecondToggle::Off
+}
+#[inline]
+fn small_cuda_schur_admitted(domain:bool,requested:bool)->bool {domain && requested}
+
 /// Whether the mixed exact-coupling Schur preconditioner may be built.
 ///
 /// Admission mirrors the AMM/ABB admission: `host_iter_allowed` is a hard
@@ -7575,14 +7584,24 @@ unsafe fn solve_rigid_inner<D: Device>(
     let default_mixed_host_precond = mixed_precond_default_enabled(env!("PPF_BACKEND"));
     let schur_toggle = mixed_schur_precond_toggle();
     let schur_verify = std::env::var_os("PPF_MIXED_SCHUR_VERIFY").is_some_and(|v| v == "1");
+    // Independent exception for a small CUDA mixed Schur only. Do not grant
+    // host_iter_allowed to the other host preconditioners or tree modes.
+    let small_schur_candidate = small_cuda_schur_domain(env!("PPF_BACKEND"),reduction.map.n_cloth,bodies,
+            cuda_mixed_device_only,schur_toggle)
+        && !(rigid.body_inverse.is_some() || rigid.body_host_tree.is_some() || rigid.body_factor.is_some()
+                || rigid.body_full_host.is_some() || rigid.mesh_amm_host.is_some()
+                || auto_resident_active || lazy_tree_mode.is_some() || arithmetic_active
+                || fused_joint_product || requested_mode!=0);
+    let small_cuda_schur = small_schur_candidate && small_cuda_schur_admitted(true,
+        std::env::var_os("PPF_MIXED_CUDA_SMALL_SCHUR").is_some_and(|v|v=="1"));
     if should_build_mixed_schur(
         schur_toggle,
-        default_mixed_host_precond,
+        default_mixed_host_precond || small_cuda_schur,
         rigid.body_inverse.is_some(),
         rigid.body_host_tree.is_some(),
-        host_iter_allowed,
+        host_iter_allowed || small_cuda_schur,
     )
-        && host_iter_allowed
+        && (host_iter_allowed || small_cuda_schur)
         && input == RigidSolveInput::NewtonForce
         && resident_without_hard
         && lock.is_none()
@@ -7702,7 +7721,11 @@ unsafe fn solve_rigid_inner<D: Device>(
             || rigid.body_full_host.is_some()
             || (body_base > 0 && bodies > 0))
     {
-        eprintln!(
+        if small_cuda_schur && rigid.mixed_schur_host.is_some() {
+            eprintln!("PPF_MIXED_PRECOND_STATE schur=true small_cuda_schur=true amm=false abb=false body_factor=false body_base={} n_cloth={} bodies={} dim={} needs_proj={} schwarz={} device_only=false host_other_iter_allowed=false host_iter_vector_io_total={}",
+                body_base,reduction.map.n_cloth,bodies,dim,reduction.map.needs_projection(),
+                reduction.staged.reduced_schwarz.active(),mixed_host_iter_vector_io_total());
+        } else { eprintln!(
             "PPF_MIXED_PRECOND_STATE schur={} amm={} abb={} body_factor={} body_base={} n_cloth={} bodies={} dim={} needs_proj={} schwarz={} device_only={} host_iter_vector_io_total={}",
             rigid.mixed_schur_host.is_some(),
             rigid.mesh_amm_host.is_some(),
@@ -7716,7 +7739,7 @@ unsafe fn solve_rigid_inner<D: Device>(
             reduction.staged.reduced_schwarz.active(),
             cuda_mixed_device_only,
             mixed_host_iter_vector_io_total(),
-        );
+        ); }
     }
 
     if schur_verify {
@@ -11282,6 +11305,29 @@ fn pack_shadow_tree(tree:&super::shadow_tree::FreeForest,bodies:usize)->Result<s
 #[cfg(test)]
 mod route3a_pcg_tests {
     use super::*;
+
+    #[test]
+    fn small_cuda_schur_permission_is_narrow_and_does_not_grant_host_iter() {
+        let domain=|backend,cloth,bodies,device_only,toggle|small_cuda_schur_domain(backend,cloth,bodies,device_only,toggle);
+        let d=MixedPrecondToggle::Default;
+        assert!(domain("cuda",1,1,true,d));
+        assert!(domain("cuda",256,4,true,d));
+        for (backend,cloth,bodies,device_only,toggle) in [
+            ("cuda",0,1,true,d),("cuda",257,1,true,d),("cuda",1,0,true,d),
+            ("cuda",1,5,true,d),("host",1,1,true,d),("metal",1,1,true,d),
+            ("cuda",1,1,false,d),("cuda",1,1,true,MixedPrecondToggle::Off),
+        ] {assert!(!domain(backend,cloth,bodies,device_only,toggle));}
+        assert!(!small_cuda_schur_admitted(true,false));
+        assert!(small_cuda_schur_admitted(true,true));
+        assert!(!small_cuda_schur_admitted(false,true));
+        // A failed or rejected Schur never makes the separate AMM/ABB block
+        // eligible: its original outer host-iteration gate stays false.
+        let host_iter_allowed=!mixed_cuda_device_only_pure("cuda",89,1,false);
+        assert!(!host_iter_allowed);
+        assert!(!(host_iter_allowed && should_build_mixed_amm(MixedPrecondToggle::On,true,false,false)));
+        assert!(!(host_iter_allowed && should_build_mixed_abb(MixedPrecondToggle::On,true,false,false)));
+        assert!(!should_build_mixed_schur(MixedPrecondToggle::Off,true,false,false,true));
+    }
 
     #[test]
     fn route3a_env_switch_parse_defaults_to_zero() {

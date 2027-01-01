@@ -129,8 +129,10 @@ def read_launcher(project_root):
     with open(launcher, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.strip()
-            if windows and line.startswith("set SOLVER_PATH="):
-                solver_path = line[len("set SOLVER_PATH="):]
+            if windows and line.lower().startswith('set "solver_path=') and line.endswith('"'):
+                solver_path = line[len('set "SOLVER_PATH='):-1]
+            elif windows and line.lower().startswith("set solver_path="):
+                solver_path = line[len("set SOLVER_PATH="):].strip('"')
             elif not windows and line.startswith("SOLVER_PATH="):
                 solver_path = line[len("SOLVER_PATH="):].strip('"')
     command = (["cmd", "/c", launcher, "--backend"] if windows
@@ -219,7 +221,6 @@ try:
     group = sheet.vertex_groups.new(name="TopEdge")
     group.add(pinned_idx, 1.0, "REPLACE")
 
-    dh.save_blend(PROBE_DIR, "native_device_real_solve.blend")
     addon = dh.configure_state(
         project_name="native_device_real_solve",
         frame_count=FRAME_COUNT,
@@ -237,11 +238,30 @@ try:
     setattr(ssh_state, PATH_FIELD, REPO)
 
     solvers = {}
+    cache_paths = {}
+    pc2 = __import__(pkg + ".core.pc2", fromlist=["get_pc2_dir"])
+    fetch_identity = __import__(pkg + ".core.fetch_identity",
+                                fromlist=["remember_completed_upload"])
     for device, server_bin, answers in (
         ("CPU", cpu_bin, ("cpu",)),
         ("GPU", gpu_bin, ("cuda", "metal", "rocm")),
     ):
         tag = device.lower()
+        # Each run has its own project and .blend-derived PC2 directory.
+        # Remove the previous modifier, never the previous cache file: on
+        # Windows Blender may still have that PC2 open for reading.
+        for modifier in list(sheet.modifiers):
+            if modifier.type == "MESH_CACHE" and modifier.cache_format == "PC2":
+                sheet.modifiers.remove(modifier)
+        pc2.clear_gap_tracking()
+        project_name = f"native_device_real_solve_{tag}"
+        blend_name = project_name + ".blend"
+        blend_path = os.path.join(os.path.dirname(PROBE_DIR), blend_name)
+        fresh_cache_dir = os.path.join(os.path.dirname(PROBE_DIR), "shower1_data", project_name)
+        if os.path.exists(blend_path) or os.path.exists(fresh_cache_dir):
+            raise RuntimeError(f"{device}: refusing existing blend or cache directory: {blend_path}, {fresh_cache_dir}")
+        addon.state.project_name = project_name
+        dh.save_blend(PROBE_DIR, blend_name)
         expected_dir = conn._expected_target_dir(root, server_bin)
         expected_release = os.path.join(expected_dir, "release")
         port = free_port()
@@ -278,9 +298,19 @@ try:
             )
 
         # ----- C: a real solve ------------------------------------------
+        previous_upload = dh.com._engine.state.pipeline_upload_id
         dh.build_and_wait(data_bytes, param_bytes,
                           message=f"native_device_real_solve:{tag}",
                           timeout=600.0)
+        upload_state = dh.com._engine.state
+        fetch_identity.remember_completed_upload(
+            bpy.context.scene, dh.com.project_name, upload_state, previous_upload)
+        if (not upload_state.pipeline_upload_id
+                or upload_state.pipeline_upload_id == previous_upload
+                or upload_state.pipeline_upload_id != upload_state.server_upload_id
+                or fetch_identity.recorded_upload(bpy.context.scene, dh.com.project_name)
+                != upload_state.pipeline_upload_id):
+            raise RuntimeError(f"{device}: completed upload identity was not confirmed")
         dh.run_and_wait(timeout=900.0)
         solver_state = dh.facade.engine.state.solver.name
         # The project directory the server reported to the add-on's OWN polls.
@@ -291,6 +321,14 @@ try:
         dh.settle_idle(timeout=15.0)
         dh.fetch_and_drain()
         pc2_path = dh.find_pc2_for(sheet)
+        if pc2_path:
+            actual_cache = os.path.normcase(os.path.abspath(pc2_path))
+            expected_cache_dir = os.path.normcase(os.path.abspath(fresh_cache_dir))
+            if os.path.dirname(actual_cache) != expected_cache_dir:
+                raise RuntimeError(f"{device}: fetch used an unexpected PC2 directory: {pc2_path}")
+            if actual_cache in cache_paths.values():
+                raise RuntimeError(f"{device}: fetch reused another device's PC2 file")
+            cache_paths[device] = actual_cache
         arr = dh.read_pc2(pc2_path) if pc2_path and os.path.isfile(pc2_path) else None
         samples = int(arr.shape[0]) if arr is not None else 0
         finite = bool(arr is not None and np.all(np.isfinite(arr)))
@@ -342,10 +380,6 @@ try:
         # to take, so a stop that does not stop is a failure here too.
         dh.record(f"F_{tag}_server_stopped", stop_and_disconnect(port),
                   {"port": port})
-        # The next device's fetch must write its own frames, so the check on
-        # them cannot pass by reading this run's file.
-        if pc2_path and os.path.isfile(pc2_path):
-            os.remove(pc2_path)
 
     # ----- E: the two runs executed different binaries -----------------
     cpu_path, cpu_answer = solvers.get("CPU", ("", ""))

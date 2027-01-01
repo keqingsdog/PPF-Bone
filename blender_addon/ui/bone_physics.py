@@ -37,6 +37,7 @@ _PMX_AXIS_MODES = (
 _PMX_MODE_TO_INT = {'free': 0, 'locked': 1, 'limited': 2}
 _PMX_INT_TO_MODE = {0: 'free', 1: 'locked', 2: 'limited'}
 _PMX_INLINE_CACHE = {'key': None, 'record': None, 'base_key': None, 'neighbor_sig': None}
+_PMX_MODAL_READ = {'key': None, 'record': None, 'raw': None, 'neighbor_sig': None}
 _PMX_ROWS_CACHE = {'raw': None, 'rows': None, 'by_body': None}
 _PMX_DRAW_CACHE = {'key': None, 'connections': None, 'label': None, 'record': None, 'items': ()}
 _PMX_BOUND_TARGET = {'arm_ptr': 0, 'bone_name': '', 'body_uuid': '', 'joint_uuid': ''}
@@ -48,6 +49,7 @@ _PMX_ARM_INDEX = {'key': None, 'by_uuid': None}
 
 
 def _invalidate_pmx_arm_index(*_args):
+    _clear_pmx_modal_read()
     _PMX_ARM_INDEX['key'] = None
     _PMX_ARM_INDEX['by_uuid'] = None
 
@@ -89,6 +91,9 @@ def _invalidate_pmx_index_persistent(*_args):
 
 @persistent
 def _invalidate_pmx_index_depsgraph(_scene, depsgraph):
+    # A pose update is an event boundary even if the UUID index is already
+    # empty. Never retain a read made before the latest graph evaluation.
+    _clear_pmx_modal_read()
     if _PMX_ARM_INDEX['by_uuid'] is None:
         return
     for update in depsgraph.updates:
@@ -162,6 +167,7 @@ def _pmx_neighbor_state_signature(arm, bone, raw):
 
 
 def _invalidate_pmx_ui_caches():
+    _clear_pmx_modal_read()
     _PMX_INLINE_CACHE['key'] = None
     _PMX_INLINE_CACHE['record'] = None
     _PMX_INLINE_CACHE['base_key'] = None
@@ -265,7 +271,92 @@ def _resolve_active_pmx_record(context, *, strict_joint_uuid=None):
     return arm, bone, rows, connection[3]
 
 
+def _clear_pmx_modal_read():
+    _PMX_MODAL_READ['key'] = None
+    _PMX_MODAL_READ['record'] = None
+    _PMX_MODAL_READ['raw'] = None
+    _PMX_MODAL_READ['neighbor_sig'] = None
+    return None
+
+
+def _pmx_window_playing(context):
+    """The relevant window must be playing the scene being drawn."""
+    window = context.window
+    return bool(window is not None and window.scene == context.scene
+                and window.screen is not None and window.screen.is_animation_playing)
+
+
+def _pmx_modal_read_key(context):
+    """Reuse the draw's checked row during a pose drag or playback event."""
+    if context.mode not in {'POSE', 'OBJECT'} or context.window is None:
+        return None
+    from ..core.bone_author_follow import _transform_active
+    playing = _pmx_window_playing(context)
+    if not playing and (context.mode != 'POSE' or not _transform_active(context.scene)):
+        return None
+    arm, bone = active_armature(context), active_bone(context)
+    if arm is None or bone is None or context.view_layer is None:
+        return None
+    settings = bone.s1_bone_physics
+    proxy = settings.proxy
+    screen = context.window.screen
+    return (context.window.as_pointer(), screen.as_pointer() if screen is not None else 0,
+            context.view_layer.as_pointer(), context.scene.as_pointer(), context.mode,
+            context.scene.frame_current, context.scene.frame_subframe, playing,
+            arm.as_pointer(), arm.data.as_pointer(), bone.name, settings.body_uuid,
+            bool(settings.enabled), proxy.as_pointer() if proxy is not None else 0,
+            settings.joint_control_mode, settings.physical_model,
+            bool(settings.pmx_parent_joint_enabled),
+            getattr(context.window_manager, 's1_display_pmx_joint', ''))
+
+
 def _cached_pmx_record(context):
+    # Share repeated RNA reads only while this synchronous panel draw lives.
+    from ..core.bone_selection_parameters import _draw_cache
+    reads = _draw_cache(context)
+    if reads is None:
+        key = _pmx_modal_read_key(context)
+        if key is not None and _PMX_MODAL_READ['key'] == key:
+            # Neighbour parameters may be edited by another script before
+            # Blender emits a graph update. Recheck them without copying the
+            # large IDProperty JSON string again.
+            arm, bone = active_armature(context), active_bone(context)
+            try:
+                signature = _pmx_neighbor_state_signature(arm, bone, _PMX_MODAL_READ['raw'])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                signature = None
+            if signature is not None and signature == _PMX_MODAL_READ['neighbor_sig']:
+                return _PMX_MODAL_READ['record']
+            _clear_pmx_modal_read()
+        elif _PMX_MODAL_READ['key'] is not None:
+            # Pausing or moving to another view/selection permanently ends
+            # this event's read, even if the previous key appears again.
+            _clear_pmx_modal_read()
+        return _cached_pmx_record_live(context)
+    key = 'pmx_inline_record'
+    if key not in reads:
+        reads[key] = _cached_pmx_record_live(context)
+        # Blender requests some RNA values after draw() returns. Reuse the
+        # validated row only until the next timer or depsgraph event. A direct
+        # external write in that same event can delay its displayed value by
+        # one event; edits themselves always resolve the live document.
+        modal_key = _pmx_modal_read_key(context)
+        base = _PMX_INLINE_CACHE['base_key']
+        if modal_key is not None and base is not None:
+            raw = base[-1]
+            rows_raw = _PMX_ROWS_CACHE['raw']
+            if rows_raw is not None and raw == rows_raw:
+                # Reuse the parsed-row cache's string object; otherwise every
+                # subsequent neighbour check compares the whole JSON payload.
+                raw = rows_raw
+            _PMX_MODAL_READ.update(key=modal_key, record=reads[key], raw=raw,
+                                   neighbor_sig=_PMX_INLINE_CACHE['neighbor_sig'])
+            if not bpy.app.timers.is_registered(_clear_pmx_modal_read):
+                bpy.app.timers.register(_clear_pmx_modal_read, first_interval=0.0)
+    return reads[key]
+
+
+def _cached_pmx_record_live(context):
     arm, bone = active_armature(context), active_bone(context)
     if arm is None or bone is None:
         from ..core.bone_selection_parameters import active_author
@@ -317,6 +408,13 @@ def _cached_pmx_record(context):
 def _commit_pmx_record_edit(context, mutator):
     from ..core.bone_geometry_edit import preflight
     from ..core.single_bake_restore import invalidate
+    from ..core.bone_selection_parameters import _draw_cache
+
+    # Writes always resolve the target again and discard any current draw read.
+    reads = _draw_cache(context)
+    _clear_pmx_modal_read()
+    if reads is not None:
+        reads.pop('pmx_inline_record', None)
 
     editor = getattr(context.window_manager, 's1_pmx_joint_editor', None)
     try:
@@ -783,11 +881,11 @@ def _draw_pmx_connection(layout, context, arm, bone):
         title.label(text=f'当前骨骼 MMD 约束（{conn_count} 条）', icon='CONSTRAINT_BONE')
         page, pages = _pmx_list_page_info(getattr(context.window_manager, 's1_pmx_list_page', 0), conn_count)
         if conn_count > _PMX_LIST_PAGE_SIZE:
-            prev = title.operator('s1_ppf.pmx_list_page', text='', icon='TRIPLE_LEFT')
+            prev = title.operator('s1_ppf.pmx_list_page', text='', icon='TRIA_LEFT')
             prev.action = 'PREV'
             prev.page = page
             title.label(text=f'{page + 1}/{pages}', translate=False)
-            nxt = title.operator('s1_ppf.pmx_list_page', text='', icon='TRIPLE_RIGHT')
+            nxt = title.operator('s1_ppf.pmx_list_page', text='', icon='TRIA_RIGHT')
             nxt.action = 'NEXT'
             nxt.page = page
         active_jid = record['joint_uuid']
@@ -1364,16 +1462,23 @@ def actual_physical_model(context,arm,bone):
     )
     now = _time.monotonic()
     playing = bool(getattr(getattr(context, 'screen', None), 'is_animation_playing', False))
+    from ..core.bone_selection_parameters import _draw_cache, _group
+    draw_cache = _draw_cache(context)
     if _ACTUAL_MODEL_CACHE['key'] == key and (playing or (now - _ACTUAL_MODEL_CACHE['ts']) < 0.25):
         cached_model, cached_group_uuid, cached_label = _ACTUAL_MODEL_CACHE['result']
-        cached_group = get_group_by_uuid(scene, cached_group_uuid) if cached_group_uuid else None
+        if cached_group_uuid and draw_cache is not None:
+            cached_group = _group(context, arm, bone)
+            if cached_group is None or cached_group.uuid != cached_group_uuid:
+                return None, None, '绑定待修复'
+        else:
+            cached_group = get_group_by_uuid(scene, cached_group_uuid) if cached_group_uuid else None
         return cached_model, cached_group, cached_label
     try:
         if not owned_proxy(scene,arm,bone,s.proxy):
             res = (None,None,'绑定待修复')
             _ACTUAL_MODEL_CACHE.update(key=key, ts=now, result=(None, '', '绑定待修复'))
             return res
-        group=owned_bone_material(scene,arm,bone)
+        group=_group(context,arm,bone) if draw_cache is not None else owned_bone_material(scene,arm,bone)
     except (ValueError,RuntimeError,ReferenceError):
         _ACTUAL_MODEL_CACHE.update(key=key, ts=now, result=(None, '', '绑定待修复'))
         return None,None,'绑定待修复'
@@ -2417,6 +2522,8 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_clear_pmx_modal_read):
+        bpy.app.timers.unregister(_clear_pmx_modal_read)
     if _invalidate_pmx_index_depsgraph in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_invalidate_pmx_index_depsgraph)
     for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):

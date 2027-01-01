@@ -32,6 +32,55 @@ AUTHOR_FIELDS={'solid_young_mpa':'solid_young_modulus',
                'swing_restoring_damping_degree':'swing_restoring_damping'}
 _busy=False
 _draw_reads=ContextVar('ppf_bone_parameter_draw_reads',default=None)
+_deferred_group_reads={}
+
+
+def _clear_deferred_group_reads():
+    _deferred_group_reads.clear()
+    return None
+
+
+@bpy.app.handlers.persistent
+def _invalidate_deferred_groups(*_args):
+    _deferred_group_reads.clear()
+
+
+def _deferred_read_stamp(context):
+    """Identify a single modal draw or a playing window's current frame."""
+    window=getattr(context,'window',None)
+    scene=getattr(context,'scene',None)
+    arm=getattr(context,'object',None)
+    if (window is None or scene is None or arm is None or arm.type!='ARMATURE'
+            or getattr(window,'scene',None)!=scene or context.mode not in {'OBJECT','POSE'}):
+        return None
+    bone=arm.data.bones.active
+    if bone is None:return None
+    screen=getattr(window,'screen',None)
+    playing=bool(screen and screen.is_animation_playing)
+    from .idle_guard import transform_active
+    if playing:
+        operation='play'
+    elif context.mode=='POSE' and transform_active():
+        operation='transform'
+    else:
+        return None
+    return (window.as_pointer(),scene.as_pointer(),arm.as_pointer(),bone.as_pointer(),
+            context.mode,operation,int(scene.frame_current),float(scene.frame_subframe))
+
+
+def _remember_draw_groups(context, values):
+    """Keep draw results only through Blender's immediately deferred RNA reads."""
+    _deferred_group_reads.clear()
+    stamp=_deferred_read_stamp(context)
+    if stamp is None:return
+    arm=context.object
+    if arm is None or arm.type!='ARMATURE':return
+    shape=(len(bpy.data.objects),len(arm.data.bones))
+    for key, group in values.items():
+        if isinstance(key, tuple) and key and key[0] == 'group' and group is not None:
+            _deferred_group_reads[(stamp, *key)] = (group,shape)
+    if _deferred_group_reads and not bpy.app.timers.is_registered(_clear_deferred_group_reads):
+        bpy.app.timers.register(_clear_deferred_group_reads, first_interval=0.0)
 
 
 def _draw_context_key(context):
@@ -65,12 +114,14 @@ def draw_read_scope(context):
     token=_draw_reads.set(state)
     try:yield
     finally:
+        _remember_draw_groups(context,state['values'])
         state['values'].clear()  # A retained scope state must not retain owner RNA.
         _draw_reads.reset(token)
 
 
 @contextmanager
 def _live_read_scope():
+    _deferred_group_reads.clear()
     previous=_draw_reads.get()
     token=_draw_reads.set(None)
     try:yield
@@ -160,7 +211,36 @@ def _group_live(context,arm,bone):
 
 def _group(context,arm,bone):
     cache=_draw_cache(context)
-    if cache is None:return _group_live(context,arm,bone)
+    if cache is None:
+        stamp=_deferred_read_stamp(context)
+        if stamp is None and _deferred_group_reads:
+            _deferred_group_reads.clear()
+        key=(stamp,'group',arm.as_pointer(),bone.name)
+        cached=_deferred_group_reads.get(key)
+        if cached is None and _deferred_group_reads:
+            # A different window, bone, frame, subframe or mode cannot later
+            # revive a previously validated read within the same UI cycle.
+            _deferred_group_reads.clear()
+        try:
+            group,shape=cached if cached is not None else (None,None)
+            s=bone.s1_bone_physics
+            proxy=s.proxy
+            # Recheck live identity before every deferred getter. Mutation
+            # transactions always clear this cache and do full validation.
+            if (group is not None and stamp is not None
+                    and shape==(len(bpy.data.objects),len(arm.data.bones))
+                    and proxy is not None and group.uuid==s.group_uuid
+                    and group.active and group.object_type in ('PDRD','SOLID')
+                    and proxy.get('s1_bone_proxy_owned')
+                    and proxy.get('_s1_solver_uuid')==s.body_uuid
+                    and proxy.get('s1_bone_uuid')==s.bone_uuid
+                    and proxy.get('s1_armature_uuid')==arm.s1_armature_uuid
+                    and len(group.assigned_objects)==1
+                    and group.assigned_objects[0].uuid==s.body_uuid):
+                return group
+        except (AttributeError,ReferenceError,RuntimeError,TypeError):
+            pass
+        return _group_live(context,arm,bone)
     key=('group',arm.as_pointer(),bone.name)
     if key not in cache:cache[key]=_group_live(context,arm,bone)
     return cache[key]
@@ -435,6 +515,9 @@ class PPF_SelectionParameters(bpy.types.PropertyGroup):
 
 
 def register():
+    for handlers in (bpy.app.handlers.load_post,bpy.app.handlers.undo_post,bpy.app.handlers.redo_post,
+                     bpy.app.handlers.depsgraph_update_post):
+        if _invalidate_deferred_groups not in handlers:handlers.append(_invalidate_deferred_groups)
     definitions={key:PPF_BonePhysics.__annotations__[key] for key in FIELDS}
     definitions['friction']=FloatProperty(name='摩擦系数',default=.3,min=0.,max=100.,description='修改所选骨骼的接触摩擦；不同值显示活动骨骼值，输入后统一。关键帧请展开右侧按钮，使用活动骨骼真实材质字段',options=set())
     for key,definition in definitions.items():
@@ -447,6 +530,12 @@ def register():
 
 
 def unregister():
+    for handlers in (bpy.app.handlers.load_post,bpy.app.handlers.undo_post,bpy.app.handlers.redo_post,
+                     bpy.app.handlers.depsgraph_update_post):
+        if _invalidate_deferred_groups in handlers:handlers.remove(_invalidate_deferred_groups)
+    if bpy.app.timers.is_registered(_clear_deferred_group_reads):
+        bpy.app.timers.unregister(_clear_deferred_group_reads)
+    _clear_deferred_group_reads()
     del bpy.types.WindowManager.s1_selection_parameters
     try:
         bpy.utils.unregister_class(PPF_SelectionParameters)

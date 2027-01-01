@@ -83,6 +83,12 @@ def _invalidate_overlay_from_group(self=None, ctx=None):
     invalidate_overlays()
 
 
+def _invalidate_fluid_binding(self=None, ctx=None):
+    from ..core.fluid_cache import mark_preview_dirty
+    mark_preview_dirty()
+    _invalidate_overlay_from_group(self, ctx)
+
+
 @dynamic_enum_items
 def _get_material_profile_items(self, context):
     from ..core.profile_identity import items
@@ -1118,7 +1124,7 @@ class ObjectGroup(PropertyGroup):
         name="流体模拟器",
         default=OBJECT_GROUP_DEFAULTS["fluid_sim"],
         description="将本物体组纳入指定的二维/三维流体模拟器进行双向耦合（留空则仅受普通空气阻力影响）",
-        update=_invalidate_overlay_from_group,
+        update=_invalidate_fluid_binding,
         options=NOT_ANIMATABLE,
     )  # pyright: ignore
     fluid_strand_diameter: FloatProperty(

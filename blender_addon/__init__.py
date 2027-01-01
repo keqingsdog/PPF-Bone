@@ -7,7 +7,7 @@
 bl_info = {
     "name": "SHOWER1's Contact Solver",
     "author": "keqingsdog",
-    "version": (1, 1, 0),
+    "version": (1, 1, 1),
     "blender": (4, 2, 0),
     "category": "Physics",
 }

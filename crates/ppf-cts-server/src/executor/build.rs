@@ -307,6 +307,28 @@ pub(super) enum BuildOutcome {
     GpuCheckFailed(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BuildDeviceCheck {
+    Cpu,
+    ServerBackend,
+    Mismatch,
+}
+
+// `selected` comes from the selected solver's --backend at server startup;
+// the server's own compile-time feature is not the selected solver identity.
+fn build_device_check(server: ppf_cts_core::utils::Backend, selected: &str) -> BuildDeviceCheck {
+    use ppf_cts_core::utils::Backend;
+    if selected == "cpu" {
+        return BuildDeviceCheck::Cpu;
+    }
+    if matches!(selected, "cuda" | "rocm" | "metal") {
+        return if selected == server.name() { BuildDeviceCheck::ServerBackend }
+            else { BuildDeviceCheck::Mismatch };
+    }
+    if server == Backend::Cpu { BuildDeviceCheck::Mismatch }
+    else { BuildDeviceCheck::ServerBackend }
+}
+
 /// Run the build pipeline in a Python subprocess.
 ///
 /// Cancel signaling: on Unix the worker installs a SIGTERM handler
@@ -325,17 +347,21 @@ async fn run_build_pipeline(
     cancel: CancelHandle,
     preserve_output: bool,
 ) -> BuildOutcome {
-    // Cached GPU check, mirroring the EffectExecutor._gpu_checked
-    // class-level guard. We don't have a process-global cache yet,
-    // so we just call into utils::check_gpu directly. A future
-    // phase can introduce a OnceCell if the cost ever shows up.
-    //
-    // Whether this build needs a GPU at all is `check_gpu`'s own question,
-    // answered per backend in `ppf-cts-core::utils`, so the check runs
-    // unconditionally here and the backend that cannot use a GPU says so
-    // there rather than being skipped by a feature flag at the call site.
-    if let Err(e) = ppf_cts_core::utils::check_gpu() {
-        return BuildOutcome::GpuCheckFailed(e.to_string());
+    let server_backend = ppf_cts_core::utils::backend();
+    let selected = engine.config().solver_backend.as_str();
+    match build_device_check(server_backend, selected) {
+        BuildDeviceCheck::Cpu => {}
+        BuildDeviceCheck::ServerBackend => {
+            if let Err(e) = ppf_cts_core::utils::check_gpu() {
+                return BuildOutcome::GpuCheckFailed(e.to_string());
+            }
+        }
+        BuildDeviceCheck::Mismatch => {
+            return BuildOutcome::GpuCheckFailed(format!(
+                "solver backend {} cannot use {} server device preflight",
+                if selected.is_empty() { "unknown" } else { selected }, server_backend.name(),
+            ));
+        }
     }
 
     if context.name.is_empty() || context.root.is_empty() {
@@ -1250,6 +1276,21 @@ async fn send_cancel_signal(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_device_check_uses_selected_solver_and_refuses_mismatch() {
+        use super::{build_device_check as check, BuildDeviceCheck as Check};
+        use ppf_cts_core::utils::Backend;
+        assert_eq!(check(Backend::Cuda, "cpu"), Check::Cpu);
+        assert_eq!(check(Backend::Cpu, "cpu"), Check::Cpu);
+        assert_eq!(check(Backend::Cuda, "cuda"), Check::ServerBackend);
+        assert_eq!(check(Backend::Rocm, "rocm"), Check::ServerBackend);
+        assert_eq!(check(Backend::Metal, "metal"), Check::ServerBackend);
+        assert_eq!(check(Backend::Cpu, "cuda"), Check::Mismatch);
+        assert_eq!(check(Backend::Cpu, "rocm"), Check::Mismatch);
+        assert_eq!(check(Backend::Rocm, "cuda"), Check::Mismatch);
+        assert_eq!(check(Backend::Cpu, ""), Check::Mismatch);
+        assert_eq!(check(Backend::Cuda, ""), Check::ServerBackend);
+    }
     #[test]
     fn drive_reader_requires_one_of_each_exact_capability() {
         let gate = "pdrd-object-drive-resume-v1: 1";

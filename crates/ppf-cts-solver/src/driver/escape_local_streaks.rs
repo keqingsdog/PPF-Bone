@@ -2,8 +2,64 @@
 type Key = (u32, u32, bool);
 type Owners = (Key, Key);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source { Mesh, Rigidify }
+
+#[derive(Default)]
+pub(super) struct MixedPressure { vote: Option<MixedVote>, finished: bool }
+struct MixedVote {
+    owners: Owners,
+    a: Vec<u32>,
+    b: Vec<u32>,
+    step:u32,
+    progress:f64,
+    count:u32,
+}
+
+pub(super) fn mixed_capture(enabled:bool,pending:bool,scoped:bool,finish:bool,step:u32,progress:f64)->bool {
+    enabled && !pending && !scoped && finish && matches!(step,8|16|24)
+        && progress.is_finite() && (0.0..0.5).contains(&progress)
+}
+pub(super) fn mixed_sample(enabled:bool,pending:bool,scoped:bool,finish:bool,
+    step:u32,progress:f64,toi:f32,source:Source)->bool {
+    mixed_capture(enabled,pending,scoped,finish,step,progress)
+        && source==Source::Mesh && toi.is_finite() && toi>0.0 && toi<0.0005
+}
+impl MixedPressure {
+    pub(super) fn permits_step(&self,step:u32)->bool {
+        if self.finished {return false;}
+        match step {
+            8=>self.vote.is_none(),
+            16|24=>self.vote.as_ref().is_some_and(|v|v.step.checked_add(8)==Some(step)),
+            _=>false,
+        }
+    }
+    pub(super) fn observe(&mut self,eligible:bool,source:Source,owners:Owners,
+        a:&[u32],b:&[u32],step:u32,progress:f64,toi:f32)->u32 {
+        if self.finished {return 0;}
+        if source!=Source::Mesh {self.finished=true;self.vote=None;return 0;}
+        if self.vote.as_ref().is_some_and(|v|v.step==step) {return 0;}
+        if !eligible || !mixed_sample(true,false,false,true,step,progress,toi,source)
+            || owners.0==owners.1 || a.is_empty() || b.is_empty() {
+            self.finished=true;self.vote=None;return 0;
+        }
+        if step==8 {
+            self.vote=Some(MixedVote {owners,a:a.to_vec(),b:b.to_vec(),step,progress,count:1});
+            return 1;
+        }
+        let Some(v)=self.vote.as_mut() else { self.finished=true;return 0; };
+        if v.step.checked_add(8)!=Some(step) || v.owners!=owners || progress<v.progress
+            || progress-v.progress>=0.002 {
+            self.finished=true;self.vote=None;return 0;
+        }
+        v.a.retain(|id|a.contains(id));v.b.retain(|id|b.contains(id));
+        if v.a.is_empty() || v.b.is_empty() {self.finished=true;self.vote=None;return 0;}
+        v.step=step;v.progress=progress;v.count+=1;
+        let result=v.count;
+        if result>=3 {self.finished=true;}
+        result
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Vote {
@@ -97,6 +153,57 @@ mod tests {
     use super::*;
     fn pair(a:u32,b:u32)->Owners { ((a,0,false),(b,0,false)) }
     fn subject(i:u32)->Option<Key> { Some((i,0,false)) }
+    #[test]
+    fn mixed_pressure_requires_three_consecutive_matching_local_samples() {
+        let mut m=MixedPressure::default();let k=pair(1,2);
+        assert!(m.permits_step(8));assert!(!m.permits_step(16));
+        assert_eq!(m.observe(true,Source::Mesh,k,&[1,2],&[4,5],8,0.1,0.0001),1);
+        assert!(!m.permits_step(8));assert!(m.permits_step(16));assert!(!m.permits_step(24));
+        assert_eq!(m.observe(true,Source::Mesh,k,&[1],&[4],8,0.1,0.0001),0);
+        assert_eq!(m.observe(true,Source::Mesh,k,&[1,3],&[4,6],16,0.101,0.0002),2);
+        assert_eq!(m.observe(true,Source::Mesh,k,&[1],&[4],24,0.102,0.0003),3);
+        assert!(!m.permits_step(24));
+        assert_eq!(m.observe(true,Source::Mesh,k,&[1],&[4],24,0.102,0.0003),0);
+    }
+    #[test]
+    fn mixed_pressure_rejects_missing_vote_disjoint_region_and_switches() {
+        let k=pair(1,2);
+        for (step,p,source,owners,a,b,t) in [
+            (24,0.101,Source::Mesh,k,vec![1],vec![4],0.0001),
+            (16,0.103,Source::Mesh,k,vec![1],vec![4],0.0001),
+            (16,0.099,Source::Mesh,k,vec![1],vec![4],0.0001),
+            (16,0.101,Source::Rigidify,k,vec![1],vec![4],0.0001),
+            (16,0.101,Source::Mesh,pair(1,3),vec![1],vec![4],0.0001),
+            (16,0.101,Source::Mesh,k,vec![2],vec![4],0.0001),
+            (16,0.101,Source::Mesh,k,vec![1],vec![5],0.0001),
+            (16,0.101,Source::Mesh,k,vec![1],vec![4],0.0005),
+            (16,0.101,Source::Mesh,k,vec![1],vec![4],f32::NAN),
+        ] {
+            let mut m=MixedPressure::default();assert_eq!(m.observe(true,Source::Mesh,k,&[1],&[4],8,0.1,0.0001),1);
+            assert_eq!(m.observe(true,source,owners,&a,&b,step,p,t),0);
+            assert_eq!(m.observe(true,Source::Mesh,k,&[1],&[4],24,0.102,0.0001),0);
+        }
+        let mut m=MixedPressure::default();
+        assert_eq!(m.observe(false,Source::Mesh,k,&[1],&[4],8,0.0,0.0001),0);
+        assert_eq!(m.observe(true,Source::Mesh,k,&[1],&[4],16,0.0,0.0001),0);
+        let mut m=MixedPressure::default();
+        assert_eq!(m.observe(true,Source::Mesh,pair(1,1),&[1],&[4],8,0.0,0.0001),0);
+    }
+    #[test]
+    fn mixed_pressure_gating_is_separate_from_legacy_tracker() {
+        let h=Tracker::default();
+        assert!(mixed_capture(true,false,false,true,8,0.0));
+        assert!(!mixed_capture(false,false,false,true,8,0.0));
+        assert!(!mixed_capture(true,true,false,true,8,0.0));
+        assert!(!mixed_capture(true,false,true,true,8,0.0));
+        assert!(!mixed_capture(true,false,false,false,8,0.0));
+        assert!(!mixed_capture(true,false,false,true,8,0.5));
+        assert!(!mixed_sample(true,false,false,true,8,0.0,0.0,Source::Mesh));
+        assert!(!mixed_sample(true,false,false,true,8,0.0,0.0005,Source::Mesh));
+        assert!(!mixed_sample(true,false,false,true,8,0.0,0.0001,Source::Rigidify));
+        assert!(!sample(&h,true,false,8,128,0.0,0.0001,Source::Mesh,true));
+        assert!(sample(&h,true,false,32,128,0.0,0.0001,Source::Mesh,true));
+    }
     #[test]
     fn aabb_and_abab_only_trigger_on_three_of_one_pair() {
         for seq in [[0,0,1,1,1],[0,1,0,1,0]] {

@@ -1,6 +1,7 @@
 """Guarded sampling helpers for synchronous frame evaluation."""
 from contextlib import contextmanager
 import os
+import time
 
 import bpy
 from bpy.app.handlers import persistent
@@ -19,6 +20,27 @@ _SIMULATION_TYPES = frozenset({
     'OCEAN', 'WAVE',
 })
 _scopes = []
+
+
+class _IsolationBudgetExceeded(Exception):
+    pass
+
+
+class IsolationBudget:
+    """Stop optional isolation for one capture after an expensive scan."""
+    def __init__(self, seconds=0.020):
+        self.seconds = seconds
+        self.disabled = False
+
+    def start(self):
+        deadline = time.perf_counter() + self.seconds
+
+        def checkpoint():
+            if time.perf_counter() >= deadline:
+                self.disabled = True
+                raise _IsolationBudgetExceeded()
+
+        return checkpoint
 
 
 def needs_view_layer_update():
@@ -67,7 +89,7 @@ def _restore_before_save(_unused):
         raise errors[0]
 
 
-def _stateless_nodes(group, seen=None):
+def _stateless_nodes(group, seen=None, checkpoint=None):
     if group is None:
         return False
     seen = set() if seen is None else seen
@@ -77,30 +99,46 @@ def _stateless_nodes(group, seen=None):
     seen.add(pointer)
     try:
         for node in group.nodes:
+            if checkpoint is not None:
+                checkpoint()
             if node.bl_idname in {'GeometryNodeSimulationInput', 'GeometryNodeSimulationOutput', 'GeometryNodeBake'}:
                 return False
             if node.bl_idname in {'GeometryNodeGroup', 'ShaderNodeGroup'}:
-                if not _stateless_nodes(node.node_tree, seen):
+                if not _stateless_nodes(node.node_tree, seen, checkpoint):
                     return False
         return True
     finally:
         seen.remove(pointer)
 
 
-def _protected_dependency_pointers(scene, dependencies):
+def _protected_dependency_pointers(scene, dependencies, checkpoint=None):
     """Objects/modifiers that must stay un-isolated during bone sampling."""
     try:
-        from .selection import iter_export_groups
-        from ..uuid_registry import resolve_assigned
+        from ...models.groups import iterate_object_groups
+        # This is only a conservative isolation guard. Include inactive groups
+        # too, and avoid the export resolver's name-synchronization side effects.
+        # Ambiguous, missing or unlinked assignments disable isolation.
+        objects_by_uuid = {}
+        for obj in bpy.data.objects:
+            if checkpoint is not None:
+                checkpoint()
+            uid = str(obj.get('_s1_solver_uuid', '') or '')
+            if uid:
+                objects_by_uuid.setdefault(uid, []).append(obj)
         exported = set()
-        for group in iter_export_groups(scene):
+        for group in iterate_object_groups(scene):
+            if checkpoint is not None:
+                checkpoint()
             for assigned in group.assigned_objects:
+                if checkpoint is not None:
+                    checkpoint()
                 if not assigned.included:
                     continue
-                obj = resolve_assigned(assigned)
-                if obj is not None:
-                    exported.add(obj.as_pointer())
-    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                matches = objects_by_uuid.get(str(assigned.uuid or ''), ())
+                if len(matches) != 1 or scene.objects.get(matches[0].name) is not matches[0]:
+                    return None
+                exported.add(matches[0].as_pointer())
+    except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         # If export membership cannot be established safely, skip isolation
         # instead of toggling a modifier on geometry that participates in it.
         return None
@@ -115,14 +153,20 @@ def _protected_dependency_pointers(scene, dependencies):
             pass
 
     for obj in scene.objects:
+        if checkpoint is not None:
+            checkpoint()
         try:
             for constraint in obj.constraints:
+                if checkpoint is not None:
+                    checkpoint()
                 add_target(getattr(constraint, 'target', None))
                 add_target(getattr(constraint, 'pole_target', None))
         except (AttributeError, ReferenceError, RuntimeError, TypeError):
             pass
         try:
             for modifier in obj.modifiers:
+                if checkpoint is not None:
+                    checkpoint()
                 for attr in ('target', 'object', 'mirror_object', 'offset_object',
                              'auxiliary_target'):
                     add_target(getattr(modifier, attr, None))
@@ -131,7 +175,11 @@ def _protected_dependency_pointers(scene, dependencies):
         if obj.type == 'ARMATURE':
             try:
                 for pose_bone in obj.pose.bones:
+                    if checkpoint is not None:
+                        checkpoint()
                     for constraint in pose_bone.constraints:
+                        if checkpoint is not None:
+                            checkpoint()
                         add_target(getattr(constraint, 'target', None))
                         add_target(getattr(constraint, 'pole_target', None))
             except (AttributeError, ReferenceError, RuntimeError, TypeError):
@@ -139,44 +187,72 @@ def _protected_dependency_pointers(scene, dependencies):
     return protected
 
 
-def _isolate(context, scope):
+def _isolate(context, scope, budget=None):
     if os.environ.get('PPF_DISABLE_BONE_MODIFIER_ISOLATION', '').lower() in {'1', 'true', 'yes', 'on'}:
         return
     scene = context.scene
+    if budget is not None and budget.disabled:
+        return
     if needs_view_layer_update() or (scene.rigidbody_world and scene.rigidbody_world.enabled):
         return
     from .captured_bone_motion import _motion_dependencies
-    dependencies, unknown = _motion_dependencies(scene)
-    if unknown or not dependencies:
+    checkpoint = budget.start() if budget is not None else None
+    try:
+        if checkpoint is None:
+            dependencies, unknown = _motion_dependencies(scene)
+        else:
+            dependencies, unknown = _motion_dependencies(scene, checkpoint=checkpoint)
+        if unknown or not dependencies:
+            return
+        protected = _protected_dependency_pointers(scene, dependencies, checkpoint)
+        if protected is None:
+            return
+        candidates = []
+        for obj in scene.objects:
+            if checkpoint is not None:
+                checkpoint()
+            if (obj.type != 'MESH' or obj.as_pointer() in protected
+                    or obj.library is not None or obj.override_library is not None):
+                continue
+            # Visibility may itself be animated. Preserve its authored value.
+            if obj.animation_data and (obj.animation_data.action or obj.animation_data.drivers or obj.animation_data.nla_tracks):
+                continue
+            unsafe = False
+            for mod in obj.modifiers:
+                if checkpoint is not None:
+                    checkpoint()
+                if mod.show_viewport and (mod.type in _SIMULATION_TYPES
+                        or (mod.type == 'NODES' and not _stateless_nodes(mod.node_group, checkpoint=checkpoint))):
+                    unsafe = True
+                    break
+            if unsafe:
+                continue
+            for modifier in obj.modifiers:
+                if checkpoint is not None:
+                    checkpoint()
+                if (modifier.show_viewport and modifier.type in _DISPLAY_TYPES
+                        and not modifier.is_property_readonly('show_viewport')
+                        and (modifier.type != 'NODES' or _stateless_nodes(modifier.node_group, checkpoint=checkpoint))):
+                    candidates.append(modifier)
+        if checkpoint is not None:
+            checkpoint()
+    except _IsolationBudgetExceeded:
         return
-    protected = _protected_dependency_pointers(scene, dependencies)
-    if protected is None:
+    except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
+        # Isolation is optional. If a scan cannot establish safety, leave the
+        # scene untouched and let Blender evaluate the complete graph.
         return
-    for obj in scene.objects:
-        if (obj.type != 'MESH' or obj.as_pointer() in protected
-                or obj.library is not None or obj.override_library is not None):
-            continue
-        # Visibility may itself be animated. Do not overwrite its authored value.
-        if obj.animation_data and (obj.animation_data.action or obj.animation_data.drivers or obj.animation_data.nla_tracks):
-            continue
-        if any(mod.show_viewport and (mod.type in _SIMULATION_TYPES
-                   or (mod.type == 'NODES' and not _stateless_nodes(mod.node_group)))
-               for mod in obj.modifiers):
-            continue
-        for modifier in obj.modifiers:
-            if (modifier.show_viewport and modifier.type in _DISPLAY_TYPES
-                    and not modifier.is_property_readonly('show_viewport')
-                    and (modifier.type != 'NODES' or _stateless_nodes(modifier.node_group))):
-                try:
-                    modifier.show_viewport = False
-                except (AttributeError, TypeError, RuntimeError):
-                    _restore(scope)
-                    return
-                scope['modifiers'].append(modifier)
+    for modifier in candidates:
+        try:
+            modifier.show_viewport = False
+        except (AttributeError, TypeError, RuntimeError):
+            _restore(scope)
+            return
+        scope['modifiers'].append(modifier)
 
 
 @contextmanager
-def sampling_fast_scope(context, *, isolate_display=False):
+def sampling_fast_scope(context, *, isolate_display=False, isolation_budget=None):
     """Silence internal observers for a sampling slice and restore its state."""
     scope = {'modifiers': [], 'interrupted': False, 'context': context}
     _scopes.append(scope)
@@ -186,7 +262,10 @@ def sampling_fast_scope(context, *, isolate_display=False):
         with capture_origin.timeline_batch(), suspend_depsgraph_uuid_sync():
             try:
                 if isolate_display:
-                    _isolate(context, scope)
+                    if isolation_budget is None:
+                        _isolate(context, scope)
+                    else:
+                        _isolate(context, scope, isolation_budget)
                 yield
             finally:
                 _restore(scope)

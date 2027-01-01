@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "shower1_contact_solver"
-version = "1.1.0"
+version = "1.1.1"
 name = "SHOWER1's Contact Solver"
 tagline = "零穿模多物理插件：布料/软体/刚体/丝线/骨骼与 MMD"
 maintainer = "keqingsdog(肖尔万)"

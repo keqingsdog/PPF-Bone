@@ -9,7 +9,7 @@ import json
 import bpy
 
 from ..i18n.props import BoolProperty, StringProperty
-from ..models.groups import get_addon_data, iterate_active_object_groups
+from ..models.groups import get_addon_data, iterate_active_object_groups, iterate_object_groups_unordered
 
 
 def _saved(scene):
@@ -43,7 +43,9 @@ def forget_card(scene, uid):
 def placement(scene, cards):
     # Include hidden materials in uniqueness checks, but never draw or move
     # them here. The canonical number and source slot stay in each tuple.
-    counts = Counter(group.uuid for group in iterate_active_object_groups(scene))
+    if not cards:
+        return {}, set()
+    counts = Counter(group.uuid for group in iterate_object_groups_unordered(scene) if group.active)
     movable = {group.uuid for _, _, group in cards if group.uuid and counts[group.uuid] == 1}
     right = {uid: i for i, uid in enumerate(_saved(scene)) if uid in movable}
     return right, movable

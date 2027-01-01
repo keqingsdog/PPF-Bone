@@ -1000,6 +1000,17 @@ impl Joints {
     pub fn active(&self)->bool { self.ball.len()>0 || self.soft.active() }
     /// True when a directional family exists, so the fault lane is allocated.
     pub fn has_control(&self)->bool { self.control.len()>0 || self.soft.active() }
+    /// Permit the old no-soft path unchanged, or an exclusively rigid PMX
+    /// batch whose parameters and accepted-step reference remain static.
+    pub(crate) fn rigid_warm_compatible(&self)->bool {
+        if !self.soft.active() {return !self.has_control();}
+        self.soft.rigid_warm_compatible() && self.ball.is_empty() && self.angular.is_empty()
+            && self.control.is_empty() && self.limits.is_empty() && self.drives.is_empty()
+            && self.device_keys.is_empty() && !self.curves.active()
+            && self.twist_selected.is_none() && self.accepted_twist.is_none() && self.trial_twist.is_none()
+            && self.material_spin_selected.is_none() && self.accepted_material_spin.is_none()
+            && self.trial_material_spin.is_none()
+    }
 
     /// Typed geometry gate over the directional family at one frozen pose.
     ///
@@ -1526,6 +1537,11 @@ pub(crate) unsafe fn capture_twist_pose<D:Device>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rigid_warm_without_soft_preserves_legacy_qualification() {
+        let joints=super::Joints::default();
+        assert_eq!(joints.rigid_warm_compatible(),!joints.has_control());
+    }
     #[cfg(feature="cpu")]
     use crate::driver::kernels::{JointAngularApplyArgs,JointAngularControlApplyArgs};
     #[cfg(feature="cpu")]

@@ -1421,7 +1421,8 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None, 
     if collision_data is not None:
         result["collision_filter_v1"] = collision_data
     if bone_data is not None:
-        result["blender_bones_v1"] = bone_data
+        from .bone_mass_transport import reconcile_mass_densities
+        result["blender_bones_v1"] = reconcile_mass_densities(bone_data, group_params)
     if restoring_curves is not None:
         result["restoring_curves_v1"] = restoring_curves
     if getattr(state, "allow_local_penetration", False):

@@ -12,16 +12,26 @@ _evaluating = None
 _watch = None
 
 
-def _motion_dependencies(scene, *, roots=None, shading_sources=None, dependency_ids=None):
+def _motion_dependencies(scene, *, roots=None, shading_sources=None, dependency_ids=None, checkpoint=None):
     """Collect RNA IDs reachable from participating rigs and their controllers."""
-    pending = list(roots) if roots is not None else [
-        obj for obj in scene.objects if obj.type == 'ARMATURE'
-        and any(b.s1_bone_physics.enabled for b in obj.data.bones)
-    ]
+    pending = list(roots) if roots is not None else []
+    if roots is None:
+        for obj in scene.objects:
+            if checkpoint is not None:
+                checkpoint()
+            if obj.type == 'ARMATURE':
+                for bone in obj.data.bones:
+                    if checkpoint is not None:
+                        checkpoint()
+                    if bone.s1_bone_physics.enabled:
+                        pending.append(obj)
+                        break
     seen = set()
     unknown = False
     def references(owner, *, collections=True):
         for prop in owner.bl_rna.properties:
+            if checkpoint is not None:
+                checkpoint()
             if prop.identifier == 'rna_type':
                 continue
             if prop.type == 'POINTER':
@@ -30,6 +40,8 @@ def _motion_dependencies(scene, *, roots=None, shading_sources=None, dependency_
                     pending.append(target)
             elif collections and prop.type == 'COLLECTION':
                 for entry in getattr(owner, prop.identifier, ()):
+                    if checkpoint is not None:
+                        checkpoint()
                     for field in entry.bl_rna.properties:
                         if field.type == 'POINTER' and field.identifier != 'rna_type':
                             target = getattr(entry, field.identifier, None)
@@ -38,10 +50,14 @@ def _motion_dependencies(scene, *, roots=None, shading_sources=None, dependency_
 
     def strips(items):
         for strip in items:
+            if checkpoint is not None:
+                checkpoint()
             pending.append(strip.action)
             strips(strip.strips)
 
     while pending:
+        if checkpoint is not None:
+            checkpoint()
         item = pending.pop()
         if item is None:
             continue
@@ -59,9 +75,15 @@ def _motion_dependencies(scene, *, roots=None, shading_sources=None, dependency_
                 pending.extend((item.data, item.parent))
                 constraints = list(item.constraints)
                 if item.type == 'ARMATURE':
-                    constraints.extend(c for bone in item.pose.bones for c in bone.constraints)
-                    pending.extend(b.s1_bone_physics.proxy for b in item.data.bones
-                                   if b.s1_bone_physics.enabled)
+                    for bone in item.pose.bones:
+                        if checkpoint is not None:
+                            checkpoint()
+                        constraints.extend(bone.constraints)
+                    for bone in item.data.bones:
+                        if checkpoint is not None:
+                            checkpoint()
+                        if bone.s1_bone_physics.enabled:
+                            pending.append(bone.s1_bone_physics.proxy)
                 for constraint in constraints:
                     references(constraint)
                 for modifier in item.modifiers:

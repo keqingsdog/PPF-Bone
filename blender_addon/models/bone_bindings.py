@@ -14,6 +14,7 @@ choice to the original Bone Physics authoring data.
 """
 from .. import i18n as _ppf_i18n
 import math
+import sys
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -532,6 +533,11 @@ class PPF_BoneD6Axis(PropertyGroup):
 
 
 def _mark_mass_dirty(self, context):
+    # A second bone can acquire the same proxy before deferred UI reads run.
+    # Invalidate the read-only draw cache before the normal update callback.
+    selection=sys.modules.get(__package__.rsplit('.',1)[0]+'.core.bone_selection_parameters')
+    if selection is not None and selection._deferred_group_reads:
+        selection._clear_deferred_group_reads()
     from ..core.bone_mass import mark_settings
     mark_settings(self, context)
 

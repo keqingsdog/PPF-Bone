@@ -608,21 +608,23 @@ def collect_sim_geometry_stats(context, sim) -> tuple[np.ndarray, float, float]:
     return all_pts, p01_edge, total_area
 
 
-def resolve_effective_cell_size(context, sim) -> tuple[float, str, int, float]:
+def resolve_effective_cell_size(context, sim, *, geometry_stats=None) -> tuple[float, str, int, float]:
     """Compute effective cell_size (in scene units), reason note, est starting cells, and max GPU MB.
 
     For SMALLEST_TRIANGLE, uses the 1% area-weighted smallest triangle edge divided by
     cells_per_edge, clamped by smallest_cell and by object_share * max_cells.
     """
     max_mb = (float(sim.max_cells) * BYTES_PER_CELL_ESTIMATE) / (1024.0 * 1024.0)
+    if geometry_stats is None:
+        geometry_stats = collect_sim_geometry_stats(context, sim)
     if sim.cell_from == "VALUE":
         h = max(float(sim.cell_size), 1e-4)
-        _, _, area = collect_sim_geometry_stats(context, sim)
+        _, _, area = geometry_stats
         est_finest = int(max(BLOCK_CELLS, (area / max(h * h, 1e-12)) * (2.0 * sim.surface_cells))) if area > 0 else BLOCK_CELLS
         est_total = int(est_finest * 1.35)
         return h, "", est_total, max_mb
 
-    all_pts, p01_edge, area = collect_sim_geometry_stats(context, sim)
+    all_pts, p01_edge, area = geometry_stats
     if len(all_pts) == 0 or area <= 0.0:
         h = max(float(sim.smallest_cell), float(sim.cell_size))
         return h, "无关联表面网格，使用默认尺寸", BLOCK_CELLS, max_mb

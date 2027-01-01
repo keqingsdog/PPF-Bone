@@ -107,6 +107,33 @@ for %%F in ("%CPU_RUST_EXE%" "%CPU_SERVER_EXE%" "%CPU_PYO3_DLL%") do (
         exit /b 1
     )
 )
+REM The server has its own compile features. Its directory and the solver
+REM backend do not establish whether this binary was built with CPU support.
+set "CPU_SERVER_QUERY=%TEMP%\ppf_cpu_server_backend_%RANDOM%_%RANDOM%.tmp"
+"%CPU_SERVER_EXE%" --build-backend > "!CPU_SERVER_QUERY!"
+if errorlevel 1 (
+    del /q "!CPU_SERVER_QUERY!" 2>nul
+    echo ERROR: CPU server backend query failed. Rebuild with:
+    echo        cargo build --release -p ppf-cts-server --features cpu
+    exit /b 1
+)
+set "CPU_SERVER_BACKEND="
+set "CPU_SERVER_LINES=0"
+for /f "usebackq delims=" %%A in ("!CPU_SERVER_QUERY!") do (
+    set /a CPU_SERVER_LINES+=1
+    set "CPU_SERVER_BACKEND=%%A"
+)
+del /q "!CPU_SERVER_QUERY!" 2>nul
+if not "!CPU_SERVER_LINES!"=="1" (
+    echo ERROR: CPU server backend query returned an invalid answer. Rebuild with:
+    echo        cargo build --release -p ppf-cts-server --features cpu
+    exit /b 1
+)
+if not "!CPU_SERVER_BACKEND!"=="cpu" (
+    echo ERROR: CPU server reports backend "!CPU_SERVER_BACKEND!". Rebuild with:
+    echo        cargo build --release -p ppf-cts-server --features cpu
+    exit /b 1
+)
 if "!HAS_ROCM!"=="1" (
     for %%F in (bin\amdhip64_7.dll share\doc\rocm-core\LICENSE.md share\hip\version share\therock\therock_manifest.json .info\version) do (
         if not exist "%ROCM_DIR%\%%F" (

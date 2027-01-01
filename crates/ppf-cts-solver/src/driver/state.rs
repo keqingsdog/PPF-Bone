@@ -2139,13 +2139,12 @@ pub struct PushStaging {
 }
 
 impl SolverState {
-    /// Install the collision policy at a trial boundary, before capturing MeshRefs.
-    pub(super) fn replace_escape_pairs(
-        &mut self,
-        device: &mut impl Device,
-        data: &DataSet,
-        pairs: &[(u32, u32)],
-    ) -> FatalResult<()> {
+    /// Prepare a replacement without publishing it. Batch recovery publishes
+    /// its active entries before freeing the old overlay, so a free failure
+    /// remains fatal while the live filter and active set agree.
+    pub(super) fn prepare_escape_pairs(
+        &mut self, device: &mut impl Device, data: &DataSet, pairs: &[(u32,u32)],
+    ) -> FatalResult<Option<super::escape_filter::Overlay>> {
         if !pairs.is_empty() {
             let supported = self.escape_supported_bodies
                 .get_or_insert_with(|| super::escape_filter::supported_bodies(data));
@@ -2157,9 +2156,24 @@ impl SolverState {
                 }
             }
         }
-        let links = self.escape.local.links();
-        let replacement = super::escape_filter::upload_with_links(device, data, pairs, &links)?;
-        if let Some(mut previous) = std::mem::replace(&mut self.escape_filter, replacement) {
+        Ok(super::escape_filter::upload_with_links(device, data, pairs, &self.escape.local.links())?)
+    }
+
+    pub(super) fn swap_escape_pairs(
+        &mut self, replacement: Option<super::escape_filter::Overlay>,
+    ) -> Option<super::escape_filter::Overlay> {
+        std::mem::replace(&mut self.escape_filter, replacement)
+    }
+
+    /// Install the collision policy at a trial boundary, before capturing MeshRefs.
+    pub(super) fn replace_escape_pairs(
+        &mut self,
+        device: &mut impl Device,
+        data: &DataSet,
+        pairs: &[(u32, u32)],
+    ) -> FatalResult<()> {
+        let replacement = self.prepare_escape_pairs(device, data, pairs)?;
+        if let Some(mut previous) = self.swap_escape_pairs(replacement) {
             previous.free(device)?;
         }
         Ok(())

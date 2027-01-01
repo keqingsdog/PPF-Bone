@@ -22,11 +22,52 @@ _legacy_offsets = {}
 _gpu_axes = {}
 _pose_revision = 0
 _sample_cache = {}
+_axes_suspended = False
+
+
+def _axes_enabled():
+    """Any enabled scene can need this shared display cache."""
+    return any(
+        (display := getattr(scene, 's1_bone_display', None)) is not None
+        and display.enabled and display.show_joint_axes
+        for scene in bpy.data.scenes
+    )
+
+
+def _suspend_axes():
+    """Discard display-only state once, preserving legacy author offsets."""
+    global _axes_suspended, _pose_revision, _draw_selection_signature
+    if _axes_suspended:
+        return
+    _axes_suspended = True
+    _pose_revision += 1
+    _draw_selection_signature = None
+    _frames.clear()
+    _sample_cache.clear()
+    _pmx_cache.clear()
+    _pmx_tables.clear()
+    _owner_snapshot_cache.clear()
+    _proxy_index.clear()
+    _gpu_axes.clear()
+
+
+def display_changed():
+    """Respond to the master and axes switches without walking scene objects."""
+    global _axes_suspended, _draw_selection_signature
+    if not _axes_enabled():
+        _suspend_axes()
+        return
+    _axes_suspended = False
+    _draw_selection_signature = None
+    if _handler is not None:
+        from ..core import on_demand
+        on_demand.arm(_sample, 0.0)
 
 
 @persistent
 def _reset_for_load(*_args):
-    global _pose_revision, _draw_selection_signature
+    global _pose_revision, _draw_selection_signature, _axes_suspended
+    _axes_suspended = False
     _pose_revision += 1
     _draw_selection_signature = None
     _frames.clear()
@@ -44,6 +85,13 @@ def _invalidate_armature_index(_scene, depsgraph):
     from ..core.capture_origin import is_timeline_batch_active
     if is_timeline_batch_active():
         return
+    # A disabled axes display does not need to inspect every changed object.
+    # Clear the display caches once so changes made while off cannot be reused.
+    if not _axes_enabled():
+        _suspend_axes()
+        return
+    if _axes_suspended:
+        display_changed()
     # Bone membership, names and custom body identities belong to Armature data.
     # Pose transforms update armature/proxy objects and invalidate sampled axes
     # without forcing a table rebuild. Viewport orbit triggers none of these.
@@ -234,10 +282,8 @@ def _sample():
     # guard its independent 10 Hz timer kept sampling PMX joint frames and
     # tagging redraws while the user had switched the overlay off. The
     # check only reads the per-scene switch, no object/bone enumeration.
-    if not idle_guard.gpu_display_enabled():
-        if _frames or _sample_cache:
-            _frames.clear()
-            _sample_cache.clear()
+    if not _axes_enabled():
+        _suspend_axes()
         return None
     from ..core.capture_origin import is_timeline_batch_active
     if is_timeline_batch_active():
@@ -268,7 +314,8 @@ def _sample():
             try:
                 with bpy.context.temp_override(window=window, area=area, region=region):
                     context = bpy.context
-                    if not context.scene.s1_bone_display.show_joint_axes:
+                    if not (context.scene.s1_bone_display.enabled
+                            and context.scene.s1_bone_display.show_joint_axes):
                         continue
                     arm = active_armature(context)
                     if arm is None:
@@ -405,7 +452,7 @@ def _note_draw_selection(context):
 def _draw():
     context = bpy.context
     display = getattr(getattr(context, 'scene', None), 's1_bone_display', None)
-    if display is None or not display.enabled:
+    if display is None or not display.enabled or not display.show_joint_axes:
         return
     if not context.space_data.overlay.show_overlays:
         return

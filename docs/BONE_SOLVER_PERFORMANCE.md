@@ -17,6 +17,42 @@ Windows CPU 与 CUDA 使用同一个源码根。构建入口和依赖见 [构建
 | CUDA | 动态面、边和点碰撞树的兼容同层 refit 合并提交。点面 CCD 在严格内点胜出时复用已算分离向量，正规浮点数走等价的最低位运算，特殊值沿用原算法。该算术仅在三个 CUDA 点面扫掠调用处实例化。 | `driver/contact.rs`、`kernels/contact/aabb_refit_siblings.kernel.cpp`、`kernels/contact/ccd_sweep.kernel.cpp`、同目录的 `accd.hpp` 与 `distance.hpp` |
 | CPU、CUDA | 对静止或单段仿射平移的硬 Pin，按 CCD 接受的前缀重采样约束，核对姿态、时长与场景时钟。超出适用域使用原有缩步和回滚。 | `backend.rs`、`driver/step.rs`、`driver/affine_pin_prefix_test.rs` |
 
+## 根骨骼运动与允许穿透
+
+自动允许穿透的纯刚体根运动，在原整段曲线 CCD 无法认证时，可用同一物理中点对现有候选做两段复核。活动根按原作者曲线采样，自由顶点按相同时间比例插值。两段分别计算保守包络及中点舍入误差，各自执行原生 CCD 与解析碰撞检查。仅两段均通过时保留原候选，提交前的其他校验、终点和物理时钟不变。检查失败时恢复整段检查的碰撞见证，沿用原缩步和局部放行路径。保护关系和碰撞掩码继续生效。
+
+此优化要求优先完成、自动刚体范围、活动旋转根、全部顶点属于刚体，没有普通布料、Rod、Tet、Stitch、颗粒、额外物体动画或用户碰撞时间窗口。内部生成的过滤掩码继续使用。整段检查通过时不计算中点，也不追加分段 CCD。独立试验须设置 `PPF_ESCAPE_RIGID_CURVE_REFINE=1` 才启用两段复核，`PPF_ESCAPE_RIGID_CURVE_TRACE=1` 输出 `PPF_ROOT_CURVE_REFINE` 的分段结果和耗时。
+
+纯刚体自动模式还可在同一 Newton 试算中提前识别单对持续阻挡。新路径要求原生网格扫掠连续三次发现同一获准对象对，一端受驱动，另一端可动。首次从偶数轮开始，下一轮仅在已有紧迫证据时增加一次采样。碰撞比例均小于 `0.0005`，累计推进小于 `0.25`，三次推进增量小于 `0.002`，碰撞比例不得相对上一轮上升超过 5%。候选不唯一、邻近原生槽无法解码或与主记录不符、对象对变化、采样中断、进度回退或保护规则不允许时，清除该证据并沿用原检测。确认后仍先回滚到已接受状态，再局部放行并重算。更早放行可能改变动画轨迹，且不保证所有阻塞都能解除。
+
+新放行检测依赖既有 `PPF_ESCAPE_RIGID_EARLY_PRESSURE=1` 与 `PPF_ESCAPE_RIGID_BATCH=1`，并限无额外重采样的活动根刚体自动路径。独立试验须设置 `PPF_ESCAPE_RIGID_EARLY_LOCAL=1` 才启用新增检测，`PPF_ESCAPE_RIGID_EARLY_TRACE=1` 输出奇数轮采样和触发记录。
+
+独立 Q 试用还可设置 `PPF_ESCAPE_RIGID_CURVE_QUARTERS=1`，对两段复核中仍未通过、且取得允许碰撞范围内活动根原生见证的半段再细分。它依赖 `PPF_ESCAPE_RIGID_CURVE_REFINE=1`，对于无可靠根见证、自由体之间的碰撞和受保护对象保留原拒绝。自由点按完整区间的原始端点与绝对时刻插值，子段计入两端舍入误差。子段均通过时才保留原候选，失败或错误仍恢复整段见证。`PPF_ESCAPE_RIGID_CURVE_TRACE=1` 也会输出 `PPF_ROOT_CURVE_QUARTERS` 的见证类别、追加查询次数和救回情况。
+
+以上三个试验变量仅在值精确为 `1` 时启用。未设置、`0` 和其他值均关闭。普通源码构建沿用原来的缩步、放行和保护规则。变量在进程首次读取时确定，A/B 对照需分别启动进程，不需要在 Blender 面板新增设置。
+
+CPU 定向测试已通过，包括两根相向运动的包络、自由点中点精度、见证恢复、真实 CCD 的前半和后半弧中碰撞、整段保守拒绝而两段通过，以及局部早放行的连续证据和原生近邻槽歧义拒绝。以下命令从仓库根目录执行，构建环境按[构建说明](../BUILDING_BONES.md)配置。
+
+```powershell
+cargo test -p ppf-cts-solver --features cpu root_curve_refine_
+cargo test -p ppf-cts-solver --features cpu root_curve_quarters_
+cargo test -p ppf-cts-solver --features cpu local_early_requires_independent_tight_nonrecovering_unique_hits
+cargo test -p ppf-cts-solver --features cpu local_early_switch_requires_exact_one
+cargo test -p ppf-cts-solver --features cpu rigid_local_uniqueness_rejects_ambiguous_near_slots
+```
+
+以上测试覆盖指定的算法和 CPU 路径，不代表其他后端或整场动画的性能。180 帧场景的整程耗时和正常场景开销以各自独立实测记录为准。
+
+### 原生终点与 PMX 直接解试验
+
+直接启动求解器时，`PPF_RIGID_ENDPOINT_CERTIFY` 与 `PPF_RIGID_PMX_DIRECT_FAST` 仅在值为 `1` 时启用。2027.01.01+ 的 CPU 和 CUDA 前端会清除终点预审开关，并为满足条件的场景启用 PMX 直接解优化。终点预审面向符合条件的纯刚体原生根运动。端点已就绪时可进入最终轮，端点尚未就绪时可对剩余运动执行完整 CCD 预审。EP3 将原有 `root_boundary_sliver_would_form` 小于 100 ns 的判断作为额外必要条件；通过预审后仍执行原最终轮和时间验收。预审不构成最终轮的碰撞证书；不符合条件或检查未通过时沿用原生推进和回退路径。此试验不适用于混合场景的通用推进。
+
+后者面向合格的纯刚体 PMX 关节系统：同一 Newton 轮拟合和冻结成功后复用该轮刚体拟合，并按需延迟预条件器构建。直接解被拒绝或不适用时，原生求解路径按需完整构建预条件器；直接解仍以当轮原生算子检查真实残差。该试验不调低 `cg_tol`。不同求解迭代路径可能改变自由体的位姿，不能承诺轨迹逐位一致。原生根允许参与；外部物体运动、硬约束、自由点和混合系统不属于此优化域。
+
+设置 `PPF_RIGID_ENDPOINT_TRACE=1` 可输出终点预审信息；设置 `PPF_RIGID_PMX_DIRECT_FAST_TRACE=1` 可输出准入、拟合复用、懒构建和实际预条件器回退信息。各试验应在单独进程中启用，源码试验不代表正式发布。
+
+EP3 CPU 定向测试结果为 141 项通过、0 项失败、2 项夹具跳过。上一版相同逻辑的 protected-palm 场景中，将直接解预算设为 1 字节时，CPU 和 CUDA 分别有 519 次、491 次预算拒绝并正常回退。EP3 CPU 在第 20 帧以 192 轮真实提交，但后续自由体轨迹偏差达到 137.03 mm，且多发生 3 次放行，因此目前仅作为开发试验，不升为默认。这些证据不证明其他场景的性能和轨迹。测试与构建环境参见[构建说明](../BUILDING_BONES.md)。
+
 ## CUDA 默认优化
 
 CUDA 默认复用刚体直接解的临时缓冲和组装材质块、关节块的存储空间。每轮仍读取当前数据、重建矩阵，并使用当轮算子验收直接解的真实残差。碰撞偏移为精确正零且相应条件成立时，跳过必定无结果的点–点或边–边相交查询。CCD、接触装配及面–边相交检查继续执行。CPU 默认关闭这三项。适用条件见[普通网格求解与续算](EXPERIMENTAL_MESH_SOLVER.md)。

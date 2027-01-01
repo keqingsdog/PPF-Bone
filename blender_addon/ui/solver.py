@@ -2628,11 +2628,11 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         from .dynamics.static_deform_ops import scene_has_capturable_static
         from .dynamics.pin_capture_ops import collect_capturable_pins
         return bool(
-            bool(_pdrd_capture_groups(context))
+            (context.window_manager.s1_capture_bones_in_batch
+             and SOLVER_OT_CaptureBoneMotion.poll(context))
+            or bool(_pdrd_capture_groups(context))
             or scene_has_capturable_static(context)
             or collect_capturable_pins(context, cheap=True)
-            or (context.window_manager.s1_capture_bones_in_batch
-                and SOLVER_OT_CaptureBoneMotion.poll(context))
         )
 
     def execute(self, context):

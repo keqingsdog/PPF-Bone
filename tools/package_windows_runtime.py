@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 ARTIFACTS = ('ppf-contact-solver.exe', 'ppf-cts-server.exe', '_ppf_cts_py.dll', '.ppf-backend')
+MIXED_HELPERS = ('drivers.py', 'mixed_topology.py', 'rigid_export.py', 'static_anchors.py')
 
 def artifact_groups(source, backends, cpu_dir=None, cuda_dir=None):
     """Resolve each complete backend group once; never fall back per file."""
@@ -43,6 +44,19 @@ def require_fem_retry(executable, env):
         raise SystemExit(f'FEM retry capability probe rejected {executable}: '
                          f'exit={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}')
 
+def require_cpu_server(executable, env):
+    """Reject a CPU package with a server compiled for another backend."""
+    command = 'cargo build --release -p ppf-cts-server --features cpu'
+    try:
+        proc = subprocess.run([str(executable), '--build-backend'], env=env,
+                              capture_output=True, text=True, errors='replace', timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f'CPU server backend query failed: {executable}: {exc}. Rebuild with {command}') from exc
+    if proc.returncode != 0 or proc.stdout.strip() != 'cpu':
+        raise SystemExit(f'CPU server backend query rejected {executable}: '
+                         f'exit={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}. '
+                         f'Rebuild with {command}')
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root',type=Path,default=Path(__file__).resolve().parents[1])
@@ -68,6 +82,7 @@ def main():
     # The SOFT frontend's reference builder loads this shared NumPy-only module.
     shared_modules=('fem_scale.py','fem_body_control_events.py')
     required=[source/'blender_addon/core'/name for name in shared_modules]
+    required.extend(source/'blender_addon/mixed_mesh'/name for name in MIXED_HELPERS)
     required.extend(source/name for name in ('LICENSE','NOTICE_BONE_FORK.md','README_BONE_FORK.md','BUILDING_BONES.md','pyproject.toml'))
     required += [args.third_party_runtime/'python/python.exe',
                  args.mingit/'cmd/git.exe',
@@ -90,6 +105,8 @@ def main():
         dll_dirs=[directory,args.msvc_redist]
         if backend=='cuda':dll_dirs.extend((args.cuda_library.parent,args.cuda_bin))
         probe_env['PATH']=os.pathsep.join(map(str,(*dll_dirs,system/'System32',system)))
+        if backend=='cpu':
+            require_cpu_server(directory/'ppf-cts-server.exe',probe_env)
         require_fem_retry(directory/'ppf-contact-solver.exe',probe_env)
         checks.append({'backend':backend,'input_solver':str(directory/'ppf-contact-solver.exe'),
                        'fem_retry_capability':'typed_b32_v1'})
@@ -99,6 +116,8 @@ def main():
         if (source/name).is_dir():shutil.copytree(source/name,output/name,ignore=ignore)
     (output/'blender_addon/core').mkdir(parents=True)
     for name in shared_modules:shutil.copy2(source/'blender_addon/core'/name,output/'blender_addon/core'/name)
+    (output/'blender_addon/mixed_mesh').mkdir(parents=True)
+    for name in MIXED_HELPERS:shutil.copy2(source/'blender_addon/mixed_mesh'/name,output/'blender_addon/mixed_mesh'/name)
     shutil.copytree(args.third_party_runtime/'python',output/'python',ignore=ignore)
     shutil.copytree(args.mingit,output/'mingit',ignore=ignore)
     for crate in ('ppf-cts-core','ppf-cts-solver'):

@@ -87,7 +87,7 @@ def draw_legend(box, context, group):
 
 def draw_targets(context, state):
     """Use the same enabled group / member / global switches as ordinary tint."""
-    from ..models.groups import iterate_active_object_groups
+    from ..models.groups import iterate_active_object_groups, iterate_object_groups_unordered
     from ..core.uuid_registry import get_object_by_uuid
     if not state or getattr(state, "hide_overlay_colors", False):
         return
@@ -99,6 +99,9 @@ def draw_targets(context, state):
             or getattr(getattr(context, "region", None), "type", None) != "WINDOW"
             or not viewport.overlay.show_overlays
             or viewport.shading.type != "SOLID"):
+        return
+    if not any(group.active and group.object_type == "MIXED" and group.show_overlay_color
+               for group in iterate_object_groups_unordered(context.scene)):
         return
     active = context.active_object
     seen = set()

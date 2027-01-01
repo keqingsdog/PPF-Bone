@@ -176,6 +176,8 @@ class StandaloneBoneCapture:
         self.closed = False
         self.frame_sets = 0
         self.started = time.perf_counter()
+        from ...core.encoder.sampling_scope import IsolationBudget
+        self.isolation_budget = IsolationBudget()
         context.view_layer.update()
         from ...core.encoder.captured_bone_motion import CaptureWatch
         self.watch = CaptureWatch()
@@ -197,7 +199,7 @@ class StandaloneBoneCapture:
             from ...core.encoder.captured_bone_motion import evaluating
             from ...core.encoder.sampling_scope import sampling_fast_scope
             with evaluating(self.watch):
-                with sampling_fast_scope(context, isolate_display=True):
+                with sampling_fast_scope(context, isolate_display=True, isolation_budget=self.isolation_budget):
                     result = self._tick_evaluated(context, deadline)
                 context.view_layer.update()
                 return result

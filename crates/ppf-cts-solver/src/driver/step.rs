@@ -612,6 +612,62 @@ fn final_integration_dt(dt: f32, advanced: f64) -> f32 {
     (f64::from(dt) * advanced) as f32
 }
 
+fn rigid_boundary_prefix_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_BOUNDARY_PREFIX").is_some_and(|v| v == "1"))
+}
+fn rigid_bounded_prefix_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_BOUNDED_PREFIX").is_some_and(|v| v == "1"))
+}
+
+// Same f64 mapping and inward f32 rounding as shorten_native for a pending
+// root attempt with an integration duration and unit playback.
+fn bounded_prefix_endpoint(start:f64,end:f64,dt:f32,short:f32)->Option<f64> {
+    if !start.is_finite() || !end.is_finite() || !dt.is_finite() || !short.is_finite()
+        || dt<=0.0 || short<=0.0 || short>=dt || end<=start {return None;}
+    let mut prefix=start+(end-start)*(f64::from(short)/f64::from(dt));
+    if !prefix.is_finite() {return None;}
+    if (prefix-start) as f32>short {
+        prefix=prefix.min(start+f64::from(short));
+        if (prefix-start) as f32>short {prefix=f64::from_bits(prefix.to_bits()-1);}
+    }
+    (prefix>start && prefix<end).then_some(prefix)
+}
+
+/// Return the certified B3 prefix duration only when both sides of the
+/// shortened native endpoint retain the existing clock-sliver safety margin.
+#[allow(clippy::too_many_arguments)]
+fn rigid_boundary_prefix_dt(
+    eligible: bool, step: u32, target: f32, progress: f64, dt: f32,
+    start: f64, end: f64, root_dt: Option<f32>, mesh_only_cut: bool,
+    toi: f32, pre_rounding_toi: f32, toi_recale: f32, strain_toi: f32,
+    rigid_sweep_complete: bool, rotation_capped: bool,
+) -> Option<f32> {
+    if !eligible || step < 8 || !target.is_finite() || target <= 0.0
+        || !progress.is_finite() || progress < f64::from(target) || progress > 0.8
+        || !dt.is_finite() || dt <= 0.0 || !start.is_finite() || !end.is_finite() || end <= start
+        || !root_dt.is_some_and(|value| value.to_bits() == dt.to_bits())
+        || !mesh_only_cut || !toi.is_finite() || !(0.0..1.0).contains(&toi) || toi == 0.0
+        || toi.to_bits() != pre_rounding_toi.to_bits() || toi_recale != 1.0 || strain_toi != 1.0
+        || !rigid_sweep_complete || rotation_capped {
+        return None;
+    }
+    let short = final_integration_dt(dt, progress);
+    if !short.is_finite() || short <= 0.0 || short >= dt { return None; }
+    // Mirror RootState::shorten_native's inward-rounded endpoint without
+    // mutating its pending attempt. The actual B3 still resamples and checks it.
+    let mut prefix = start + (end - start) * (f64::from(short) / f64::from(dt));
+    if !prefix.is_finite() { return None; }
+    if (prefix - start) as f32 > short {
+        prefix = prefix.min(start + f64::from(short));
+        if (prefix - start) as f32 > short { prefix = prefix.next_down(); }
+    }
+    (prefix > start && prefix < end
+        && prefix - start > ROOT_BOUNDARY_SLIVER_SECONDS
+        && end - prefix > ROOT_BOUNDARY_SLIVER_SECONDS).then_some(short)
+}
+
 /// Independent opt-in switch for committing B3's CCD-certified shortened prefix
 /// (default OFF = exact legacy host kinematics retry; `PPF_W2B_B3_COMMIT_SHORTENED=1` enables).
 fn parse_w2b_b3_commit_shortened(raw: Option<&str>) -> bool {
@@ -634,6 +690,39 @@ fn final_clock_preserves_root_endpoint(dt: f32, advanced: f64, root_dt: Option<f
         && 1.0 - advanced as f32 == 0.0
         && final_integration_dt(dt, advanced).to_bits() == dt.to_bits()
         && root_dt.is_some_and(|value| value.to_bits() == dt.to_bits())
+}
+
+// The endpoint probe is opt-in and never changes the ordinary final-clock
+// predicate. A successful probe only starts the existing final certification.
+fn rigid_endpoint_certify_enabled() -> bool {
+    std::env::var_os("PPF_RIGID_ENDPOINT_CERTIFY").is_some_and(|v| v == "1")
+}
+
+fn rigid_boundary_endpoint_probe_eligible(
+    enabled: bool, first_trial: bool, clean_trial: bool, scope: bool,
+    progress_ready: bool, ordinary_final_ready: bool, prefix_selected: bool,
+    attempt_matches: bool,
+) -> bool {
+    enabled && first_trial && clean_trial && scope && progress_ready
+        && !ordinary_final_ready && !prefix_selected && attempt_matches
+}
+
+fn rigid_boundary_endpoint_probe_sliver_eligible(base_eligible: bool, dt: f32, advanced: f64) -> bool {
+    base_eligible && root_boundary_sliver_would_form(dt, advanced)
+}
+
+fn rigid_endpoint_clock_matches(start: f64, end: f64, dt: f32,
+    expected_start: f64, expected_end: f64, expected_dt: f32) -> bool {
+    start.to_bits() == expected_start.to_bits() && end.to_bits() == expected_end.to_bits()
+        && dt.to_bits() == expected_dt.to_bits()
+}
+
+/// The CPU pure-rigid recovery path may use the existing exact-endpoint
+/// certificate. This only enables its checks; it does not accept a step.
+fn cpu_rigid_exact_root_final(backend: &str, cut: super::contact::CutCapture,
+    finish_priority: bool, active_root_attempt: bool) -> bool {
+    backend == "host" && cut == super::contact::CutCapture::Rigid
+        && finish_priority && active_root_attempt
 }
 // Route uncommitted root trial stalls into the existing bounded, fully
 // restored subdivision by default (opt-out via `=0`). A rounded candidate
@@ -743,9 +832,51 @@ pub(crate) struct PrescribedRefusal {
     pub native_rejections: u32,
 }
 
+// Never make this part of SolverState or a checkpoint. Only the next trial
+// in this invocation may consume it, after the ordinary rollback and a
+// successful exclusion of the exact mesh blocker that produced it.
+struct RigidWarmStart {
+    seed: super::escape_warm::Seed,
+    plan: crate::joint_root_motion_state::NativeStep,
+    targets: Vec<crate::joint_root_motion_wire::RootPose>,
+    prev_dt: f32,
+    pair: (u32, u32),
+}
+
+fn rigid_warm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_WARM").is_some_and(|s| s == "1"))
+}
+
+fn rigid_finish_tail_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_FINISH_TAIL").is_some_and(|s| s == "1"))
+}
+
+fn finish_tail_progress(step: u32, progress: f64) -> bool {
+    step >= 16 && (0.5..=0.8).contains(&progress)
+}
+
+#[test]
+fn bounded_prefix_tail_needs_persistent_progress() {
+    assert!(!finish_tail_progress(15, 0.7));
+    assert!(finish_tail_progress(16, 0.5));
+    assert!(finish_tail_progress(20, 0.8));
+    for p in [0.5_f64.next_down(), 0.8_f64.next_up(), f64::NAN, f64::INFINITY] {
+        assert!(!finish_tail_progress(20, p));
+    }
+}
+
 #[derive(Default)]
 struct TrialEvidence {
     terminal_replay: bool,
+    rigid_after_release: bool,
+    rigid_endpoint_allowed: bool,
+    rigid_endpoint_selected: bool,
+    // Only from the exact mesh sweep that triggered the native pressure exit.
+    rigid_extras: Vec<((u32,u32),f32)>,
+    warm_input: Option<RigidWarmStart>,
+    warm_output: Option<RigidWarmStart>,
     newton: Option<NewtonCap>,
     pcg_h: Option<f32>,
     prescribed: Option<(PrescribedCause, f32)>,
@@ -855,6 +986,12 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
         // No-op openings must return false, so they never buy another attempt.
         let finish_priority=state.escape.finish_priority();
         let escape_retry_cost=u32::from(!finish_priority);
+        // This is local to one accepted-time advance. A newly installed rigid
+        // exclusion changes the problem, so each subsequent trial starts with
+        // fresh witnesses. Never carry prior votes across a release or C5.
+        let mut rigid_release_in_chain = false;
+        let mut next_rigid_warm = None;
+        let mut first_trial = true;
         loop {
             let retry=rejections;
             let can_open_escape=finish_priority || retry<max_rejections;
@@ -883,8 +1020,14 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             let newton_scope=allow_newton && domain_sink.is_some() && super::newton_root_scope(state,(*param).playback);
             let mut evidence = TrialEvidence {
                 terminal_replay: terminal_host_retry(retry_budget, state.host_retry_pending.is_some()),
+                rigid_after_release: finish_priority && rigid_release_in_chain,
+                rigid_endpoint_allowed: first_trial && needs_full_trial_snapshot
+                    && next_rigid_warm.is_none() && !rigid_release_in_chain
+                    && state.host_retry_pending.is_none(),
+                warm_input: next_rigid_warm.take(),
                 ..Default::default()
             };
+            first_trial = false;
             let mut kinematics_shortened=if allow_kinematics {Some((0.0, "b3_shorten"))} else {None};
             let outcome=advance_trial(device,data,param,state,adaptive_retry,swing_scope_supported,prepared,&mut committed,&mut evidence,&mut kinematics_shortened,affine_pins,soft_pull);
             if state.escape.enabled() && committed && outcome.as_ref().is_ok_and(|r|r.success()) {
@@ -997,6 +1140,7 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                 && outcome.as_ref().is_ok_and(|r|!r.newton_progress && r.pcg_success
                     && r.intersection_free && r.contact_separated && r.pin_feasible)
                 && super::escape::retry(device,data,state,history.0,history.2,evidence.newton.as_ref().unwrap().dt,retry,true)? {
+                rigid_release_in_chain = true;
                 rejections+=escape_retry_cost;
                 continue;
             }
@@ -1097,6 +1241,7 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
                         && root_trial_needs_subdivision(&outcome)
                         && super::escape::retry(device,data,state,history.0,history.2,
                             refusal.failed_dt,retry,newton_candidate.is_some())? {
+                        rigid_release_in_chain = true;
                         rejections+=escape_retry_cost;
                         continue;
                     }
@@ -1198,12 +1343,17 @@ unsafe fn advance_impl<D:Device>(device:&mut D,data:&DataSet,param:*mut ParamSet
             // Only switch contact membership after restoring the original
             // accepted pose and trial-local state. Start a new solve using
             // native planning, never enlarge an already certified prefix.
+            let warm_pair = state.escape.candidate.as_ref().map(|report| report.pair);
             if state.escape.enabled() && !committed && !controlled && prepared.is_none()
                 && (*param).playback==1.0 && state.roots.curve_retry && can_open_escape
                 && chart_failed_dt.is_none() && material_failed_dt.is_none()
                 && root_trial_needs_subdivision(&outcome)
-                && super::escape::retry(device,data,state,history.0,history.2,
-                    state.roots.trial_dt().unwrap_or(0.0),retry,newton_candidate.is_some())? {
+                && super::escape::retry_batch(device,data,state,history.0,history.2,
+                    state.roots.trial_dt().unwrap_or(0.0),retry,newton_candidate.is_some(),
+                    if newton_candidate.is_some() { &evidence.rigid_extras } else { &[] })? {
+                rigid_release_in_chain = true;
+                next_rigid_warm = evidence.warm_output.take()
+                    .filter(|guess| Some(guess.pair) == warm_pair && newton_candidate.is_some());
                 state.roots.clear_sticky_ceiling();
                 requested=None;
                 rejections+=escape_retry_cost;
@@ -1324,6 +1474,62 @@ fn lazy_direct_precond_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         !std::env::var_os("PPF_BODY_FULL_LAZY_PRECOND").is_some_and(|v| v == "0")
     })
+}
+
+fn rigid_pmx_direct_fast_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+fn rigid_pmx_direct_fast_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| rigid_pmx_direct_fast_value(std::env::var_os("PPF_RIGID_PMX_DIRECT_FAST").as_deref()))
+}
+
+fn rigid_pmx_direct_fast_trace() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PPF_RIGID_PMX_DIRECT_FAST_TRACE").is_some_and(|v| v == "1"))
+}
+
+// Kept separate from the ordinary lazy-direct policy: every condition here is
+// required before a frozen rigid PMX fit or its preconditioner may be reused.
+fn rigid_pmx_direct_fast_admitted(enabled: bool, rigid_pmx: bool, soft: bool,
+    pure_rigid: bool, unconstrained: bool, no_motion: bool, other_lazy_gates: bool) -> bool {
+    enabled && rigid_pmx && soft && pure_rigid && unconstrained && no_motion && other_lazy_gates
+}
+
+fn lazy_direct_joint_eligible(legacy_count: u32, pmx_fast: bool, soft_count: u32) -> bool {
+    legacy_count != 0 || (pmx_fast && soft_count != 0)
+}
+
+#[cfg(test)]
+mod rigid_pmx_direct_fast_tests {
+    use super::{lazy_direct_joint_eligible, rigid_pmx_direct_fast_admitted as admitted, rigid_pmx_direct_fast_value};
+
+    #[test]
+    fn switch_is_strictly_opt_in() {
+        assert!(!rigid_pmx_direct_fast_value(None));
+        assert!(!rigid_pmx_direct_fast_value(Some(std::ffi::OsStr::new("0"))));
+        assert!(!rigid_pmx_direct_fast_value(Some(std::ffi::OsStr::new("true"))));
+        assert!(rigid_pmx_direct_fast_value(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    #[test]
+    fn requires_switch_and_every_domain_gate() {
+        assert!(admitted(true, true, true, true, true, true, true));
+        for i in 0..7 {
+            let mut gates = [true; 7];
+            gates[i] = false;
+            assert!(!admitted(gates[0], gates[1], gates[2], gates[3], gates[4], gates[5], gates[6]));
+        }
+    }
+
+    #[test]
+    fn soft_only_lazy_route_falls_back_when_not_admitted() {
+        assert!(lazy_direct_joint_eligible(0, true, 1));
+        assert!(!lazy_direct_joint_eligible(0, false, 1));
+        assert!(!lazy_direct_joint_eligible(0, true, 0));
+        assert!(lazy_direct_joint_eligible(1, false, 0));
+    }
 }
 
 unsafe fn build_nodal_precond<D: Device>(
@@ -1594,11 +1800,25 @@ unsafe fn advance_trial_body<D: Device>(
     // host may install a new table only between steps, so one borrow is both
     // cheaper and the only reading that cannot see a table change mid-step.
     let mut window_guard = super::lock_collision_windows();
-    let windows = Windows {
+    let mut windows = Windows {
         vertex: window_guard.as_mut().and_then(|table| table.vertex_active()),
         edge: window_guard.as_mut().and_then(|table| table.edge_active()),
         face: window_guard.as_mut().and_then(|table| table.face_active()),
     };
+    static RIGID_FILTER_PRUNE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *RIGID_FILTER_PRUNE.get_or_init(||
+        std::env::var_os("PPF_RIGID_FILTER_PRUNE").as_deref() == Some(std::ffi::OsStr::new("1")));
+    if enabled {
+        let pure_rigid = state.rigid.n_bodies != 0 && state.rigid.n_cloth == 0
+            && data.pdrd_vert_list.size as usize == state.sizes.vertices
+            && state.sizes.tets == 0 && state.sizes.rods == 0 && state.sizes.stitches == 0
+            && state.sizes.grains == 0;
+        let has_window = window_guard.as_ref().is_some_and(|table| table.is_initialized());
+        if let Some(contact) = state.contact.as_mut() {
+            windows = contact.rigid_filter_windows(device, enabled, pure_rigid, has_window, windows,
+                state.prop_vertex.host(), state.mesh_edge.host(), state.mesh_face.host())?;
+        }
+    }
 
     let _pre_newton = std::time::Instant::now();
     // STEP A1. The initial scene build owns the primitive topology for this
@@ -2044,7 +2264,64 @@ unsafe fn advance_trial_body<D: Device>(
     );
     let local_finish_priority = state.escape.finish_priority();
     let native_rigid_cuts = cut_mode == super::contact::CutCapture::Rigid;
-    let mut escape_pressure=super::escape::Pressure::new(native_rigid_cuts);
+    let fast_rigid_after_release = cut_mode.after_release_eligible(local_finish_priority, evidence.rigid_after_release);
+    let early_mesh_pressure = cut_mode.early_pressure_eligible(super::escape::Pressure::early_mesh_enabled(), local_finish_priority);
+    evidence.rigid_extras.clear();
+    let batch_enabled = early_mesh_pressure && !controlled && prepared.is_none()
+        && prm.playback==1.0 && state.roots.active() && state.fem_roots.runtime.is_none()
+        && super::escape_pressure::MeshBatch::enabled();
+    let local_early = batch_enabled && state.escape.automatic_rigid_retry()
+        && super::escape_pressure::LocalEarly::enabled();
+    // This scope deliberately excludes history-dependent actuators, affine
+    // pins, analytic contacts, fluids and any external motion resampling.
+    // Only a pure rigid mesh with a native, unchanged root trajectory may
+    // transport a feasible initial guess through a contact-set reduction.
+    let warm_enabled = batch_enabled && rigid_warm_enabled();
+    let tail_enabled = batch_enabled && rigid_finish_tail_enabled();
+    let rigid_history_free_scope = native_rigid_cuts
+        && !prm.disable_contact && !retry_factor_only
+        && !state.object_motion.active()
+        && state.fem_roots.runtime.is_none() && state.joints.rigid_warm_compatible()
+        && state.joints.twist_selection().is_none() && !state.joints.material_spin_active()
+        && !state.joints.curves.active()
+        && !state.hard.active() && state.air.is_empty() && !state.plastic.any()
+        && state.plane_friction.is_none() && state.floor.is_empty() && state.sphere.is_empty()
+        && state.fix.is_empty() && state.pull.is_empty() && state.contact.is_some()
+        && grains == 0 && locked_groups == 0 && state.sizes.rods == 0
+        && state.sizes.tets == 0 && state.sizes.stitches == 0
+        && data.pdrd_vert_list.size as usize == vertices && state.rigid.n_cloth == 0
+        && data.constraint.mesh.vertex.size == 0 && !window_guard.as_ref().is_some_and(|t| t.is_initialized())
+        && kinematics_shortened.is_none() && affine_pins.is_none() && soft_pull.is_none()
+        && root_attempt.as_ref().is_some_and(|a| !a.body_indices.is_empty()
+            && a.start_s.to_bits() == prm.time.to_bits()
+            && a.end_s.to_bits() == root_plan.end_s.to_bits()
+            && a.integration_dt_s.map(f32::to_bits) == Some(dt.to_bits()));
+    let rigid_retry_scope = (warm_enabled || tail_enabled) && state.escape.automatic_rigid_retry()
+        && rigid_history_free_scope;
+    let warm_scope = warm_enabled && rigid_retry_scope;
+    // A traced initialization can verify PMX eligibility without waiting
+    // for the first expensive jam. Never emit per-iteration diagnostics.
+    if (warm_enabled || tail_enabled) && super::escape_witness::tracing() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| { log::message!(
+            "PPF_ESCAPE_RIGID_SCOPE warm={} tail={} joint_ok={} joint_rows={} root_count={} vertices={} rows={} fix={} pull={} windows={} motion={} spin={} curve={} history={} mesh_friction={}",
+            warm_scope, tail_enabled && rigid_retry_scope, state.joints.rigid_warm_compatible(),
+            state.joints.soft.active(), root_attempt.as_ref().map_or(0, |a| a.body_indices.len()),
+            vertices, state.rigid.nrow, state.fix.len(), state.pull.len(),
+            window_guard.as_ref().is_some_and(|t| t.is_initialized()), state.object_motion.active(),
+            state.joints.material_spin_active(), state.joints.curves.active(),
+            state.joints.twist_selection().is_some(), mesh_friction_enabled); });
+    }
+    let mut warm_input = evidence.warm_input.take().filter(|guess|
+        warm_scope && evidence.rigid_after_release && guess.plan == root_plan
+        && guess.prev_dt.to_bits() == prm.prev_dt.to_bits()
+        && root_attempt.as_ref().is_some_and(|a| guess.targets == a.target
+            && guess.seed.applicable(state, a.start_s, a.end_s, dt, &a.body_indices)));
+    let mut pressure_mesh_pair = None;
+    evidence.warm_output = None;
+    let mut mesh_batch = super::escape_pressure::MeshBatch::default();
+    let mut local_early_pressure = super::escape_pressure::LocalEarly::default();
+    let mut escape_pressure=super::escape::Pressure::new(native_rigid_cuts, fast_rigid_after_release, early_mesh_pressure);
     let mut final_step = false;
     let mut root_refinement_retries: u32 = 0;
     let mut root_refinement_best_residual: f64 = f64::INFINITY;
@@ -2052,6 +2329,9 @@ unsafe fn advance_trial_body<D: Device>(
     let mut last_root_sweep_toi: f32 = 1.0;
     let mut shape_rotation = Vec::new();
     let mut final_clock_initialized = false;
+    let rigid_endpoint_enabled = rigid_endpoint_certify_enabled();
+    let rigid_endpoint_trace = rigid_endpoint_enabled
+        && std::env::var_os("PPF_RIGID_ENDPOINT_TRACE").is_some_and(|v| v == "1");
     let mut affine_prefix_end = None;
     let mut affine_prefix_fix = Vec::new();
     let mut affine_clipped_fraction = None;
@@ -2062,7 +2342,9 @@ unsafe fn advance_trial_body<D: Device>(
     } else {
         None
     };
-    let exact_root_final = exact_root_final_mode.as_deref().is_some_and(|value| value == "1");
+    let exact_root_final = exact_root_final_mode.as_deref().is_some_and(|value| value == "1")
+        || cpu_rigid_exact_root_final(device.info().backend, cut_mode, local_finish_priority,
+            root_attempt.as_ref().is_some_and(|a| !a.body_indices.is_empty()));
     let exact_root_final_shadow = exact_root_final_mode.as_deref().is_some_and(|value| value == "shadow");
     let exact_root_final_receipt = exact_root_final_shadow
         || std::env::var_os("PPF_ROOT_EXACT_FINAL_RECEIPT").is_some_and(|value| value == "1");
@@ -2109,6 +2391,25 @@ unsafe fn advance_trial_body<D: Device>(
         // escape does not cover this.
         let active_roots=root_attempt.as_ref().is_some_and(|a|!a.body_indices.is_empty());
         if escape_pressure.stop || root_final_budget_exhausted(step,prm.max_newton_steps,final_step,active_roots) {
+            // Reaching the *next* B0 proves B31, B32 and their joint gates
+            // all completed. Never save a B29 proposal or an endpoint pass.
+            if warm_scope && escape_pressure.stop && !final_step && result.success()
+                && !full_remaining_sweep_accepted && toi_advanced > 0.0
+                && toi_advanced < f64::from(prm.target_toi).min(0.25)
+                && (prm.max_newton_steps == 0 || step < prm.max_newton_steps)
+            {
+                if let (Some(a), Some(report)) = (root_attempt.as_ref(), state.escape.candidate) {
+                    if Some(report.pair) == pressure_mesh_pair && report.source == "newton_mesh"
+                        && state.escape.batch_pair_allowed(report.pair) {
+                        evidence.warm_output = super::escape_warm::Seed::capture(
+                            device, state, a.start_s, a.end_s, dt, toi_advanced, &a.body_indices,
+                        )?.map(|seed| RigidWarmStart {
+                            seed, plan: root_plan, targets: a.target.clone(),
+                            prev_dt: prm.prev_dt, pair: report.pair,
+                        });
+                    }
+                }
+            }
             // BOTH LINES BELONG TO THE SOLVER'S OWN TRANSCRIPT, so both are
             // bare. The two exponents are rebuilt because C's `%.2e` writes
             // `5.96e-09` where Rust's `{:.2e}` writes `5.96e-9`.
@@ -2187,12 +2488,17 @@ unsafe fn advance_trial_body<D: Device>(
                     return Ok(result);
         }
 
+        let early_has_driven = active_roots || state.object_motion.active();
+        if local_early { local_early_pressure.expire(step); }
         let capture_cut = if cut_mode == super::contact::CutCapture::Primitive
-            && state.escape.local.capture_extra(step, toi_advanced, local_finish_priority) {
+            && state.escape.local.capture_extra(step, toi_advanced, local_finish_priority, early_has_driven) {
             cut_mode
         } else {
-            cut_mode.on_step(step, prm.max_newton_steps)
+            cut_mode.on_step_after_release(step, prm.max_newton_steps, fast_rigid_after_release)
         };
+        let capture_cut_mesh = if local_early && local_early_pressure.wants_odd(step) {
+            super::contact::CutCapture::Rigid
+        } else { cut_mode.for_early_mesh(capture_cut, step, early_mesh_pressure) };
         if measure_animation_work {
             crate::backend::animation_work::newton();
         }
@@ -2274,6 +2580,12 @@ unsafe fn advance_trial_body<D: Device>(
         // step with it BEFORE the targets are rebuilt off them.
         if final_step {
             if initialize_final_clock(final_step,final_clock_initialized) {
+            if evidence.rigid_endpoint_selected && !root_attempt.as_ref().is_some_and(|a|
+                a.start_s.to_bits() == authored_root_plan.start_s.to_bits()
+                    && a.end_s.to_bits() == authored_root_plan.end_s.to_bits()
+                    && a.integration_dt_s.map(f32::to_bits) == Some(dt.to_bits())) {
+                return Err(Fatal::invariant("RIGID_ENDPOINT_PROBE: original root clock changed"));
+            }
             #[cfg(all(test, feature = "cpu"))]
             if PRIVATE_TEST_AFFINE_B3.with(|active| active.replace(false)) {
                 toi_advanced *= 0.5;
@@ -2340,7 +2652,7 @@ unsafe fn advance_trial_body<D: Device>(
                     }
                 }
             }
-            if affine_prefix_end.is_none() && toi_advanced < 1.0 && !state.fix.is_empty() {
+            if !evidence.rigid_endpoint_selected && affine_prefix_end.is_none() && toi_advanced < 1.0 && !state.fix.is_empty() {
                 let back = 1.0 - toi_advanced as f32;
                 let pins = state.fix.len() as u32;
                 let rewind_args = RewindFixArgs {
@@ -2356,7 +2668,7 @@ unsafe fn advance_trial_body<D: Device>(
             // formed in double and rounded ONCE on the way back. Multiplying in
             // f32 rounds twice and gives a different final step size, which is
             // the clock the whole trailing iteration integrates against.
-            if affine_prefix_end.is_none() {
+            if !evidence.rigid_endpoint_selected && affine_prefix_end.is_none() {
                 dt = final_integration_dt(dt, toi_advanced);
             }
             let certified_requested_dt=dt;
@@ -2920,6 +3232,30 @@ unsafe fn advance_trial_body<D: Device>(
                 }
             }
         }
+        // The first assembly has now frozen the step's friction at the
+        // ACCEPTED pose with the NEW filter. Never anchor it at the guess.
+        // The repeat below returns both CSR value buffers and re-enters B1
+        // from scratch. No previous residual, Hessian, fit, CCD certificate
+        // or vote is imported. Only reached once, before the first solve.
+        if let Some(guess) = warm_input.take() {
+            if step == 1 && !final_step && toi_advanced == 0.0
+                && (!mesh_friction_enabled || (mesh_record_closed
+                    && state.mesh_friction.as_ref().is_some_and(|m| m.complete())))
+            {
+                state.fixed_values = fixed.into_values();
+                toi_advanced = guess.seed.restore(device, state)?;
+                // The tree still bounds the accepted pose; query refresh alone
+                // does not update leaves for the restored trial iterate.
+                let pose = state.eval_x.handle();
+                state.contact.as_mut().ok_or_else(|| Fatal::invariant("escape warm seed requires contact trees"))?
+                    .refresh_leaves(device, data, mesh_refs, pose, pose, 1.0, windows)?;
+                if super::escape_witness::tracing() {
+                    log::message!("PPF_ESCAPE_WARM start={:.17e} pair={:?} dt={:.9e} progress={:.9e}",
+                        prm.time, guess.pair, dt, toi_advanced);
+                }
+                continue;
+            }
+        }
         // How many contact pairs the assembly deposited. Telemetry rather than
         // a term of the solve, and the one
         // stream that separates a scene whose geometry never touches from a
@@ -3069,6 +3405,16 @@ unsafe fn advance_trial_body<D: Device>(
         // A timer around the unreduced branch alone would leave every PDRD and
         // every locked scene with no `> linsolve` line at all.
         let _linsolve = std::time::Instant::now();
+        let pmx_fast_enabled = rigid_pmx_direct_fast_enabled();
+        let pmx_fast_domain = pmx_fast_enabled
+            && state.joints.rigid_warm_compatible()
+            && state.joints.soft.active()
+            && !state.joints.curves.active()
+            && !state.hard.active()
+            && state.rigid.n_cloth == 0
+            && !state.rigid.needs_projection()
+            && !state.object_motion.active();
+        let mut pmx_fit_ready = false;
         // STEP B17. The linear solve.
         // The pattern handles are taken BEFORE the destructure below, which
         // holds the state's fields disjointly and so cannot lend the whole of
@@ -3082,13 +3428,19 @@ unsafe fn advance_trial_body<D: Device>(
             let body_prop=state.rigid_staged.body_prop.handle();
             let rest=state.rigid_staged.rest_centered.handle();
             let mut reduction=super::pdrd::Reduction {map:&state.rigid,staged:&mut state.rigid_staged};
+            let _fit_phase = if pmx_fast_domain { super::phase::start("pmx_fast.initial_fit") } else { None };
             reduction.fit(device,vert_list,state.prop_vertex.handle(),body_prop,rest,
                 state.eval_x.handle(),state.rigid_fit_scratch.handle(),state.rigid_state.handle(),
                 data.pdrd_vert_list.size,&state.pcg_rigid.zero)?;
+            drop(_fit_phase);
+            let _freeze_phase = if pmx_fast_domain { super::phase::start("pmx_fast.soft_freeze") } else { None };
             state.joints.soft.freeze(device,state.eval_x.handle(),state.rigid_state.handle(),
                 state.joints.reference_handle(),&state.rigid,dt,None).map_err(|error|{
                     let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||eprintln!("FEM_PREPARE_CONTEXT source=B17_iterate parameter_time={:.17e} newton_step={} adaptive_retry_token={} dt_bits={:08x} accepted_commit_clock=unavailable",prm.time,step,state.adaptive_retry_token,dt.to_bits())));error
                 })?;
+            drop(_freeze_phase);
+            // Both operations completed for this exact eval_x and fitted state.
+            pmx_fit_ready = pmx_fast_domain;
         }
         let soft_view=state.joints.soft.view(&state.rigid,dt,state.joints.curves.view());
         // The disjoint field borrows the solve needs, taken once: the operator
@@ -3122,9 +3474,20 @@ unsafe fn advance_trial_body<D: Device>(
             fixed_pattern: Some(fixed.pattern()),
             diagonal: diagonal.span(0, 9 * vertices),
         };
+        let pmx_other_lazy_gates = pmx_fast_domain
+            && state.rigid.body_base == 0
+            && state.rigid.n_bodies > 0
+            && state.rigid.n_bodies.checked_mul(6) == Some(state.rigid.dim)
+            && state.rigid_staged.pcg_precision == crate::args::PcgPrecision::Fp32
+            && prm.cg_max_iter > 0
+            && !matches!(std::env::var_os("PPF_PCG_WARM_START").as_deref(), Some(v) if v == "1" || v == "2")
+            && !(prm.max_newton_steps == 2048 && analytic_assembly_ledger.selected(step, prm.max_newton_steps) && analytic_assembly_ledger.post_complete)
+            && !(std::env::var_os("PPF_BODY_FULL_NATIVE_CONTACT_ONLY").is_some_and(|v| v == "1")
+                && !std::env::var_os("PPF_BODY_FULL_NATIVE_NO_CONTACT").map_or(true, |v| v != "0")
+                && !has_assembled_contact);
         let can_defer_nodal_precond = lazy_direct_precond_enabled()
             && pdrd_bodies > 0
-            && soft_view.is_none()
+            && (soft_view.is_none() || pmx_other_lazy_gates)
             && !operator.has_tet_factor()
             && locked_groups == 0
             && (*param).precond != crate::data::PrecondMode::Schwarz
@@ -3139,6 +3502,14 @@ unsafe fn advance_trial_body<D: Device>(
             && std::env::var_os("PPF_BODY_FACTOR_PACKET_SELF_CHECK").is_none()
             && std::env::var_os("PPF_BODY_FULL_NATIVE_AUDIT_REJECT").is_none()
             && std::env::var_os("PPF_BODY_FULL_FACTOR_PROBE").is_none();
+        let pmx_fast = rigid_pmx_direct_fast_admitted(
+            pmx_fast_enabled, pmx_fast_domain, soft_view.is_some(),
+            state.rigid.n_cloth == 0 && state.rigid.body_base == 0
+                && state.rigid.n_bodies > 0 && state.rigid.n_bodies.checked_mul(6) == Some(state.rigid.dim),
+            !state.hard.active() && locked_groups == 0 && !state.rigid.needs_projection(),
+            !state.object_motion.active(),
+            can_defer_nodal_precond && pmx_other_lazy_gates,
+        );
         let mut nodal_precond_built = false;
         if !can_defer_nodal_precond {
             build_nodal_precond(device, &operator, soft_view, precond_diagonal, inverse, vertices)?;
@@ -3201,7 +3572,7 @@ unsafe fn advance_trial_body<D: Device>(
                 map: rigid,
                 staged: rigid_staged,
             };
-            reduction.fit(
+            if !(pmx_fast && pmx_fit_ready) { reduction.fit(
                 device,
                 vert_list,
                 prop_vertex.handle(),
@@ -3212,7 +3583,7 @@ unsafe fn advance_trial_body<D: Device>(
                 rigid_state.handle(),
                 body_vertices,
                 &pcg_rigid.zero,
-            )?;
+            )?; }
             // SEED THE RUNNING ROTATION FROM THE POSE THIS RUN WAS HANDED,
             // once, behind the `pdrd_rprev_seeded` latch. The fit above has
             // just written each body's absolute
@@ -3303,6 +3674,7 @@ unsafe fn advance_trial_body<D: Device>(
             // chart has become unusable -- of either pose -- refuses the step
             // here rather than being accepted with that term silently missing;
             // the check is once per frozen pose, never inside a PCG application.
+            let _gate_phase = if pmx_fast { super::phase::start("pmx_fast.joint_gate") } else { None };
             super::joints::gate_frozen_pose(
                 device,
                 &mut *joints,
@@ -3310,6 +3682,7 @@ unsafe fn advance_trial_body<D: Device>(
                 rigid_state.handle(),
                 dt,
             )?;
+            drop(_gate_phase);
             let auto_frozen = pcg::runtime_auto_policy::candidate(pcg::runtime_auto_policy::Domain {
                 cuda: cfg!(cuda_backend), fp32: reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32,
                 newton: true, bodies: reduction.map.n_bodies > 0,
@@ -3400,14 +3773,23 @@ unsafe fn advance_trial_body<D: Device>(
                 && !(prm.max_newton_steps == 2048
                     && analytic_assembly_ledger.selected(step, prm.max_newton_steps)
                     && analytic_assembly_ledger.post_complete)
-                && joint_view.count != 0
+                && lazy_direct_joint_eligible(joint_view.count, pmx_fast, joint_view.soft.map_or(0, |soft| soft.count))
                 && !(contact_only && !allow_no_contact
                     && full_body_admission == pcg::FullBodyAdmission::Unqualified);
+            let pmx_lazy = pmx_fast && lazy_direct_precond;
+            let pmx_trace = pmx_fast_enabled && rigid_pmx_direct_fast_trace();
+            if pmx_trace {
+                eprintln!("PPF_RIGID_PMX_DIRECT_FAST admitted={pmx_fast} fit_reused={} lazy_precond={pmx_lazy}", pmx_fast && pmx_fit_ready);
+            }
             let mut precond_built = false;
             let mut ensure_precond = |device: &mut D, reduction: &mut super::pdrd::Reduction<'_>|
                 -> FatalResult<(ppf_cts_compute::Handle, Option<ppf_cts_compute::Handle>)>
             {
                 if !precond_built {
+                    if pmx_trace && pmx_lazy {
+                        eprintln!("PPF_RIGID_PMX_DIRECT_FAST precond_fallback=true");
+                    }
+                    let _precond_phase = if pmx_fast { super::phase::start("pmx_fast.precond") } else { None };
                     if !nodal_precond_built {
                         build_nodal_precond(device, &operator, soft_view, precond_diagonal, inverse, vertices)?;
                         nodal_precond_built = true;
@@ -4098,7 +4480,7 @@ unsafe fn advance_trial_body<D: Device>(
                         &*param,
                         start,
                         finish,
-                        windows, capture_cut,
+                        windows, capture_cut_mesh,
                     )?),
                     None => {
                         return Err(Fatal::invariant(
@@ -4207,14 +4589,21 @@ unsafe fn advance_trial_body<D: Device>(
             let smallest = mesh_toi.min(sweep.time_of_impact);
             let mesh_only_cut = mesh_toi < prm.line_search_max_t
                 && sweep.time_of_impact >= prm.line_search_max_t;
-            if mesh_only_cut && state.escape.local.sample(step,prm.max_newton_steps,toi_advanced,mesh_toi,super::escape_local::Source::Mesh,local_finish_priority){
+            if mesh_only_cut && state.escape.local.sample(step,prm.max_newton_steps,toi_advanced,mesh_toi,super::escape_local::Source::Mesh,local_finish_priority,early_has_driven){
                 if let Some(contact)=state.contact.as_mut(){
                     if let Some(query)=contact.curve_reject_query(device,mesh_toi)? {
-                        if let Some(w)=super::escape_witness::primitive(device,contact,capture_cut,data,&*param,
+                        if let Some(w)=super::escape_witness::primitive(device,contact,capture_cut_mesh,data,&*param,
                             state.target.handle(),state.eval_x.handle(),mesh_refs,windows,query,mesh_toi)? {
                             let driven=super::escape::driven_indices(state);
                             if state.escape.local.observe(w,step,toi_advanced,state.prop_vertex.host(),&driven,super::escape_local::Source::Mesh,local_finish_priority) {
-                                escape_pressure.stop=true;
+                                let check=state.escape.local.early_pending_needs_check();
+                                let accepted=if check {
+                                    state.positions.download(device)?;
+                                    state.positions_prev.download(device)?;
+                                    state.escape.local.confirm_early_pending(data,state.positions.host(),
+                                        state.positions_prev.host(),state.prop_vertex.host(),&driven)
+                                } else {true};
+                                if accepted {escape_pressure.stop=true;}
                             }
                         }else{
                             ::log::info!("PPF_LOCAL_WITNESS step={step} query={query:?} unresolved toi={mesh_toi}");
@@ -4223,12 +4612,53 @@ unsafe fn advance_trial_body<D: Device>(
                 }
             }
             if state.escape.rigid_enabled() && !escape_pressure.stop && mesh_only_cut
-                && (data.constraint.mesh.vertex.size==0 || capture_cut==super::contact::CutCapture::Primitive) &&
-                escape_pressure.sampling(step,prm.max_newton_steps,toi_advanced,mesh_toi) {
+                && (data.constraint.mesh.vertex.size==0 || capture_cut_mesh==super::contact::CutCapture::Primitive) &&
+                (escape_pressure.sampling_mesh(step,prm.max_newton_steps,toi_advanced,mesh_toi)
+                 || (local_early && capture_cut_mesh==super::contact::CutCapture::Rigid
+                     && (0.0..0.25).contains(&toi_advanced) && mesh_toi>0.0 && mesh_toi<0.0005)) {
                 if let Some(contact)=state.contact.as_mut(){
                     if let Some(pair)=super::escape_witness::rigid_limit(device,contact,data,&*param,
-                        state.target.handle(),state.eval_x.handle(),mesh_refs,windows,mesh_toi,capture_cut,state.prop_vertex.host())? {
-                        escape_pressure.seen(device,state,pair,step,prm.max_newton_steps,toi_advanced,mesh_toi,"newton_mesh")?;
+                        state.target.handle(),state.eval_x.handle(),mesh_refs,windows,mesh_toi,capture_cut_mesh,state.prop_vertex.host())? {
+                        let primary=(pair.0.min(pair.1),pair.0.max(pair.1));
+                        let collect=batch_enabled && !final_step && active_roots
+                            && capture_cut_mesh==super::contact::CutCapture::Rigid
+                            && super::escape_pressure::MeshBatch::sampling(step,toi_advanced,mesh_toi)
+                            && state.escape.batch_pair_allowed(primary);
+                        let local_probe=local_early && !final_step && active_roots
+                            && (prm.max_newton_steps == 0 || step.saturating_add(1) < prm.max_newton_steps)
+                            && capture_cut_mesh==super::contact::CutCapture::Rigid
+                            && (0.0..0.25).contains(&toi_advanced) && mesh_toi>0.0 && mesh_toi<0.0005
+                            && (step%2==0 || local_early_pressure.wants_odd(step));
+                        if collect || local_probe {
+                            let (hits,near_complete)=contact.rigid_batch_cuts(device,mesh_toi,local_probe.then_some(primary))?;
+                            let driven=super::escape::driven_indices(state);
+                            if collect { mesh_batch.observe(step,toi_advanced,mesh_toi,primary,&hits,|p|
+                                state.escape.batch_pair_allowed(p) && (driven.contains(&p.0)^driven.contains(&p.1))); }
+                            if local_probe {
+                                let eligible=state.escape.batch_pair_allowed(primary) && (driven.contains(&primary.0)^driven.contains(&primary.1));
+                                let unique=near_complete && super::escape_pressure::LocalEarly::unique(primary,mesh_toi,&hits);
+                                if super::escape_pressure::LocalEarly::trace() && step%2==1 {
+                                    log::message!("PPF_ESCAPE_EARLY_LOCAL_ODD step={step} pair={primary:?} toi={mesh_toi:.9e}");
+                                }
+                                if local_early_pressure.observe(step,primary,toi_advanced,mesh_toi,eligible,unique) {
+                                    state.escape.observe(primary,"newton_mesh",mesh_toi);
+                                    escape_pressure.stop=true;
+                                    pressure_mesh_pair=Some(primary);
+                                    if super::escape_pressure::LocalEarly::trace() {
+                                        log::message!("PPF_ESCAPE_EARLY_LOCAL_TRIGGER step={step} pair={primary:?} toi={mesh_toi:.9e}");
+                                    }
+                                }
+                            }
+                            if super::escape_witness::tracing() {
+                                log::message!("PPF_ESCAPE_BATCH_CUT step={step} primary={primary:?} hit_count={} near_count={}",
+                                    hits.len(),hits.iter().filter(|(_,t)|*t<=2.0*mesh_toi).count());
+                            }
+                        }
+                        if !escape_pressure.stop { escape_pressure.seen(device,state,pair,step,prm.max_newton_steps,toi_advanced,mesh_toi,"newton_mesh")?; }
+                        if collect && escape_pressure.stop {
+                            pressure_mesh_pair = Some(primary);
+                            evidence.rigid_extras=mesh_batch.extras(step,mesh_toi,primary);
+                        }
                     }
                 }
             }
@@ -4773,7 +5203,7 @@ unsafe fn advance_trial_body<D: Device>(
                     .map_or(prm.line_search_max_t, super::ccd::Filter::time_of_impact)
                     .min(sweep.time_of_impact);
                 if !escape_pressure.stop && sweep.time_of_impact>=prm.line_search_max_t
-                    && state.escape.local.sample(step,prm.max_newton_steps,toi_advanced,smallest,super::escape_local::Source::Rigidify,local_finish_priority) {
+                    && state.escape.local.sample(step,prm.max_newton_steps,toi_advanced,smallest,super::escape_local::Source::Rigidify,local_finish_priority,early_has_driven) {
                     if let Some(contact)=state.contact.as_mut() {
                         if let Some(query)=contact.curve_reject_query(device,smallest)? {
                             if let Some(w)=super::escape_witness::primitive(device,contact,capture_cut,data,&*param,
@@ -4794,6 +5224,7 @@ unsafe fn advance_trial_body<D: Device>(
                     if let Some(contact)=state.contact.as_mut() {
                         if let Some(pair)=super::escape_witness::rigid_limit(device,contact,data,&*param,
                             state.eval_x.handle(),state.rigid_target.handle(),mesh_refs,windows,smallest,capture_cut,state.prop_vertex.host())? {
+                            local_early_pressure.clear();
                             escape_pressure.seen(device,state,pair,step,prm.max_newton_steps,toi_advanced,smallest,"newton_rigidify")?;
                         }
                     }
@@ -5679,12 +6110,99 @@ unsafe fn advance_trial_body<D: Device>(
                 "ROOT_BOUNDARY_STALL_EXIT step={step} dt={dt:.9e} toi={toi:.6e} toi_recale={toi_recale:.6e} toi_advanced={toi_advanced:.6e} streak={root_boundary_stall_streak}"
             );
         }
-        let final_ready = progress_ready && !pending_contact
+        let normal_final_ready = progress_ready && !pending_contact
             && (original_boundary_ready || root_boundary_stall || (exact_root_final && exact_boundary_ready));
+        // Spend the per-installation, per-authored-endpoint budget at the
+        // decision to enter B3. Rejected final iterations and rollback do not
+        // refund it. All B3/CCD/C2 and root certification stay on their normal path.
+        let bounded_prefix = rigid_bounded_prefix_enabled();
+        let rigid_boundary_prefix = local_finish_priority && native_rigid_cuts
+            && preserve_root_boundary && (bounded_prefix || rigid_boundary_prefix_enabled());
+        let prefix_dt = if rigid_boundary_prefix && !normal_final_ready
+            && progress_ready && !original_boundary_ready && !full_remaining_sweep_accepted
+            && !(exact_root_final && exact_boundary_ready) && !root_boundary_stall
+            && !pending_contact_raw && !preserve_host_pin_endpoint && !preserve_mixed_endpoint
+            && !preserve_mixed_joint_endpoint && kinematics_shortened.is_none()
+            && state.fem_roots.runtime.is_none() && prepared.is_none()
+            && !super::control_plan::driven(state) && !state.hard.active()
+            && prm.playback == 1.0 && !prm.disable_contact {
+            root_attempt.as_ref().filter(|a| !a.body_indices.is_empty()
+                && a.start_s.to_bits() == authored_root_plan.start_s.to_bits()
+                && a.end_s.to_bits() == authored_root_plan.end_s.to_bits())
+                .and_then(|a| rigid_boundary_prefix_dt(true, step, prm.target_toi,
+                    toi_advanced, dt, a.start_s, a.end_s, a.integration_dt_s,
+                    mesh_only_cut, toi, pre_rounding_toi, toi_recale, sl_toi,
+                    rigid_sweep_complete, rotation_capped))
+        } else { None };
+        let bounded_receipt = if bounded_prefix {
+            // Only after four ordinary prefixes at this same endpoint may
+            // a long, still advancing trial take a fifth/sixth segment.
+            // The shared budget rechecks the actual f64 split and both tails.
+            let finish_tail = tail_enabled && rigid_retry_scope
+                && finish_tail_progress(step, toi_advanced);
+            prefix_dt.and_then(|short| bounded_prefix_endpoint(authored_root_plan.start_s,authored_root_plan.end_s,dt,short))
+                .and_then(|prefix| state.roots.consume_bounded_prefix(authored_root_plan.start_s,authored_root_plan.end_s,prefix,dt,finish_tail))
+        } else { None };
+        let prefix_selected = if bounded_prefix { bounded_receipt.is_some() } else {
+            prefix_dt.is_some() && state.roots.consume_boundary_prefix(authored_root_plan.end_s)
+        };
+        if prefix_selected {
+            static RECEIPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *RECEIPT.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_BOUNDARY_PREFIX_RECEIPT").is_some_and(|v| v == "1")) {
+                eprintln!("PPF_ESCAPE_RIGID_BOUNDARY_PREFIX selected=true start={:.17e} endpoint={:.17e} step={} progress={:.17e} original_dt={:.9e} prefix_dt={:.9e}",
+                    authored_root_plan.start_s, authored_root_plan.end_s, step, toi_advanced, dt, prefix_dt.unwrap());
+                if let Some((count,first,remaining))=bounded_receipt {
+                    eprintln!("PPF_ESCAPE_RIGID_BOUNDED_PREFIX start={:.17e} endpoint={:.17e} count={} prefix_seconds={:.17e} remaining_seconds={:.17e}",
+                        authored_root_plan.start_s,authored_root_plan.end_s,count,first,remaining);
+                }
+            }
+        }
+        let endpoint_attempt_matches = root_attempt.as_ref().is_some_and(|a|
+            !a.body_indices.is_empty()
+                && a.start_s.to_bits() == authored_root_plan.start_s.to_bits()
+                && a.end_s.to_bits() == authored_root_plan.end_s.to_bits()
+                && a.integration_dt_s.map(f32::to_bits) == Some(dt.to_bits()));
+        let probe_scope = rigid_history_free_scope && local_finish_priority
+            && prepared.is_none() && !super::control_plan::driven(state)
+            && prm.playback == 1.0 && preserve_root_boundary
+            && !full_remaining_sweep_accepted && !pending_contact_raw
+            && rigid_sweep_complete && !rotation_capped && sl_toi == 1.0
+            && toi_advanced.is_finite() && (0.0..=1.0).contains(&toi_advanced)
+            && step >= 8 && step % 16 == 0;
+        let mut endpoint_selected = false;
+        let endpoint_eligible = rigid_boundary_endpoint_probe_sliver_eligible(rigid_boundary_endpoint_probe_eligible(
+            rigid_endpoint_enabled, evidence.rigid_endpoint_allowed,
+            !evidence.rigid_after_release, probe_scope, progress_ready,
+            normal_final_ready, prefix_selected, endpoint_attempt_matches,
+        ), dt, toi_advanced);
+        if endpoint_eligible {
+            endpoint_selected = super::roots::endpoint_members_ready(
+                device, data, state, root_attempt.as_ref().unwrap(),
+            )?;
+            if !endpoint_selected && step >= 32 {
+                let started = rigid_endpoint_trace.then(std::time::Instant::now);
+                endpoint_selected = super::roots::probe_controlled_endpoint_sweep(
+                    device, data, state, root_attempt.as_ref().unwrap(), mesh_refs, windows, &*param,
+                )?;
+                if let Some(started) = started {
+                    eprintln!("PPF_RIGID_ENDPOINT_SWEEP start={:.17e} step={} clear={} elapsed_ms={:.6}",
+                        prm.time, step, endpoint_selected, started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        if rigid_endpoint_trace && (step == 32 || endpoint_selected) {
+            eprintln!("PPF_RIGID_ENDPOINT_PROBE ready={} eligible={} scope={} first={} progress_ready={} normal_final={} prefix={} rotation_capped={} sweep={} strain={} attempt={} start={:.17e} step={} progress={:.17e} dt={:.9e}",
+                endpoint_selected, endpoint_eligible, probe_scope, evidence.rigid_endpoint_allowed,
+                progress_ready, normal_final_ready, prefix_selected, rotation_capped,
+                rigid_sweep_complete, sl_toi, endpoint_attempt_matches, prm.time, step, toi_advanced, dt);
+        }
+        if endpoint_selected { evidence.rigid_endpoint_selected = true; }
+        let final_ready = normal_final_ready || prefix_selected || endpoint_selected;
         if final_ready {
             if preserve_root_boundary
                 && !full_remaining_sweep_accepted
                 && !(exact_root_final && exact_boundary_ready)
+                && !endpoint_selected
                 && root_acceptance_retry_enabled()
                 && prepared.is_none()
                 && state.roots.active()
@@ -6001,7 +6519,8 @@ unsafe fn advance_trial_body<D: Device>(
         let object_certified=state.object_motion.certify(device,data,&mut state.positions,&mut state.eval_x,accepted_end,state.roots.transaction.as_ref())?;
         let object_endpoint_clear=!state.object_motion.active() || object_certified.is_some();
         let sweep_clear = object_endpoint_clear && super::roots::curve_gate(
-            device, data, state, root_attempt.as_ref(), object_certified.as_ref(), mesh_refs, windows, param,
+            device, data, state, root_attempt.as_ref(), object_certified.as_ref(), mesh_refs, windows,
+            window_guard.as_ref().is_some_and(|table|table.is_initialized()), param,
         )?;
         #[cfg(all(test, feature="cpu"))]
         let sweep_clear = sweep_clear && !super::controlled_retry_test::reject_c2();
@@ -6027,6 +6546,12 @@ unsafe fn advance_trial_body<D: Device>(
             Some(state.object_force.springs.proposed_angles(state.eval_x.host(), accepted_end)?)
         } else { None };
         if let Some(attempt)=root_attempt.as_ref(){
+            if evidence.rigid_endpoint_selected && !attempt.integration_dt_s.is_some_and(|h|
+                rigid_endpoint_clock_matches(attempt.start_s, attempt.end_s, h,
+                    authored_root_plan.start_s, authored_root_plan.end_s, root_plan.integration_dt_s)
+                    && h.to_bits() == dt.to_bits()) {
+                return Err(Fatal::invariant("RIGID_ENDPOINT_PROBE: root clock changed before commit"));
+            }
             if analytic_gap_trace.enabled() {
                 analytic_gap_trace.capture(device,"root-pre-commit-gate",step,final_step,dt,toi_advanced,1.0,last_toi,state.target.handle(),state.eval_x.handle(),None,state.floor.host(),Some(attempt));
                 let root_view=state.roots.view(&state.rigid);
@@ -6501,6 +7026,169 @@ mod tests {
         assert!(!qualifies(1.0, f64::NAN, Some(1.0)));
         assert!(!qualifies(1.0, 1.0, None));
         assert!(!qualifies(1.0, 1.0, Some(0.5)));
+    }
+
+    #[test]
+    fn rigid_boundary_endpoint_probe_requires_all_gates() {
+        use super::rigid_boundary_endpoint_probe_eligible as eligible;
+        assert!(eligible(true, true, true, true, true, false, false, true));
+        assert!(!eligible(false, true, true, true, true, false, false, true));
+        assert!(!eligible(true, false, true, true, true, false, false, true));
+        assert!(!eligible(true, true, false, true, true, false, false, true));
+        assert!(!eligible(true, true, true, false, true, false, false, true));
+        assert!(!eligible(true, true, true, true, false, false, false, true));
+        assert!(!eligible(true, true, true, true, true, true, false, true));
+        assert!(!eligible(true, true, true, true, true, false, true, true));
+        assert!(!eligible(true, true, true, true, true, false, false, false));
+    }
+
+    #[test]
+    fn rigid_boundary_endpoint_probe_requires_original_clock_sliver() {
+        use super::{rigid_boundary_endpoint_probe_eligible as eligible,
+            rigid_boundary_endpoint_probe_sliver_eligible as sliver};
+        let base = eligible(true, true, true, true, true, false, false, true);
+        let dt = 0.0001060917_f32;
+        assert!(!sliver(base, dt, 0.975));
+        assert!(!sliver(base, dt, 0.999));
+        assert!(sliver(base, dt, 0.9995));
+        assert!(!sliver(base, dt, f64::NAN));
+        assert!(!sliver(base, dt, f64::INFINITY));
+        assert!(!sliver(base, f32::NAN, 0.9995));
+        let normal_ready = eligible(true, true, true, true, true, true, false, true);
+        assert!(!sliver(normal_ready, dt, 0.9995));
+        assert!(!sliver(base, dt, 1.0));
+    }
+
+    #[test]
+    fn rigid_boundary_endpoint_clock_requires_identical_bits() {
+        use super::rigid_endpoint_clock_matches as matches;
+        assert!(matches(1.0, 2.0, 0.25, 1.0, 2.0, 0.25));
+        assert!(!matches(1.0, 2.0, 0.25_f32.next_down(), 1.0, 2.0, 0.25));
+        assert!(!matches(1.0, 2.0_f64.next_down(), 0.25, 1.0, 2.0, 0.25));
+    }
+
+    #[test]
+    fn bounded_prefix_endpoint_uses_actual_mapped_duration() {
+        let start=0.6_f64;
+        let end=0.61_f64;
+        let dt=0.01_f32;
+        let short=0.004_f32;
+        let endpoint=super::bounded_prefix_endpoint(start,end,dt,short).unwrap();
+        assert!(endpoint>start && endpoint<end);
+        assert!((endpoint-start) as f32<=short);
+        assert!(super::bounded_prefix_endpoint(start,end,dt,dt).is_none());
+        assert!(super::bounded_prefix_endpoint(start,end,dt,0.0).is_none());
+        assert!(super::bounded_prefix_endpoint(f64::NAN,end,dt,short).is_none());
+    }
+
+    #[test]
+    fn bounded_prefix_endpoint_matches_real_shorten_native_clocks() {
+        use crate::joint_root_motion_state::RootState;
+        use crate::joint_root_motion_wire::{NormalizedKey, RootMotionMode, RootPose, ValidatedRootMotion};
+        fn root() -> ValidatedRootMotion {
+            ValidatedRootMotion {
+                scene_uuid: "test".into(), body_uuid: "root".into(), runtime_body_index: 0,
+                mode: RootMotionMode::Static, control_events: vec![], reference_transform: None,
+                keys: vec![NormalizedKey { time_s: 0.0, pose: RootPose {
+                    center_world_m: [0.0; 3], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } }],
+            }
+        }
+        for start in [0.0_f64, 1e-12, 0.6, 1_048_576.0] {
+            let mut state=RootState::new(1,vec![root()]).unwrap();
+            state.committed_time_s=start;
+            let plan=state.native_step(1.0).unwrap();
+            let attempt=state.begin_native(plan).unwrap();
+            let short=0.5_f32;
+            let expected=super::bounded_prefix_endpoint(attempt.start_s,attempt.end_s,
+                attempt.integration_dt_s.unwrap(),short).unwrap();
+            let actual=state.shorten_native(&attempt,f64::from(short)).unwrap();
+            assert_eq!(expected.to_bits(),actual.end_s.to_bits(),"start={start}");
+        }
+        let mut state=RootState::new(1,vec![root()]).unwrap();
+        state.committed_time_s=1_048_576.0;
+        let plan=state.native_step(1.0).unwrap();
+        let attempt=state.begin_native(plan).unwrap();
+        let tiny=1e-20_f32;
+        assert!(super::bounded_prefix_endpoint(attempt.start_s,attempt.end_s,
+            attempt.integration_dt_s.unwrap(),tiny).is_none());
+        assert!(state.shorten_native(&attempt,f64::from(tiny)).is_err());
+    }
+
+    #[test]
+    fn rigid_boundary_prefix_rejects_competing_constraints_and_bad_clocks() {
+        struct Args {
+            eligible: bool, step: u32, target: f32, progress: f64, dt: f32,
+            start: f64, end: f64, root_dt: Option<f32>, mesh_cut: bool,
+            toi: f32, before: f32, recale: f32, strain: f32,
+            rigid: bool, rotation: bool,
+        }
+        impl Default for Args {
+            fn default() -> Self {
+                Self { eligible: true, step: 8, target: 0.25, progress: 0.4,
+                    dt: 0.01, start: 0.62, end: 0.63, root_dt: Some(0.01),
+                    mesh_cut: true, toi: 0.2, before: 0.2, recale: 1.0,
+                    strain: 1.0, rigid: true, rotation: false }
+            }
+        }
+        impl Args {
+            fn candidate(&self) -> Option<f32> {
+                super::rigid_boundary_prefix_dt(self.eligible,self.step,self.target,
+                    self.progress,self.dt,self.start,self.end,self.root_dt,self.mesh_cut,
+                    self.toi,self.before,self.recale,self.strain,self.rigid,self.rotation)
+            }
+        }
+        macro_rules! candidate {
+            ($($key:ident = $value:expr),* $(,)?) => {{
+                #[allow(unused_mut)]
+                let mut args=Args::default();
+                $(args.$key = $value;)*
+                args.candidate()
+            }};
+        }
+        assert!(candidate!().is_some());
+        assert!(candidate!(progress = 0.8).is_some());
+        assert!(candidate!(eligible = false).is_none());
+        assert!(candidate!(step = 7).is_none());
+        assert!(candidate!(progress = 0.249).is_none());
+        assert!(candidate!(progress = 0.800001).is_none());
+        assert!(candidate!(progress = f64::NAN).is_none());
+        assert!(candidate!(target = 0.0).is_none());
+        assert!(candidate!(dt = f32::NAN).is_none());
+        assert!(candidate!(start = f64::INFINITY).is_none());
+        assert!(candidate!(end = 0.62).is_none());
+        assert!(candidate!(root_dt = None).is_none());
+        assert!(candidate!(root_dt = Some(0.005)).is_none());
+        assert!(candidate!(mesh_cut = false).is_none());
+        assert!(candidate!(toi = 0.0).is_none());
+        assert!(candidate!(toi = f32::NAN).is_none());
+        assert!(candidate!(toi = 1.0).is_none());
+        assert!(candidate!(before = 0.3).is_none());
+        assert!(candidate!(recale = 0.99).is_none());
+        assert!(candidate!(strain = 0.99).is_none());
+        assert!(candidate!(rigid = false).is_none());
+        assert!(candidate!(rotation = true).is_none());
+        assert!(candidate!(dt = 1e-8, root_dt = Some(1e-8), end = 0.62000001).is_none());
+    }
+
+    #[test]
+    fn exact_root_final_auto_enable_requires_cpu_recovery_and_active_root() {
+        use super::super::contact::CutCapture;
+        use super::cpu_rigid_exact_root_final as enabled;
+        assert!(enabled("host", CutCapture::Rigid, true, true));
+        for (backend, cut, finish, roots) in [
+            ("cuda", CutCapture::Rigid, true, true),
+            ("metal", CutCapture::Rigid, true, true),
+            ("host", CutCapture::Disabled, true, true),
+            ("host", CutCapture::Primitive, true, true),
+            ("host", CutCapture::Rigid, false, true),
+            ("host", CutCapture::Rigid, true, false),
+        ] {
+            assert!(!enabled(backend, cut, finish, roots));
+        }
+        // Auto-enabling leaves the precise endpoint certificate authoritative.
+        assert!(super::final_clock_preserves_root_endpoint(1.0, 1.0, Some(1.0)));
+        assert!(!super::final_clock_preserves_root_endpoint(1.0, 1.0 - 2.0_f64.powi(-24), Some(1.0)));
+        assert!(!super::final_clock_preserves_root_endpoint(1.0, 1.0, Some(0.5)));
     }
 
     #[test]

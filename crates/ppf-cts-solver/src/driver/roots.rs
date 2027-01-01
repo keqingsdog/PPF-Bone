@@ -31,6 +31,48 @@ impl DomainTracker {
     self.stamp
  }
 }
+/// This budget belongs to a root installation, not a trial snapshot. A
+/// rollback must not make the same authored endpoint eligible again.
+#[derive(Default)]
+struct BoundaryPrefixBudget(std::collections::BTreeSet<u64>);
+impl BoundaryPrefixBudget {
+ fn reinstall(&mut self) { self.0.clear(); }
+ fn consume(&mut self, end: f64) -> bool {
+    end.is_finite() && self.0.insert(end.to_bits())
+ }
+}
+#[derive(Default)]
+struct BoundedPrefixBudget(std::collections::BTreeMap<u64, BoundedPrefixEntry>);
+struct BoundedPrefixEntry { reference_dt: f64, starts: std::collections::BTreeSet<u64> }
+impl BoundedPrefixBudget {
+ fn reinstall(&mut self) { self.0.clear(); }
+ #[cfg(test)]
+ fn consume(&mut self, start:f64, end:f64, prefix:f64, dt:f32)->Option<(usize,f64,f64)> {
+    self.consume_with_tail(start,end,prefix,dt,false)
+ }
+ fn consume_with_tail(&mut self, start:f64, end:f64, prefix:f64, dt:f32, finish_tail:bool)->Option<(usize,f64,f64)> {
+    if !start.is_finite() || !end.is_finite() || !prefix.is_finite()
+        || !dt.is_finite() || dt<=0.0 || !(start<prefix && prefix<end) {return None;}
+    let old=self.0.get(&end.to_bits());
+    if old.is_some_and(|e|e.starts.len()>=6 || e.starts.contains(&start.to_bits())) {return None;}
+    if old.is_some_and(|e|e.starts.len()>=4) {
+        let span=end-start;
+        let first=prefix-start;
+        if !finish_tail || !span.is_finite() || !first.is_finite()
+            || first < 0.5*span || first > 0.8*span {return None;}
+    }
+    let reference=old.map_or(f64::from(dt),|e|e.reference_dt);
+    let clock=start.abs().max(end.abs()).max(prefix.abs());
+    let ulp=clock.next_up()-clock;
+    let minimum=1e-7_f64.max(reference/1024.0).max(8.0*ulp);
+    let (first,remaining)=(prefix-start,end-prefix);
+    if !minimum.is_finite() || first<=minimum || remaining<=minimum {return None;}
+    let entry=self.0.entry(end.to_bits()).or_insert_with(||BoundedPrefixEntry {
+        reference_dt:reference,starts:std::collections::BTreeSet::new() });
+    entry.starts.insert(start.to_bits());
+    Some((entry.starts.len(),first,remaining))
+ }
+}
 #[derive(Clone,Copy)]
 pub struct View {
     pub targets:Handle,pub count:u32,pub bodies:u32,pub base:u32,pub dim:u32,
@@ -53,12 +95,20 @@ pub struct Roots {
     // and double back smoothly after 2 clean consecutive advances.
     sticky_ceiling_dt:Option<f32>,
     sticky_clean_streak:u32,
+    boundary_prefix_budget:BoundaryPrefixBudget,
+    bounded_prefix_budget:BoundedPrefixBudget,
     pub curve_retry:bool,
     curve:CurveStaging,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct HardContext {pub body:u32,pub generation:u64,pub sequence:u64}
 impl Roots {
+    pub(super) fn consume_boundary_prefix(&mut self, endpoint: f64) -> bool {
+        self.boundary_prefix_budget.consume(endpoint)
+    }
+    pub(super) fn consume_bounded_prefix(&mut self,start:f64,end:f64,prefix:f64,dt:f32,finish_tail:bool)->Option<(usize,f64,f64)> {
+        self.bounded_prefix_budget.consume_with_tail(start,end,prefix,dt,finish_tail)
+    }
     pub(crate) fn clear_sticky_ceiling(&mut self) {
         self.sticky_ceiling_dt=None;
         self.sticky_clean_streak=0;
@@ -100,6 +150,8 @@ impl Roots {
     pub fn install<D:Device>(&mut self,device:&mut D,generation:u64,
                             roots:Vec<ValidatedRootMotion>,spans:Vec<(u32,u32)>)->Result<(),Fault> {
         self.domain_tracker.reinstall();
+        self.boundary_prefix_budget.reinstall();
+        self.bounded_prefix_budget.reinstall();
         self.sticky_ceiling_dt=None;
         self.sticky_clean_streak=0;
         if roots.is_empty() {self.transaction=None;self.records.clear();self.domain_tracker.published=true;return Ok(());}
@@ -379,6 +431,102 @@ fn classify_root_component(want:f64,got:f64,tol:f64)->RootComponentCertification
     else {RootComponentCertification::Ready}
 }
 
+/// Conservative member-only prefilter. This does not certify a candidate or
+/// validate the transaction; the normal final certification remains mandatory.
+fn endpoint_member_components_ready(
+    positions:&[f32], members:&[u32], rest:&[nalgebra::Vector3<f32>], target:RootPose,
+    expected_body:u32, seen:&mut [bool], body_of:impl Fn(u32)->Option<u32>,
+)->Result<bool,Fault> {
+    if positions.len()%3!=0 || members.len()!=rest.len() || seen.len()!=positions.len()/3 {
+        return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: invalid geometry namespace"));
+    }
+    if target.center_world_m.iter().chain(target.rotation_world_wxyz.iter()).any(|v|!v.is_finite()) {
+        return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: nonfinite target"));
+    }
+    let qnorm=target.rotation_world_wxyz.iter().map(|v|v*v).sum::<f64>();
+    if !qnorm.is_finite() || (qnorm-1.0).abs()>1e-6 {
+        return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: invalid rotation"));
+    }
+    if members.len()<4 {return Ok(false);}
+    let mut radius=0.0_f64;
+    for (&v,y) in members.iter().zip(rest) {
+        let mark=seen.get_mut(v as usize).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: vertex missing"))?;
+        if *mark || body_of(v)!=Some(expected_body) || y.iter().any(|x|!x.is_finite()) {
+            return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: invalid member or rest geometry"));
+        }
+        *mark=true;
+        let at=(v as usize).checked_mul(3).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: vertex overflow"))?;
+        let end=at.checked_add(3).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: vertex overflow"))?;
+        if positions.get(at..end).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: vertex missing"))?.iter().any(|x|!x.is_finite()) {
+            return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: nonfinite vertex"));
+        }
+        radius=radius.max(y.iter().map(|x|f64::from(*x).powi(2)).sum::<f64>().sqrt());
+    }
+    // certify_candidate also includes the fitted center in world. Omitting it
+    // can only reduce this tolerance, so a pass implies its member test passes.
+    let world=target.center_world_m.iter().map(|x|x.abs()).fold(1.0_f64,f64::max);
+    let tol=(32.0*f64::from(f32::EPSILON)*radius).max(8.0*f64::from(f32::EPSILON)*(world+radius));
+    let mut ready=true;
+    for (&v,y) in members.iter().zip(rest) {
+        let rotated=crate::joint_root_motion_wire::rotate_world(target.rotation_world_wxyz,std::array::from_fn(|a|f64::from(y[a])));
+        let at=3*v as usize;
+        for a in 0..3 {
+            match classify_root_component(target.center_world_m[a]+rotated[a],f64::from(positions[at+a]),tol) {
+                RootComponentCertification::Invalid=>return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: invalid component")),
+                RootComponentCertification::NeedsRefinement=>ready=false,
+                RootComponentCertification::Ready=>{},
+            }
+        }
+    }
+    Ok(ready)
+}
+
+/// Read back only eval_x and inspect the frozen target members. No fit, device
+/// write, physical state change, transaction update, or clock update occurs.
+/// # Safety
+/// The live buffers and frozen attempt belong to the same native scene, as in
+/// `certify_candidate`; the caller must still execute complete certification.
+pub(super) unsafe fn endpoint_members_ready<D:Device>(device:&mut D,data:&crate::data::DataSet,
+    state:&mut super::state::SolverState,attempt:&Attempt)->super::scene::FatalResult<bool> {
+    if !attempt.start_s.is_finite() || !attempt.end_s.is_finite() || attempt.start_s>=attempt.end_s
+        || attempt.body_indices.is_empty() || attempt.body_indices.len()!=attempt.target.len()
+        || attempt.integration_dt_s.is_some_and(|dt|!dt.is_finite() || dt<=0.0) {
+        return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: invalid attempt").into());
+    }
+    let super::state::SolverState{eval_x,roots,..}=state;
+    if roots.transaction.is_none() {return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: transaction absent").into());}
+    eval_x.download(device)?;
+    let positions=eval_x.host();
+    let list=super::scene::slice(&data.pdrd_vert_list);
+    let rest=super::scene::slice(&data.pdrd_rest_centered);
+    let props=super::scene::slice(&data.prop.vertex);
+    if positions.len()%3!=0 || props.len()!=positions.len()/3 {
+        return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: vertex namespace mismatch").into());
+    }
+    let mut seen_bodies=std::collections::HashSet::new();
+    let mut seen_vertices=vec![false;positions.len()/3];
+    let mut counts=vec![0_usize;roots.spans.len()];
+    for p in props {
+        if let Some(body)=p.pdrd_body_index.checked_sub(1) {
+            if let Some(n)=counts.get_mut(body as usize) {*n+=1;}
+        }
+    }
+    for (&body,&target) in attempt.body_indices.iter().zip(&attempt.target) {
+        if !seen_bodies.insert(body) {return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: duplicate body").into());}
+        let &(start,count)=roots.spans.get(body as usize).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: missing span"))?;
+        let end=start.checked_add(count).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: span overflow"))? as usize;
+        let members=list.get(start as usize..end).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: member span absent"))?;
+        let ys=rest.get(start as usize..end).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: rest span absent"))?;
+        let expected=body.checked_add(1).ok_or_else(||fault("ROOT_MOTION_ENDPOINT_PREFILTER: body overflow"))?;
+        if counts[body as usize]!=count as usize {
+            return Err(fault("ROOT_MOTION_ENDPOINT_PREFILTER: incomplete membership").into());
+        }
+        if !endpoint_member_components_ready(positions,members,ys,target,expected,&mut seen_vertices,
+            |v|props.get(v as usize).map(|p|p.pdrd_body_index))? {return Ok(false);}
+    }
+    Ok(true)
+}
+
 /// Read-only candidate evidence. The final call follows native intersection
 /// checks and precedes any accepted clock/position/history writes. Refit the actual final iterate,
 /// compare every member against immutable rest plus the sampled authored pose,
@@ -484,6 +632,95 @@ include!("roots_curve.fragment.rs");
 #[cfg(test)]
 mod constraint_domain_tests {
  use super::*;
+ #[test]
+ fn rigid_boundary_endpoint_prefilter_checks_members_and_invalid_values() {
+  let rest=vec![nalgebra::Vector3::new(0.0,0.0,0.0),nalgebra::Vector3::new(1.0,0.0,0.0),
+      nalgebra::Vector3::new(0.0,1.0,0.0),nalgebra::Vector3::new(0.0,0.0,1.0)];
+  let members=[0,1,2,3];
+  let target=RootPose{center_world_m:[0.0;3],rotation_world_wxyz:[1.0,0.0,0.0,0.0]};
+  let mut x=vec![0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0];
+  assert!(endpoint_member_components_ready(&x,&members,&rest,target,1,&mut [false;4],|_|Some(1)).unwrap());
+  assert!(!endpoint_member_components_ready(&x,&members[..3],&rest[..3],target,1,&mut [false;4],|_|Some(1)).unwrap());
+  x[3]+=0.01;
+  assert!(!endpoint_member_components_ready(&x,&members,&rest,target,1,&mut [false;4],|_|Some(1)).unwrap());
+  x[0]=f32::NAN;
+  assert!(endpoint_member_components_ready(&x,&members,&rest,target,1,&mut [false;4],|_|Some(1)).is_err());
+  x[0]=0.0;
+  assert!(endpoint_member_components_ready(&x,&[0,1,1,3],&rest,target,1,&mut [false;4],|_|Some(1)).is_err());
+  assert!(endpoint_member_components_ready(&x,&[0,1,2,4],&rest,target,1,&mut [false;4],|_|Some(1)).is_err());
+  let invalid=RootPose{center_world_m:[f64::NAN,0.0,0.0],..target};
+  assert!(endpoint_member_components_ready(&x,&members,&rest,invalid,1,&mut [false;4],|_|Some(1)).is_err());
+ }
+ #[test]
+ fn bounded_prefix_finish_tail_allows_only_fifth_and_sixth() {
+  let mut budget=BoundedPrefixBudget::default();
+  for (i,start) in [0.0,0.125,0.25,0.375].into_iter().enumerate() {
+   assert_eq!(budget.consume_with_tail(start,1.0,(start+1.0)*0.5,0.1,false).unwrap().0,i+1);
+  }
+  assert!(budget.consume_with_tail(0.5,1.0,0.75,0.1,false).is_none());
+  assert!(budget.consume_with_tail(0.5,1.0,0.75_f64.next_down(),0.1,true).is_none());
+  assert!(budget.consume_with_tail(0.5,1.0,0.9375,0.1,true).is_none());
+  assert_eq!(budget.consume_with_tail(0.5,1.0,0.75,0.1,true).unwrap().0,5);
+  // Rejected/rolled-back starts remain spent, including the new slots.
+  assert!(budget.consume_with_tail(0.5,1.0,0.75,0.1,true).is_none());
+  assert!(budget.consume_with_tail(0.625,1.0,0.875,0.1,false).is_none());
+  assert_eq!(budget.consume_with_tail(0.625,1.0,0.875,0.1,true).unwrap().0,6);
+  assert!(budget.consume_with_tail(0.75,1.0,0.875,0.1,true).is_none());
+ }
+ #[test]
+ fn bounded_prefix_finish_tail_uses_actual_cut_and_fixed_minimum() {
+  let mut budget=BoundedPrefixBudget::default();
+  for start in [0.0,0.125,0.25,0.5] {
+   assert!(budget.consume_with_tail(start,1.0,(start+1.0)*0.5,1.0,false).is_some());
+  }
+  // 0.5 / 0.625 == 0.8, based on the f64 cut rather than the f32 dt.
+  assert!(budget.consume_with_tail(0.375,1.0,0.875_f64.next_up(),0.00001,true).is_none());
+  assert_eq!(budget.consume_with_tail(0.375,1.0,0.875,0.00001,true).unwrap().0,5);
+  // The original dt=1 reference is not reduced by a later small dt.
+  assert!(budget.consume_with_tail(0.999,1.0,0.9995,0.00001,true).is_none());
+  assert_eq!(budget.consume_with_tail(0.625,1.0,0.8125,0.00001,true).unwrap().0,6);
+  assert!(budget.consume_with_tail(0.75,1.0,0.875,0.1,true).is_none());
+ }
+ #[test]
+ fn bounded_prefix_budget_caps_distinct_starts_and_survives_rollback() {
+  let mut budget=BoundedPrefixBudget::default();
+  let end=1.0;
+  for (n,start) in [0.0,0.1,0.2,0.3].into_iter().enumerate() {
+   assert_eq!(budget.consume(start,end,(start+end)*0.5,0.1).unwrap().0,n+1);
+   assert!(budget.consume(start,end,(start+end)*0.5,0.1).is_none(),"rollback cannot refund");
+  }
+  assert!(budget.consume(0.4,end,0.7,0.1).is_none());
+  assert!(budget.consume(0.0,2.0,1.0,0.1).is_some());
+  budget.reinstall();
+  assert_eq!(budget.consume(0.0,end,0.5,0.1).unwrap().0,1);
+ }
+ #[test]
+ fn bounded_prefix_budget_checks_both_sides_against_fixed_reference() {
+  let mut budget=BoundedPrefixBudget::default();
+  let dt=0.1024_f32;
+  let min=f64::from(dt)/1024.0;
+  assert!(budget.consume(0.0,1.0,min*0.99,dt).is_none());
+  assert!(budget.consume(0.0,1.0,1.0-min*0.99,dt).is_none());
+  assert!(budget.consume(0.0,1.0,min*1.01,dt).is_some());
+  // A later, much smaller integration dt must not shrink the reference.
+  assert!(budget.consume(0.5,1.0,0.5+min*0.99,1e-5).is_none());
+  assert!(budget.consume(0.5,1.0,1.0-min*0.99,1e-5).is_none());
+  assert!(budget.consume(0.5,1.0,0.5+min*1.01,1e-5).is_some());
+  assert!(budget.consume(f64::NAN,1.0,0.5,dt).is_none());
+ }
+ #[test]
+ fn boundary_prefix_budget_survives_trial_abort_and_resets_on_reinstall() {
+  let mut budget=BoundaryPrefixBudget::default();
+  let endpoint=19.0_f64/30.0;
+  assert!(budget.consume(endpoint));
+  // A rejected trial and a later advance do not touch this budget.
+  assert!(!budget.consume(endpoint));
+  assert!(budget.consume(20.0_f64/30.0));
+  assert!(!budget.consume(f64::NAN));
+  assert!(!budget.consume(f64::INFINITY));
+  budget.reinstall();
+  assert!(budget.consume(endpoint));
+ }
  fn record(body:u32, enabled:u32)->RootTargetGpu {let mut r=RootTargetGpu::default();r.body=body;r.enabled=enabled;r}
  #[test]
  fn tracks_published_root_set_and_owner() {

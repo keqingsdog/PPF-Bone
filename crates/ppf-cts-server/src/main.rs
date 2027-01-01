@@ -51,6 +51,10 @@ fn version_line() -> &'static str {
     about = "ppf-cts-server (tokio-based Rust solver host)",
 )]
 struct Args {
+    /// Print this server's compiled backend without starting the service.
+    #[arg(long)]
+    build_backend: bool,
+
     /// Bind address.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -98,6 +102,11 @@ fn clear_progress(path: &std::path::Path) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    if args.build_backend {
+        println!("{}", ppf_cts_core::utils::backend().name());
+        return Ok(());
+    }
 
     let log_level = if args.debug {
         log::LevelFilter::Debug

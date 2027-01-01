@@ -522,28 +522,10 @@ def _on_depsgraph_update(scene, depsgraph):
     # object count is unchanged and every updated object is already a known
     # owner with unchanged name (e.g. pose-bone rotation or object transform drag).
     cur_obj_count = len(bpy.data.objects)
-    # Some Blender builds do not publish VertexGroup.name via msgbus. The
-    # depsgraph identifies changed objects, so compare only their group names.
-    for update in depsgraph.updates:
-        try:
-            obj = update.id
-            if (not isinstance(obj, bpy.types.Object) or obj.type != "MESH"
-                    or not update.is_updated_geometry):
-                continue
-            obj = obj.original
-            uid = _safe_obj_uuid(obj)
-            session_uid = int(obj.session_uid)
-            if not uid or _owner_session_uids.get(uid) != session_uid:
-                continue
-            names = tuple(vg.name for vg in obj.vertex_groups)
-            previous = _vertex_group_names.get(session_uid)
-            _vertex_group_names[session_uid] = names
-            if previous is not None and previous != names:
-                _queue_pin_name_reconciliation()
-        except (ReferenceError, AttributeError):
-            continue
     has_object_update = False
     needs_full_scan = (cur_obj_count != _last_object_count)
+    # Continue visiting every update after discovering a duplicate or rename:
+    # later mesh updates can carry vertex-group name changes in the same batch.
     for update in depsgraph.updates:
         try:
             update_id = update.id
@@ -552,19 +534,34 @@ def _on_depsgraph_update(scene, depsgraph):
         if not isinstance(update_id, bpy.types.Object):
             continue
         has_object_update = True
-        if needs_full_scan:
-            break
+        obj = None
+        uid = None
         try:
-            obj = update_id.original
-            uid = _safe_obj_uuid(obj)
-            if uid:
-                if (_owner_session_uids.get(uid) != int(obj.session_uid)
+            if update_id.type == "MESH" and update.is_updated_geometry:
+                obj = update_id.original
+                uid = _safe_obj_uuid(obj)
+                session_uid = int(obj.session_uid)
+                if uid and _owner_session_uids.get(uid) == session_uid:
+                    names = tuple(vg.name for vg in obj.vertex_groups)
+                    previous = _vertex_group_names.get(session_uid)
+                    _vertex_group_names[session_uid] = names
+                    if previous is not None and previous != names:
+                        _queue_pin_name_reconciliation()
+        except (ReferenceError, AttributeError):
+            # The ownership check remains independent of vertex-group access.
+            pass
+        if needs_full_scan:
+            continue
+        try:
+            if obj is None:
+                obj = update_id.original
+            if uid is None:
+                uid = _safe_obj_uuid(obj)
+            if uid and (_owner_session_uids.get(uid) != int(obj.session_uid)
                         or _prev_names.get(uid) != obj.name):
-                    needs_full_scan = True
-                    break
+                needs_full_scan = True
         except (ReferenceError, UnicodeDecodeError):
             needs_full_scan = True
-            break
     if not has_object_update or not needs_full_scan:
         return
     _last_object_count = cur_obj_count

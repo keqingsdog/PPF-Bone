@@ -175,9 +175,8 @@ class OBJECT_OT_DeleteAllGroups(Operator):
 
     @classmethod
     def poll(cls, context):
-        # iterate_active_object_groups already yields only active groups,
-        # so poll is True iff it yields at least one.
-        return next(iterate_active_object_groups(context.scene), None) is not None
+        from ...models.groups import iterate_object_groups_unordered
+        return any(group.active for group in iterate_object_groups_unordered(context.scene))
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)

@@ -198,6 +198,12 @@ impl Runtime {
     pub(super) fn finish_priority(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.options.finish_priority)
     }
+    pub(super) fn automatic_rigid_retry(&self) -> bool {
+        !self.local.enabled && !self.local.scoped()
+            && self.session.as_ref().is_some_and(|s| {
+                s.options.finish_priority && s.options.allow_pairs.is_none()
+            })
+    }
 
     /// A/B scheduling policy after a native rigid-pair release.
     pub(super) fn retry_growth_enabled(&self, data: &DataSet, n_cloth: usize, n_bodies: usize) -> bool {
@@ -231,6 +237,10 @@ impl Runtime {
         self.session.as_ref().is_some_and(|s| {
             s.members.len() >= 2 && s.options.allow_pairs.as_ref().is_none_or(|v| !v.is_empty())
         })
+    }
+    pub(super) fn batch_pair_allowed(&self, pair: Pair) -> bool {
+        self.session.as_ref().is_some_and(|s| s.options.finish_priority
+            && s.options.allow_pairs.is_none() && s.valid(canon(pair)))
     }
     pub(super) fn observe(&mut self, p: Pair, source: &'static str, toi: f32) {
         if let Some(session) = &self.session {
@@ -519,13 +529,32 @@ pub(super) fn driven_indices(state: &SolverState) -> Vec<u32> {
 pub(super) struct Pressure {
     streaks: super::escape_pressure::Streaks,
     early: Option<super::escape_pressure::Streaks>,
+    after_release: Option<super::escape_pressure::Streaks>,
+    early_mesh_pressure: Option<super::escape_pressure::Streaks>,
     #[cfg(feature = "cuda")]
     pinch: super::cuda_pinch::Alternation,
     pub stop: bool,
 }
 impl Pressure {
-    pub fn new(native_rigid_cuts: bool) -> Self {
-        Self { early:native_rigid_cuts.then(Default::default), ..Self::default() }
+    pub fn new(native_rigid_cuts: bool, after_release: bool, early_mesh_pressure: bool) -> Self {
+        Self { early:native_rigid_cuts.then(Default::default),
+            after_release:(native_rigid_cuts && after_release).then(Default::default),
+            early_mesh_pressure:(native_rigid_cuts && early_mesh_pressure).then(Default::default), ..Self::default() }
+    }
+    pub(super) fn early_mesh_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_EARLY_PRESSURE").is_some_and(|v| v == "1"))
+    }
+    fn early_mesh_tight(step: u32, progress: f64, toi: f32) -> bool {
+        super::contact::CutCapture::early_pressure_step(step)
+            && (0.0..0.25).contains(&progress) && toi > 0.0 && toi < 0.001
+    }
+    fn one_driven_mesh_pair(source: &str, pair: Pair, driven: &[u32]) -> bool {
+        source == "newton_mesh" && (driven.contains(&pair.0) ^ driven.contains(&pair.1))
+    }
+    fn after_release_tight(step: u32, progress: f64, toi: f32) -> bool {
+        super::contact::CutCapture::after_release_step(step)
+            && (0.0..0.25).contains(&progress) && (0.0..0.005).contains(&toi)
     }
     // Three independent minima from the same sweep and same authorized pair
     // with <1.5% progress per eight iterations. Never sample ordinary short
@@ -534,7 +563,13 @@ impl Pressure {
         step>=16 && step%8==0 && (0.0..0.25).contains(&progress) && (0.0..0.005).contains(&toi)
     }
     pub fn sampling(&self, step:u32, cap:u32, progress:f64, toi:f32)->bool {
-        Self::sample(step,cap,progress,toi) || (self.early.is_some() && Self::tight(step,progress,toi))
+        Self::sample(step,cap,progress,toi)
+            || (self.early.is_some() && Self::tight(step,progress,toi))
+            || (self.after_release.is_some() && Self::after_release_tight(step,progress,toi))
+    }
+    pub fn sampling_mesh(&self, step:u32, cap:u32, progress:f64, toi:f32)->bool {
+        self.sampling(step,cap,progress,toi)
+            || (self.early_mesh_pressure.is_some() && Self::early_mesh_tight(step,progress,toi))
     }
     pub fn sample(step: u32, cap: u32, progress: f64, toi: f32) -> bool {
         step >= 64
@@ -561,6 +596,20 @@ impl Pressure {
             return Ok(());
         }
         let at_limit = cap > 0 && step.saturating_add(1) >= cap;
+        if self.early_mesh_pressure.is_some() && Self::early_mesh_tight(step,progress,toi)
+            && Self::one_driven_mesh_pair(source,pair,&driven_indices(state))
+            && self.early_mesh_pressure.as_mut().is_some_and(|s|s.early_mesh_pressure(source,pair,step,progress)) {
+            ::log::info!("PPF_ESCAPE_EARLY_PRESSURE pair={pair:?} step={step} progress={progress:.9} toi={toi:.9e}");
+            state.escape.observe(pair,source,toi);
+            self.stop = !at_limit;
+            return Ok(());
+        }
+        if Self::after_release_tight(step,progress,toi)
+            && self.after_release.as_mut().is_some_and(|s|s.after_release(source,pair,step,progress)) {
+            state.escape.observe(pair,source,toi);
+            self.stop = !at_limit;
+            return Ok(());
+        }
         if Self::tight(step,progress,toi)
             && self.early.as_mut().is_some_and(|s|s.early(source,pair,step,progress)) {
             state.escape.observe(pair,source,toi);
@@ -628,10 +677,67 @@ pub(super) fn retry<D: Device>(
     depth: u32,
     hard: bool,
 ) -> FatalResult<bool> {
+    retry_impl(device, data, state, start, nominal, failed, depth, hard, &[])
+}
+
+/// Extras are independent, per-trial CCD witnesses from the caller. This
+/// function still revalidates authorization and constructs each guard from
+/// the restored pose before committing a single filter update.
+pub(super) fn retry_batch<D: Device>(
+    device: &mut D,
+    data: &DataSet,
+    state: &mut SolverState,
+    start: f64,
+    nominal: f32,
+    failed: f32,
+    depth: u32,
+    hard: bool,
+    extras: &[(Pair, f32)],
+) -> FatalResult<bool> {
+    retry_impl(device, data, state, start, nominal, failed, depth, hard, extras)
+}
+
+fn one_driven(pair: Pair, driven: &[u32]) -> bool {
+    driven.contains(&pair.0) ^ driven.contains(&pair.1)
+}
+
+fn batch_extras(
+    primary: Pair, extras: &[(Pair, f32)], driven: &[u32],
+    valid: impl Fn(Pair) -> bool,
+) -> Vec<(Pair, f32)> {
+    let primary = canon(primary);
+    if !one_driven(primary, driven) { return Vec::new(); }
+    let mut selected = Vec::with_capacity(3);
+    for &(pair, toi) in extras {
+        let pair = canon(pair);
+        if selected.len() == 3 { break; }
+        if pair == primary || !toi.is_finite() || !(toi > 0.0 && toi < 0.001)
+            || !one_driven(pair, driven) || !valid(pair)
+            || selected.iter().any(|&(prior, _)| prior == pair) {
+            continue;
+        }
+        selected.push((pair, toi));
+    }
+    selected
+}
+
+fn retry_impl<D: Device>(
+    device: &mut D,
+    data: &DataSet,
+    state: &mut SolverState,
+    start: f64,
+    nominal: f32,
+    failed: f32,
+    depth: u32,
+    hard: bool,
+    extras: &[(Pair, f32)],
+) -> FatalResult<bool> {
     let Some(report) = state.escape.candidate.take() else {
         return Ok(false);
     };
     let driven = driven_indices(state);
+    let auto_rigid = state.rigid.n_cloth == 0 && data.constraint.mesh.vertex.size == 0
+        && !state.escape.local.enabled && !state.escape.local.scoped();
     let Some(session) = state.escape.session.as_mut() else {
         return Ok(false);
     };
@@ -670,24 +776,53 @@ pub(super) fn retry<D: Device>(
         &points(state.positions.host(), &session.members[anchor as usize])?,
         &points(state.positions.host(), &session.members[moving as usize])?,
     );
+    let mut pending = vec![(Active {
+        pair, anchor, moving, guard, since: start, accepted: 0, min_gap: gap,
+    }, report.source, report.toi)];
+    if auto_rigid && session.options.finish_priority && session.options.allow_pairs.is_none()
+        && report.source == "newton_mesh" && report.toi > 0.0 && report.toi < 0.001 {
+        for (extra, toi) in batch_extras(pair, extras, &driven, |candidate| session.valid(candidate)) {
+            let Ok(gap) = gap_of(extra, session, state.positions.host()) else { continue };
+            let (anchor, moving) = if driven.contains(&extra.0) { extra } else { (extra.1, extra.0) };
+            let Ok(anchor_points) = points(state.positions.host(), &session.members[anchor as usize]) else { continue };
+            let Ok(moving_points) = points(state.positions.host(), &session.members[moving as usize]) else { continue };
+            let Some(guard) = super::escape_rigid_soft::Guard::capture(&anchor_points, &moving_points) else { continue };
+            pending.push((Active { pair:extra, anchor, moving, guard:Some(guard),
+                since:start, accepted:0, min_gap:gap }, "newton_mesh", toi));
+        }
+    }
     let mut pairs = session.pairs();
-    pairs.push(pair);
-    state.replace_escape_pairs(device, data, &pairs)?;
+    pairs.extend(pending.iter().map(|(entry, _, _)| entry.pair));
+    let batch = pending.len() > 1;
+    if batch {
+        let replacement = state.prepare_escape_pairs(device, data, &pairs)?;
+        let previous = state.swap_escape_pairs(replacement);
+        // Publish all bookkeeping before freeing the previous overlay. If the
+        // device free fails, the fatal return still leaves the live overlay and
+        // active set describing the same pairs.
+        let s = state.escape.session.as_mut().unwrap();
+        for (entry, _, _) in &pending {
+            s.active.push(entry.clone());
+            s.total += 1;
+            s.recent.retain(|&(p, _)| p != entry.pair);
+        }
+        if let Some(mut previous) = previous { previous.free(device)?; }
+    } else {
+        state.replace_escape_pairs(device, data, &pairs)?;
+    }
     let s = state.escape.session.as_mut().unwrap();
-    s.active.push(Active {
-        pair,
-        anchor,
-        moving,
-        guard,
-        since: start,
-        accepted: 0,
-        min_gap: gap,
-    });
-    s.total += 1;
-    s.recent.retain(|&(p, _)| p != pair);
-    s.emit(serde_json::json!({"event":"release","time":start,"pair":pair,"labels":s.label(pair),
-        "active":s.active.len(),"source":report.source,"toi":report.toi,"rejections_in_chain":depth+1,
-        "failed_dt":failed,"nominal_dt":nominal,"initial_gap_bound_m":gap}))?;
+    for (entry, source, toi) in pending {
+        let pair = entry.pair;
+        let gap = entry.min_gap;
+        if !batch {
+            s.active.push(entry);
+            s.total += 1;
+            s.recent.retain(|&(p, _)| p != pair);
+        }
+        s.emit(serde_json::json!({"event":"release","time":start,"pair":pair,"labels":s.label(pair),
+            "active":s.active.len(),"source":source,"toi":toi,"rejections_in_chain":depth+1,
+            "failed_dt":failed,"nominal_dt":nominal,"initial_gap_bound_m":gap}))?;
+    }
     s.note_count(start, state.escape.local.count())?;
     Ok(true)
 }
@@ -975,6 +1110,31 @@ pub(super) fn accepted<D: Device>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_release_extras_are_distinct_authorized_and_bounded() {
+        let candidates = [((10,1),0.0001), ((1,11),0.0001), ((11,1),0.0002),
+            ((1,15),0.0001), ((1,2),0.0001), ((1,12),0.0),
+            ((1,12),0.001), ((1,12),f32::NAN), ((2,12),0.0002),
+            ((1,13),0.0003), ((1,14),0.0004)];
+        let allowed = |p: Pair| p.1 < 20 && p != (1,15);
+        assert_eq!(batch_extras((1,10), &candidates, &[1,2], allowed),
+            vec![((1,11),0.0001), ((2,12),0.0002), ((1,13),0.0003)]);
+        assert!(batch_extras((1,2), &candidates, &[1,2], allowed).is_empty());
+        assert!(batch_extras((10,11), &candidates, &[1,2], allowed).is_empty());
+    }
+
+    #[test]
+    fn batch_release_extras_recheck_protected_and_active_pairs() {
+        let config: Config = serde_json::from_str(
+            r#"{"version":1,"enabled":true,"finish_priority":true,"protect_pairs":[[4,3]]}"#,
+        ).unwrap();
+        let active = [(2,3)];
+        let allowed = |p: Pair| config.permits(p) && !active.contains(&p) && p.1 < 7;
+        let candidates = [((3,4),0.0001), ((2,3),0.0001), ((2,5),0.0001),
+            ((2,8),0.0001)];
+        assert_eq!(batch_extras((1,2), &candidates, &[2,4], allowed), vec![((2,5),0.0001)]);
+    }
     #[test]
     fn newton_cap_is_not_contact_evidence() {
         assert!(!Pressure::sample(15, 16, 0.0001, 0.0001));
@@ -985,8 +1145,8 @@ mod tests {
     }
     #[test]
     fn early_recovery_needs_three_slow_native_samples() {
-        let p=Pressure::new(true);
-        assert!(!Pressure::new(false).sampling(16,2048,0.01,0.0001));
+        let p=Pressure::new(true, false, false);
+        assert!(!Pressure::new(false, false, false).sampling(16,2048,0.01,0.0001));
         assert!(!p.sampling(16,2048,0.01,0.02));
         assert!(!p.sampling(8,2048,0.01,0.0001));
         assert!(!p.sampling(16,2048,0.3,0.0001));
@@ -999,6 +1159,38 @@ mod tests {
         for (step,pr) in [(16,0.001),(24,0.022),(32,0.024),(48,0.024),(56,0.025)] {
             assert!(!h.early("newton_mesh",(3,12),step,pr));
         }
+    }
+    #[test]
+    fn after_release_sampling_is_rigid_only_and_requires_tight_ccd() {
+        let off=Pressure::new(true, false, false);
+        let mixed=Pressure::new(false, true, false);
+        let on=Pressure::new(true, true, false);
+        for p in [&off, &mixed] { assert!(!p.sampling(4,2048,0.01,0.0001)); }
+        for step in [4,8,12] { assert!(on.sampling(step,2048,0.01,0.0001)); }
+        for (step,progress,toi) in [(3,0.01,0.0001),(4,0.25,0.0001),
+            (4,0.01,0.005),(4,f64::NAN,0.0001),(4,0.01,f32::NAN)] {
+            assert!(!on.sampling(step,2048,progress,toi));
+        }
+    }
+    #[test]
+    fn experimental_rigid_pressure_mesh_eligibility_and_boundaries() {
+        let off=Pressure::new(true, false, false);
+        let mixed=Pressure::new(false, false, true);
+        let on=Pressure::new(true, false, true);
+        for p in [&off, &mixed] { assert!(!p.sampling_mesh(4,2048,0.01,0.0001)); }
+        for step in [4,6,8] {
+            assert!(on.sampling_mesh(step,2048,0.01,0.0001));
+            assert!(!on.sampling(step,2048,0.01,0.0001));
+        }
+        for (step,progress,toi) in [(2,0.01,0.0001),(5,0.01,0.0001),
+            (4,-0.01,0.0001),(4,0.25,0.0001),(4,0.01,0.0),
+            (4,0.01,0.001),(4,f64::NAN,0.0001),(4,0.01,f32::NAN)] {
+            assert!(!on.sampling_mesh(step,2048,progress,toi));
+        }
+        assert!(Pressure::one_driven_mesh_pair("newton_mesh", (1,2), &[2]));
+        assert!(!Pressure::one_driven_mesh_pair("newton_rigidify", (1,2), &[2]));
+        assert!(!Pressure::one_driven_mesh_pair("newton_mesh", (1,2), &[]));
+        assert!(!Pressure::one_driven_mesh_pair("newton_mesh", (1,2), &[1,2]));
     }
     #[test]
     fn ordinary_curve_halving_is_not_a_stall() {

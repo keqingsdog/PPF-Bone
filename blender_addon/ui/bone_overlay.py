@@ -128,11 +128,13 @@ def _update_display(self, context):
     _invalidate_snapshots(geometry=False)
     if _registered and not _rebuilding:
         _ensure_producer()
+        from . import joint_axes_overlay
+        joint_axes_overlay.display_changed()
 
 
 class PPF_PG_BoneDisplay(bpy.types.PropertyGroup):
     show_joint_axes: BoolProperty(name='显示关节轴向', default=True,
-        description='原生默认：关节 +X / +Y / +Z 对应子骨骼局部 +Y / −X / +Z。手调轴向优先；MMD 使用源 Joint 轴向。')
+        description='原生默认：关节 +X / +Y / +Z 对应子骨骼局部 +Y / −X / +Z。手调轴向优先；MMD 使用源 Joint 轴向。', update=_update_display)
     mmd_joint_list_view: BoolProperty(
         name='列表显示约束关系',
         description='勾选后以列表形式展示当前骨骼关联的全部 MMD 关节约束，点击即可切换并支持行内删除；取消勾选则使用紧凑下拉栏',
@@ -562,6 +564,35 @@ _frame_plans = {}
 _frame_link_plans = {}
 
 
+def _constrained_pose_bones(arm):
+    """Include externally driven poses in the already-built playback plan."""
+    if arm.parent is not None or any(not c.mute for c in arm.constraints):
+        return frozenset(b.name for b in arm.data.bones)
+    roots = set()
+    for pose in arm.pose.bones:
+        for constraint in pose.constraints:
+            if constraint.mute:
+                continue
+            # IK can change ancestor poses as well as descendants.
+            if constraint.type in {'IK', 'SPLINE_IK'}:
+                return frozenset(b.name for b in arm.data.bones)
+            roots.add(pose.name)
+    if not roots:
+        return frozenset()
+    children = {}
+    for bone in arm.data.bones:
+        if bone.parent is not None:
+            children.setdefault(bone.parent.name, []).append(bone.name)
+    names = set(roots)
+    stack = list(roots)
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in names:
+                names.add(child)
+                stack.append(child)
+    return frozenset(names)
+
+
 def _pose_display_matrices(context, depsgraph, *, allow_cache=True, targets=None, plan=None):
     """Build evaluated rigid placements once per capture, without RNA writes."""
     from ..core import bone_author_follow as follow
@@ -583,7 +614,7 @@ def _pose_display_matrices(context, depsgraph, *, allow_cache=True, targets=None
         if arm.library or arm.data.library or scene_users[arm.as_pointer()] > 1 or data_owners[arm.data.as_pointer()] > 1:
             continue
         proxy_counts = Counter(b.s1_bone_physics.proxy.as_pointer() for b in arm.data.bones if b.s1_bone_physics.proxy)
-        driven = follow.time_driven_bones(arm)
+        driven = follow.time_driven_bones(arm) | _constrained_pose_bones(arm)
         evaluated = arm.evaluated_get(depsgraph)
         for bone in arm.data.bones:
             settings = bone.s1_bone_physics
@@ -938,6 +969,18 @@ def _frame_placement_pre(scene, _depsgraph=None):
                 _ensure_producer()
         except Exception:
             pass
+
+
+@persistent
+def _playback_stopped(scene, _depsgraph=None):
+    """Rebuild once after playback; never change the user's display switch."""
+    global _snapshot_dirty, _ui_check_pending
+    display = getattr(scene, 's1_bone_display', None)
+    if not _registered or _rebuilding or display is None or not display.enabled:
+        return
+    _snapshot_dirty = True
+    _ui_check_pending = True
+    _ensure_producer()
 
 
 def _dynamic_frame(scene, depsgraph, epoch, viewport=None):
@@ -2543,6 +2586,7 @@ def _startup_sync():
 def _lifecycle_handlers():
     return ((bpy.app.handlers.frame_change_pre, _frame_placement_pre),
             (bpy.app.handlers.frame_change_post, _frame_placement_post),
+            (bpy.app.handlers.animation_playback_post, _playback_stopped),
             (bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
             (bpy.app.handlers.load_pre, _load_pre),
             (bpy.app.handlers.load_post, _load_post),

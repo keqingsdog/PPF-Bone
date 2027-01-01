@@ -1609,6 +1609,7 @@ class DYNAMICS_PT_Groups(Panel):
             warning.label(text="Resolve duplicate IDs before continuing.")
             return
 
+        state = get_addon_data(context.scene).state
         row = layout.row()
         row.operator("s1_object.create_group", icon="PLUS")
         row.operator("s1_object.delete_all_groups", icon="TRASH")
@@ -2687,7 +2688,7 @@ class DYNAMICS_PT_Groups(Panel):
                             op_clr = fl_row.operator(
                                 "s1_object.group_clear_fluid_sim", text="", icon="X"
                             )
-                            op_clr.group_index = actual_index
+                            op_clr.group_uuid = group.uuid
                             if group.fluid_sim not in state.fluid_sims:
                                 warn = fl_box.row()
                                 warn.alert = True

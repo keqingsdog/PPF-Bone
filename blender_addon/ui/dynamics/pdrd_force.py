@@ -11,10 +11,35 @@ from mathutils import Quaternion, Vector
 from ...core.uuid_registry import resolve_assigned
 from ...core.encoder.pdrd_reference import resolve_reference
 from ...i18n import iface
+from ...models.groups import iterate_object_groups_unordered
 from ..state import iterate_active_object_groups
 
 _handler = None
 _pixel_handler = None
+# POST_VIEW and POST_PIXEL run in sequence for a region redraw. The label
+# payload is consumed once by the pixel pass and never retained afterwards.
+_pending_labels = {}
+
+
+def _clear_pending_labels():
+    _pending_labels.clear()
+    return None
+
+
+def _draw_key(context):
+    def pointer(value):
+        return value.as_pointer() if value is not None else 0
+    scene = getattr(context, 'scene', None)
+    if scene is None:
+        return None
+    from ...models.groups import get_addon_data, has_addon_data
+    state = get_addon_data(scene).state if has_addon_data(scene) else None
+    return (pointer(getattr(context, 'window', None)),
+            pointer(getattr(context, 'area', None)),
+            pointer(getattr(context, 'region', None)),
+            pointer(scene), pointer(getattr(context, 'view_layer', None)),
+            scene.frame_current, scene.frame_subframe,
+            int(getattr(state, 'overlay_version', 0)) if state else 0)
 
 
 def _cache_playback_active(obj):
@@ -102,6 +127,15 @@ def _indicators():
         return [], [], [], []
     force_lines, torque_lines, labels = [], [], []
     axis_lines = [[], [], []]
+    # The indicator order does not matter for an empty result. Avoid sorting
+    # hundreds of material groups in the common no-force/no-spring case.
+    if not any(
+        assigned.included and assigned.pdrd_motion_mode in {"FORCE", "SPRING"}
+        for group in iterate_object_groups_unordered(context.scene)
+        if group.active and group.object_type == "PDRD"
+        for assigned in group.assigned_objects
+    ):
+        return force_lines, torque_lines, labels, axis_lines
     groups = list(iterate_active_object_groups(context.scene))
     for group in groups:
         if group.object_type != "PDRD":
@@ -153,7 +187,16 @@ def _indicators():
 
 
 def _draw():
-    force_lines, torque_lines, _, axis_lines = _indicators()
+    context = bpy.context
+    _pending_labels.clear()
+    force_lines, torque_lines, labels, axis_lines = _indicators()
+    key = _draw_key(context)
+    if key is not None:
+        # Retain only the current region until its pixel pass or the next
+        # event-loop turn, whichever comes first.
+        _pending_labels[key] = labels
+        from ...core import on_demand
+        on_demand.arm(_clear_pending_labels, 0.0)
     if not force_lines and not torque_lines and not any(axis_lines):
         return
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
@@ -167,9 +210,15 @@ def _draw():
 
 def _draw_labels():
     context = bpy.context
-    if not context.region or not context.region_data:
+    if (not context.region or not context.region_data or not context.space_data
+            or not context.space_data.overlay.show_overlays):
+        _pending_labels.clear()
         return
-    _, _, labels, _ = _indicators()
+    key = _draw_key(context)
+    labels = _pending_labels.pop(key, None)
+    if labels is None:
+        _pending_labels.clear()
+        _, _, labels, _ = _indicators()
     for position, text, color in labels:
         point = location_3d_to_region_2d(context.region, context.region_data, position)
         if point is None: continue
@@ -188,6 +237,8 @@ def register():
 
 
 def unregister():
+    from ...core import on_demand
+    on_demand.disarm(_clear_pending_labels)
     global _handler, _pixel_handler
     if _pixel_handler is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_pixel_handler, "WINDOW")
@@ -195,3 +246,4 @@ def unregister():
     if _handler is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_handler, "WINDOW")
         _handler = None
+    _pending_labels.clear()

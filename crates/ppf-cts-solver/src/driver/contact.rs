@@ -851,6 +851,39 @@ pub(super) enum CutCapture {
 }
 
 impl CutCapture {
+    pub(super) fn early_pressure_eligible(self, enabled: bool, finish_priority: bool) -> bool {
+        self == Self::Rigid && enabled && finish_priority
+    }
+
+    pub(super) fn early_pressure_step(step: u32) -> bool {
+        step >= 4 && step % 2 == 0
+    }
+
+    pub(super) fn for_early_mesh(self, captured: Self, step: u32, eligible: bool) -> Self {
+        if eligible && self == Self::Rigid && Self::early_pressure_step(step) {
+            Self::Rigid
+        } else {
+            captured
+        }
+    }
+
+    pub(super) fn after_release_eligible(self, finish_priority: bool, released_in_chain: bool) -> bool {
+        self == Self::Rigid && finish_priority && released_in_chain
+    }
+
+    /// Shared schedule for a new rigid witness after a confirmed release.
+    pub(super) fn after_release_step(step: u32) -> bool {
+        step >= 4 && step % 4 == 0
+    }
+
+    pub(super) fn on_step_after_release(self, step: u32, cap: u32, eligible: bool) -> Self {
+        if eligible && self == Self::Rigid && Self::after_release_step(step) {
+            Self::Rigid
+        } else {
+            self.on_step(step, cap)
+        }
+    }
+
     /// Request evidence only where the pressure detector may consume it.
     pub(super) fn on_step(self, step: u32, cap: u32) -> Self {
         let scheduled = match self {
@@ -866,6 +899,9 @@ impl CutCapture {
 }
 
 pub struct Contact {
+    // The stored per-query witnesses describe only the last completed rigid CCD.
+    rigid_batch_toi: Option<u32>,
+    rigid_filter_prune: RigidFilterPrune,
     /// The device fold's levels; see [`super::reduce::DeviceFold`]. The line
     /// search's two time-of-impact arrays are reduced through it rather than
     /// downloaded and folded on the host.
@@ -1064,6 +1100,8 @@ impl Contact {
             .max(collider_edges)
             .max(collider_vertices);
         let mut live = Contact {
+            rigid_batch_toi: None,
+            rigid_filter_prune: RigidFilterPrune::default(),
             assembled_device: ReadbackBuffer::default(),
             pairs: PairLists::default(),
             collider_tally: ReadbackBuffer::default(),
@@ -1777,6 +1815,7 @@ impl Contact {
         memory: Option<FrictionMemoryRefs>,
         diagonal: ppf_cts_compute::Handle,
     ) -> FatalResult<()> {
+        self.rigid_batch_toi = None;
         self.matrix.start_rebuild();
         self.assembled = 0;
         self.assembled_device.size(device, 4, AllocLabel("contact.assembled"))?;
@@ -2741,6 +2780,7 @@ impl Contact {
         windows: Windows,
         capture: CutCapture,
     ) -> FatalResult<Filter> {
+        self.rigid_batch_toi = None;
         // Dynamic and collider sweeps share slots. Rigid-only records have
         // no pool tags, so only primitive records may coexist with colliders.
         let capture_rigid = match capture {
@@ -3101,6 +3141,11 @@ impl Contact {
         if filter.time_of_impact() <= 0.0 {
             self.collect_overlap(device, vertex_slots, &mut filter)?;
         }
+        if capture == CutCapture::Rigid && self.collider_vertices == 0 && self.collider_edges == 0
+            && self.collider_faces == 0 && filter.time_of_impact().is_finite()
+            && filter.time_of_impact() > 0.0 {
+            self.rigid_batch_toi = Some(filter.time_of_impact().to_bits());
+        }
         Ok(filter)
     }
 
@@ -3141,6 +3186,28 @@ impl Contact {
         Ok(Some(words))
     }
 
+    /// Read independently attributable reductions from the most recent rigid
+    /// sweep, before another sweep or assembly overwrites its scratch. The
+    /// caller owns the pure-rigid finish-mode and per-pair protection checks.
+    pub(super) fn rigid_batch_cuts<D: Device>(
+        &mut self, device: &mut D, mesh_toi: f32, local_primary: Option<(u32,u32)>,
+    ) -> Result<(Vec<((u32,u32),f32)>, bool), Fault> {
+        if self.rigid_batch_toi != Some(mesh_toi.to_bits())
+            || !mesh_toi.is_finite() || !(0.0..0.001).contains(&mesh_toi) || mesh_toi == 0.0 {
+            return Ok((Vec::new(),false));
+        }
+        self.toi_vertex.download(device)?;
+        self.toi_edge.download(device)?;
+        self.overlap_vertex.download(device)?;
+        self.overlap_edge.download(device)?;
+        let complete=local_primary.is_some_and(|p| rigid_local_unique(mesh_toi,p,
+            self.toi_vertex.host(), self.overlap_vertex.host(),
+            self.toi_edge.host(), self.overlap_edge.host()));
+        Ok((rigid_batch_witnesses(mesh_toi,
+            self.toi_vertex.host(), self.overlap_vertex.host(),
+            self.toi_edge.host(), self.overlap_edge.host()),complete))
+    }
+
     /// Zero both overlap slot arrays. Shared by the assembly and the line
     /// search, which read them under different decoders.
     ///
@@ -3157,6 +3224,7 @@ impl Contact {
     /// earlier one's report; `rig_collider_coincident_pair` is the gate that
     /// covers it.
     pub fn clear_overlap_slots<D: Device>(&mut self, device: &mut D) -> FatalResult<()> {
+        self.rigid_batch_toi = None;
         let vertex_slots = self.overlap_vertex.len() / ccd::OVERLAP_WORDS;
         if vertex_slots > 0 {
             let words = (ccd::OVERLAP_WORDS * vertex_slots) as u32;
@@ -3500,6 +3568,7 @@ impl Contact {
         statistics: StatisticsRefs,
         memory: Option<FrictionMemoryRefs>,
     ) -> FatalResult<()> {
+        self.rigid_batch_toi = None;
         self.assembled_collision_mesh = 0;
         if !self.has_collision_mesh() {
             return Ok(());
@@ -3962,6 +4031,173 @@ pub struct Windows {
     pub edge: Option<ppf_cts_compute::Handle>,
     pub face: Option<ppf_cts_compute::Handle>,
 }
+
+fn rigid_local_unique(minimum:f32, primary:(u32,u32), vt:&[f32], vw:&[u32], et:&[f32], ew:&[u32]) -> bool {
+    if !minimum.is_finite() || minimum<=0.0 || minimum>=0.0005 {return false;}
+    let mut found=false;
+    for (times,words) in [(vt,vw),(et,ew)] {
+        if words.len()!=times.len().saturating_mul(ccd::OVERLAP_WORDS) {return false;}
+        for (&t,record) in times.iter().zip(words.chunks_exact(ccd::OVERLAP_WORDS)) {
+            if !t.is_finite() || t<minimum || t>2.0*minimum {continue;}
+            let Some((a,b))=super::escape_witness::decode_rigid_cut(record,t) else {return false;};
+            if (a.min(b),a.max(b))!=primary {return false;}
+            if t.to_bits()==minimum.to_bits() {found=true;}
+        }
+    }
+    found
+}
+
+fn rigid_batch_witnesses(
+    minimum:f32, vt:&[f32], vw:&[u32], et:&[f32], ew:&[u32],
+) -> Vec<((u32,u32),f32)> {
+    if !minimum.is_finite() || minimum<=0.0 || minimum>=0.001 { return Vec::new(); }
+    let mut candidates=Vec::new();
+    for (times,words) in [(vt,vw),(et,ew)] {
+        if words.len()!=times.len().saturating_mul(ccd::OVERLAP_WORDS) { return Vec::new(); }
+        for (&t,record) in times.iter().zip(words.chunks_exact(ccd::OVERLAP_WORDS)) {
+            if !t.is_finite() || t<minimum || t<=0.0 || t>=0.001 { continue; }
+            if let Some((a,b))=super::escape_witness::decode_rigid_cut(record,t) {
+                candidates.push(((a.min(b),a.max(b)),t));
+            }
+        }
+    }
+    candidates.sort_unstable_by(|a,b|a.1.total_cmp(&b.1).then_with(||a.0.cmp(&b.0)));
+    let mut seen=std::collections::BTreeSet::new();
+    candidates.into_iter().filter(|(pair,_)|seen.insert(*pair)).take(8).collect()
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct RigidFilterPlan {
+    vertex: Vec<u32>,
+    edge: Vec<u32>,
+    face: Vec<u32>,
+}
+
+#[derive(Default)]
+struct RigidFilterPrune {
+    plan: Option<RigidFilterPlan>,
+    vertex: StagedBuffer<u32>,
+    edge: StagedBuffer<u32>,
+    face: StagedBuffer<u32>,
+    applied: bool,
+    receipt: bool,
+}
+
+fn filter_never_collides(filter: u32) -> bool {
+    filter != 0 && (filter & 0xffff == 0 || filter >> 16 == 0)
+}
+
+// Mixed-filter primitives remain active even if their anchor is dead.
+fn rigid_filter_plan(filters: &[u32], edges: &[u32], faces: &[u32]) -> Option<RigidFilterPlan> {
+    if edges.len() % 2 != 0 || faces.len() % 3 != 0 { return None; }
+    let primitive = |indices: &[u32], width: usize| -> Option<Vec<u32>> {
+        indices.chunks_exact(width).map(|chunk| {
+            let first = *filters.get(chunk[0] as usize)?;
+            let mut same = true;
+            for &index in &chunk[1..] { same &= *filters.get(index as usize)? == first; }
+            Some(u32::from(!(same && filter_never_collides(first))))
+        }).collect()
+    };
+    Some(RigidFilterPlan {
+        vertex: filters.iter().map(|&f| u32::from(!filter_never_collides(f))).collect(),
+        edge: primitive(edges, 2)?,
+        face: primitive(faces, 3)?,
+    })
+}
+
+fn filter_prune_eligible(enabled: bool, pure_rigid: bool, has_window: bool, windows: Windows, kernels: bool) -> bool {
+    enabled && pure_rigid && !has_window && kernels
+        && windows.vertex.is_none() && windows.edge.is_none() && windows.face.is_none()
+}
+
+#[cfg(test)]
+mod rigid_filter_prune_tests {
+    use super::*;
+
+    #[test]
+    fn filter_prune_boundaries_and_mixed_primitives() {
+        assert!(!filter_never_collides(0));
+        assert!(filter_never_collides(0x0000_0010));
+        assert!(filter_never_collides(0x0010_0000));
+        assert!(!filter_never_collides(0x0001_0001));
+        assert!(!filter_never_collides(0xffff_ffff));
+        let plan = rigid_filter_plan(&[0x10, 0x10, 0, 0x20], &[0, 1, 1, 2, 1, 3], &[0, 1, 0, 0, 1, 2]).unwrap();
+        assert_eq!(plan.vertex, [0, 0, 1, 0]);
+        assert_eq!(plan.edge, [0, 1, 1]);
+        assert_eq!(plan.face, [0, 1]);
+        assert!(rigid_filter_plan(&[0x10], &[0, 1], &[]).is_none());
+        assert!(rigid_filter_plan(&[0x10], &[0], &[]).is_none());
+    }
+
+    #[test]
+    fn filter_prune_window_kernel_and_scene_guards() {
+        let plain = Windows::default();
+        assert!(filter_prune_eligible(true, true, false, plain, true));
+        for (enabled, rigid, window, kernels) in [(false, true, false, true), (true, false, false, true), (true, true, true, true), (true, true, false, false)] {
+            assert!(!filter_prune_eligible(enabled, rigid, window, plain, kernels));
+        }
+        let a = rigid_filter_plan(&[0x10, 0x10], &[0, 1], &[]).unwrap();
+        let b = rigid_filter_plan(&[0, 0], &[0, 1], &[]).unwrap();
+        assert!(a != b, "same-sized replacement scenes need fresh masks");
+        let c = rigid_filter_plan(&[0x10, 0], &[0, 1], &[]).unwrap();
+        assert!(a != c, "changed filters need fresh masks");
+    }
+}
+
+impl Contact {
+    pub(super) fn rigid_filter_windows<D: Device>(
+        &mut self, device: &mut D, enabled: bool, pure_rigid: bool, has_window: bool,
+        windows: Windows, filters: &[crate::data::VertexProp], edges: &[u32], faces: &[u32],
+    ) -> FatalResult<Windows> {
+        use super::kernels::id;
+        let kernels = [id::AABB_LEAF_ACTIVE, id::AABB_POINT_CONTACT_QUERY_MASKED,
+            id::AABB_EDGE_CONTACT_QUERY_MASKED, id::AABB_EDGE_SCAN_QUERY_MASKED,
+            id::AABB_VERTEX_SCAN_QUERY_MASKED].iter().all(|id| !device.missing().contains(id));
+        let eligible = filter_prune_eligible(enabled, pure_rigid, has_window, windows, kernels)
+            && self.surface_vertices == self.vertices && self.collider_vertices == 0
+            && self.collider_edges == 0 && self.collider_faces == 0
+            && filters.len() == self.vertices && edges.len() == self.edges * 2 && faces.len() == self.faces * 3;
+        let has_dead = eligible && filters.iter().any(|v| filter_never_collides(v.collision_filter));
+        let plan = if has_dead {
+            let values: Vec<u32> = filters.iter().map(|v| v.collision_filter).collect();
+            rigid_filter_plan(&values, edges, faces)
+        } else { None };
+        let Some(plan) = plan.filter(|p| p.vertex.contains(&0)) else {
+            if self.rigid_filter_prune.applied { self.zero_offset_scan = None; }
+            self.rigid_filter_prune.applied = false;
+            self.rigid_filter_prune.plan = None;
+            return Ok(windows);
+        };
+        let cache = &mut self.rigid_filter_prune;
+        if cache.plan.as_ref() != Some(&plan) {
+            cache.plan = None;
+            let upload = |device: &mut D, buffer: &mut StagedBuffer<u32>, values: &[u32], label| {
+                if !values.contains(&0) { return Ok(()); }
+                buffer.size(device, values.len(), AllocLabel(label))?;
+                buffer.at().copy_from_slice(values);
+                buffer.upload(device)
+            };
+            cache.applied = false;
+            self.zero_offset_scan = None;
+            upload(device, &mut cache.vertex, &plan.vertex, "rigid_filter.vertex")?;
+            upload(device, &mut cache.edge, &plan.edge, "rigid_filter.edge")?;
+            upload(device, &mut cache.face, &plan.face, "rigid_filter.face")?;
+            self.zero_offset_scan = None;
+            if !cache.receipt && std::env::var_os("PPF_RIGID_FILTER_PRUNE_RECEIPT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                eprintln!("rigid filter prune: vertex={} edge={} face={}", plan.vertex.iter().filter(|&&v| v == 0).count(), plan.edge.iter().filter(|&&v| v == 0).count(), plan.face.iter().filter(|&&v| v == 0).count());
+                cache.receipt = true;
+            }
+            cache.plan = Some(plan);
+        }
+        cache.applied = true;
+        let p = cache.plan.as_ref().unwrap();
+        Ok(Windows {
+            vertex: p.vertex.contains(&0).then(|| cache.vertex.handle()),
+            edge: p.edge.contains(&0).then(|| cache.edge.handle()),
+            face: p.face.contains(&0).then(|| cache.face.handle()),
+        })
+    }
+}
 /// Take a tree over one primitive's centroids, through the shared Morton
 /// pipeline.
 ///
@@ -4413,6 +4649,91 @@ mod tests {
     // names them only through a handle, so they are a test-only import.
     use crate::data::{FaceParam, FaceProp, VertexParam, VertexProp};
     use crate::driver::launch::host_device;
+
+    #[test]
+    fn rigid_batch_cuts_require_native_unambiguous_matching_slots() {
+        fn row(a:u32,b:u32,t:f32)->[u32;ccd::OVERLAP_WORDS] {
+            [0,0x5050_4631,a,b,t.to_bits(),0]
+        }
+        let times=[0.0001_f32,0.0002,0.0003,0.0004,0.001,0.0,f32::NAN];
+        let mut words=Vec::new();
+        for r in [row(4,2,times[0]),row(2,4,times[1]),row(8,7,times[2]),
+            [0,0x5050_4632,1,2,times[3].to_bits(),0],row(3,4,times[4]),
+            row(3,4,times[5]),row(3,4,times[6])] {words.extend(r);}
+        // Reject an otherwise valid record whose time is from a different pass.
+        words[2*ccd::OVERLAP_WORDS+4]=(0.00025_f32).to_bits();
+        let result=rigid_batch_witnesses(times[0],&times,&words,&[],&[]);
+        assert_eq!(result,vec![((1,3),times[0])]);
+        assert!(rigid_batch_witnesses(times[0],&times,&words[..words.len()-1],&[],&[]).is_empty());
+        assert!(rigid_batch_witnesses(0.0,&times,&words,&[],&[]).is_empty());
+    }
+
+    #[test]
+    fn rigid_local_uniqueness_rejects_ambiguous_near_slots() {
+        let a=0.0002_f32;
+        let b=0.00022_f32;
+        let times=[a,b];
+        let mut records=Vec::new();
+        records.extend([0,0x5050_4631,2,3,a.to_bits(),0]);
+        records.extend([0,0x5050_4632,2,3,b.to_bits(),0]);
+        assert!(!rigid_local_unique(a,(1,2),&times,&records,&[],&[]));
+        records[ccd::OVERLAP_WORDS+1]=0x5050_4631;
+        records[ccd::OVERLAP_WORDS+4]=a.to_bits();
+        assert!(!rigid_local_unique(a,(1,2),&times,&records,&[],&[]));
+        records[ccd::OVERLAP_WORDS+4]=b.to_bits();
+        assert!(rigid_local_unique(a,(1,2),&times,&records,&[],&[]));
+        records[ccd::OVERLAP_WORDS+3]=4;
+        assert!(!rigid_local_unique(a,(1,2),&times,&records,&[],&[]));
+    }
+
+    #[test]
+    fn rigid_batch_cuts_order_unique_pairs_and_limit_to_eight() {
+        let times=vec![0.0002_f32;10];
+        let mut words=Vec::new();
+        for i in (0..10u32).rev() {
+            words.extend([0,0x5050_4631,1,i+2,times[0].to_bits(),0]);
+        }
+        let result=rigid_batch_witnesses(times[0],&times,&words,&[],&[]);
+        assert_eq!(result.len(),8);
+        assert_eq!(result.first().unwrap().0,(0,1));
+        assert_eq!(result.last().unwrap().0,(0,8));
+    }
+
+    #[test]
+    fn after_release_capture_is_confined_to_rigid_schedule() {
+        use CutCapture::*;
+        assert!(Rigid.after_release_eligible(true, true));
+        for (mode, finish, released) in [(Disabled, true, true), (Primitive, true, true),
+            (Rigid, false, true), (Rigid, true, false), (Rigid, false, false)] {
+            assert!(!mode.after_release_eligible(finish, released));
+        }
+        for step in 0..40 {
+            for mode in [Disabled, Primitive] {
+                assert_eq!(mode.on_step_after_release(step, 128, true), mode.on_step(step, 128));
+            }
+            assert_eq!(Rigid.on_step_after_release(step, 128, false), Rigid.on_step(step, 128));
+            assert_eq!(Rigid.on_step_after_release(step, 128, true) == Rigid,
+                step >= 4 && step % 4 == 0);
+        }
+        // Preserve the original end-of-budget capture even off schedule.
+        assert_eq!(Rigid.on_step_after_release(18, 19, true), Rigid);
+    }
+    #[test]
+    fn experimental_rigid_pressure_capture_keeps_other_paths_unchanged() {
+        use CutCapture::*;
+        assert!(Rigid.early_pressure_eligible(true, true));
+        for (mode, enabled, finish) in [(Disabled,true,true),(Primitive,true,true),
+            (Rigid,false,true),(Rigid,true,false)] {
+            assert!(!mode.early_pressure_eligible(enabled,finish));
+        }
+        for step in 1..16 {
+            assert_eq!(Rigid.for_early_mesh(Disabled,step,true)==Rigid, step>=4 && step%2==0);
+            assert_eq!(Rigid.for_early_mesh(Disabled,step,false), Disabled);
+            assert_eq!(Primitive.for_early_mesh(Primitive,step,true), Primitive);
+            assert_eq!(Disabled.for_early_mesh(Disabled,step,true), Disabled);
+        }
+        assert_eq!(Rigid.for_early_mesh(Rigid,5,true),Rigid);
+    }
 
     // Exercise the generated EE entry directly. Frontend validation rejects
     // unallowed coincident start geometry before the assembler can see it.
@@ -5338,6 +5659,63 @@ mod tests {
         data.fixed_index_table = CVecVec::from(&rows[..]);
         data.transpose_table = CVecVec::from(&transpose[..]);
         data
+    }
+
+    #[test]
+    fn rigid_filter_prune_same_contact_restores_ccd_after_switches() {
+        // Keep one Contact, device and tree for every transition. The point
+        // crosses the triangle; a stale inactive face makes CCD miss it.
+        let data = scene_over_a_dynamic_face(0.5);
+        let mut device = host_device();
+        let param = collision_param();
+        unsafe {
+            let mut contact = Contact::allocate(&mut device, &data).unwrap();
+            let mut mesh = crate::driver::state::test_mesh_of(&mut device, &data);
+            let refs = mesh.refs();
+            let start = crate::driver::state::slice_or_empty(
+                data.vertex.curr.data as *const f32, 3 * data.vertex.curr.size as usize);
+            let mut end = start.to_vec();
+            end[10] = -0.5;
+            let from = crate::driver::state::position_block(&mut device, start, "test.prune.from");
+            let to = crate::driver::state::position_block(&mut device, &end, "test.prune.to");
+            let (x0, x1) = (from.handle(), to.handle());
+            contact.rebuild_trees(&mut device, &data, refs, x0, Windows::default()).unwrap();
+
+            let mut user_vertices = StagedBuffer::<u32>::default();
+            user_vertices.size(&mut device, 4, AllocLabel("test.prune.user_vertices")).unwrap();
+            user_vertices.at().copy_from_slice(&[1; 4]);
+            user_vertices.upload(&mut device).unwrap();
+            let mut user_face = StagedBuffer::<u32>::default();
+            user_face.size(&mut device, 1, AllocLabel("test.prune.user_face")).unwrap();
+            user_face.at().copy_from_slice(&[1]);
+            user_face.upload(&mut device).unwrap();
+            let user_windows = Windows { vertex: Some(user_vertices.handle()), edge: None, face: Some(user_face.handle()) };
+            let mut props = data.prop.vertex.as_slice().to_vec();
+            let faces = [0, 1, 2];
+            for (dead, user_window, expect_hit) in [
+                (true, false, false),
+                (false, false, true), // same-size filter replacement
+                (true, false, false),
+                (false, true, true), // private inactive -> user's active mask
+                (false, false, true), // back to private selection, no dead items
+            ] {
+                for (i, prop) in props.iter_mut().enumerate() {
+                    prop.collision_filter = if dead && i < 3 { 0x10 } else { 0 };
+                }
+                mesh.prop.write(&mut device, 0, &props).unwrap();
+                let supplied = if user_window { user_windows } else { Windows::default() };
+                let windows = contact.rigid_filter_windows(&mut device, true, true, user_window,
+                    supplied, &props, &[], &faces).unwrap();
+                if dead { assert!(windows.face.is_some()); }
+                if user_window { assert_eq!(windows.face, user_windows.face); }
+                contact.refresh_leaves(&mut device, &data, refs, x0, x1,
+                    param.line_search_max_t, windows).unwrap();
+                let hit = contact.line_search(&mut device, &data, refs, &param, x0, x1, windows)
+                    .unwrap().time_of_impact();
+                if expect_hit { assert!(hit > 0.49 && hit < 0.5, "expected CCD hit, got {hit}"); }
+                else { assert_eq!(hit, 1.0, "excluded face stopped the point"); }
+            }
+        }
     }
 
     #[test]

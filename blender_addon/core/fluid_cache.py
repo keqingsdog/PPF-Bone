@@ -714,10 +714,11 @@ def build_preview_grid_slice(context, sim, axis_idx: int, slice_frac: float) -> 
         resolve_effective_cell_size,
     )
 
-    pts, _, _ = collect_sim_geometry_stats(context, sim)
-    eff_cell, reason, est_total, max_mb = resolve_effective_cell_size(context, sim)
+    geometry_stats = collect_sim_geometry_stats(context, sim)
+    pts, _, _ = geometry_stats
     if len(pts) == 0:
         return None
+    eff_cell, reason, est_total, max_mb = resolve_effective_cell_size(context, sim, geometry_stats=geometry_stats)
 
     lo = pts.min(axis=0)
     hi = pts.max(axis=0)

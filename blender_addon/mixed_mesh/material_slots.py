@@ -434,7 +434,7 @@ class PPFMIX_UL_material_slots(bpy.types.UIList):
 def _button(layout, enabled, operator, **kw):
     row = layout.row(align=True)
     row.enabled = bool(enabled)
-    return row.operator("ppf_mix." + operator, **kw)
+    return row.operator("s1_mix." + operator, **kw)
 
 
 def draw(layout, context, cfg, group):

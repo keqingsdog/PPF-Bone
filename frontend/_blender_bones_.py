@@ -280,8 +280,9 @@ def _install(fixed, document, param_data):
             fail("physics", "missing required setting")
         density = physics.pop("density_kg_per_m3")
         source_groups = [g for g in param_data["group"] if len(g) > 2 and uid in g[2]]
+        from ._bone_mass_authority_ import density_matches
         if (len(source_groups) != 1 or source_groups[0][0].get("model") != "pdrd"
-                or float(source_groups[0][0].get("density", 0)) != float(np.float32(density))):
+                or not density_matches(fixed, uid, source_groups[0][0].get("density", 0), density)):
             fail("density_kg_per_m3", "author settings differ from original PDRD group")
         physics["stiffness_N_per_m"] = physics.pop("anchor_stiffness_N_per_m")
         parent = row.get("parent_body_uuid")

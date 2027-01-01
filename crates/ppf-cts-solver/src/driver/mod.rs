@@ -314,6 +314,7 @@ mod escape_rigid_soft;
 mod escape_shell_geometry;
 mod escape_geometry;
 mod escape_pressure;
+mod escape_warm;
 #[cfg(feature = "cuda")]
 mod cuda_pinch;
 mod escape_witness;

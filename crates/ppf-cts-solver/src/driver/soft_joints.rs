@@ -202,6 +202,22 @@ pub(super) fn pure_rigid_cross_rows(owned:&crate::soft_joint::OwnedSoftScene)->b
             && r.v2.stiffness_nm_per_rad==0. && r.v2.damping_nms_per_rad==0. && r.control.enabled==0
             && r.control.stiffness_nm_per_rad==[0.;3] && r.control.damping_nms_per_rad==[0.;3])
 }
+
+fn rigid_warm_pmx_rows(records:&[FemJointGpu],map:&RigidMap,controlled:&[u32])->bool {
+    !records.is_empty() && controlled.is_empty() && map.n_bodies>0 && map.n_cloth==0
+        && records.iter().all(|r| {
+            r.enabled==1 && r.pmx.enabled==1
+                && r.a.kind==crate::soft_joint_gpu::FEM_PDRD && r.b.kind==crate::soft_joint_gpu::FEM_PDRD
+                && (r.a.id as usize)<map.n_bodies && (r.b.id as usize)<map.n_bodies && r.a.id!=r.b.id
+                && r.ball_stiffness==0.0 && r.v2.enabled==0 && r.v2.max_angle_rad==0.0
+                && r.v2.stiffness_nm_per_rad==0.0 && r.v2.damping_nms_per_rad==0.0
+                && r.control.enabled==0 && r.control.stiffness_nm_per_rad==[0.0;3]
+                && r.control.damping_nms_per_rad==[0.0;3]
+                && r.pmx.lower.iter().chain(&r.pmx.upper).chain(&r.pmx.springs)
+                    .chain(&r.pmx.limit_weight).chain(&r.pmx.frame_a).chain(&r.pmx.frame_b)
+                    .chain(&r.pmx.damping).chain(&r.pmx.soft_lock_weight).all(|x|x.is_finite())
+        })
+}
 fn rigid_cross_bindings_cover(count:usize,bindings:&[crate::restoring_curve_gpu::CurveBinding])->bool {
     let mut seen=vec![false;count];
     let mut histories=std::collections::HashSet::new();
@@ -217,6 +233,7 @@ fn rigid_cross_bindings_cover(count:usize,bindings:&[crate::restoring_curve_gpu:
 }
 #[derive(Default)]
 pub struct SoftJoints {
+    rigid_warm_pmx:bool,
     candidate_rejection:Option<MaterialFrameCandidateRejection>,
     prescribed:bool,
     rigid_cross_source:bool,
@@ -289,6 +306,12 @@ impl View {
 
 impl SoftJoints {
     pub fn active(&self)->bool {self.records.len()!=0}
+    pub(super) fn rigid_warm_compatible(&self)->bool {
+        self.rigid_warm_pmx && self.active() && !self.prescribed && !self.has_extensions()
+            && self.drives.is_empty() && self.keys.is_empty()
+            && self.material_spin_selected.is_none() && self.accepted_material_spin.is_none()
+            && self.trial_material_spin.is_none()
+    }
     pub(super) fn set_rigid_cross_source(&mut self,qualified:bool) {self.rigid_cross_source=qualified;}
     #[cfg(test)] pub(super) fn private_retry_cache(&self)->(bool,bool,Option<f32>) {(self.reference_ready,self.frozen_ready,self.private_last_freeze_dt)}
     pub(super) fn rigid_cross_retry_supported(&self,bindings:&[crate::restoring_curve_gpu::CurveBinding])->bool {
@@ -462,6 +485,7 @@ impl SoftJoints {
     /// Only main's strict material/topology binder may supply these records.
     /// Install clears scene and frozen-pose lifetime flags even on reused buffers.
     pub fn install<D:Device>(&mut self,device:&mut D,records:&[FemJointGpu],map:&RigidMap,controlled:&[u32])->Result<(),Fault> {
+        self.rigid_warm_pmx=false;
         self.rigid_cross_source=false;
         self.prescribed=!controlled.is_empty();
         self.reference_ready=false;self.frozen_ready=false;self.hessian_ready=false;self.index_ready=false;
@@ -494,6 +518,7 @@ impl SoftJoints {
         // read one of them. This is storage, never an unknown or a body mass.
         self.dummy.size(device,36,AllocLabel("soft_joints.unused_transport"))?;
         self.dummy.write(device,0,&[0.;36])?;
+        self.rigid_warm_pmx=rigid_warm_pmx_rows(records,map,controlled);
         Ok(())
     }
     pub fn has_extensions(&self)->bool {self.active()&&self.limits.len()!=0}
@@ -986,6 +1011,25 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rigid_warm_pmx_scope_excludes_mixed_controls_and_invalid_rows() {
+        let mut map=RigidMap::default();map.n_bodies=2;map.nrow=8;
+        let mut row: FemJointGpu=unsafe{std::mem::zeroed()};
+        row.enabled=1;row.pmx.enabled=1;row.a.kind=crate::soft_joint_gpu::FEM_PDRD;
+        row.b.kind=crate::soft_joint_gpu::FEM_PDRD;row.a.id=0;row.b.id=1;
+        assert!(rigid_warm_pmx_rows(&[row],&map,&[]));
+        assert!(!rigid_warm_pmx_rows(&[],&map,&[]));
+        assert!(!rigid_warm_pmx_rows(&[row],&map,&[0]));
+        let mut other=row;other.a.kind=crate::soft_joint_gpu::FEM_TET;
+        assert!(!rigid_warm_pmx_rows(&[other],&map,&[]));
+        other=row;other.pmx.enabled=0;assert!(!rigid_warm_pmx_rows(&[other],&map,&[]));
+        other=row;other.control.enabled=1;assert!(!rigid_warm_pmx_rows(&[other],&map,&[]));
+        other=row;other.v2.enabled=1;assert!(!rigid_warm_pmx_rows(&[other],&map,&[]));
+        other=row;other.b.id=0;assert!(!rigid_warm_pmx_rows(&[other],&map,&[]));
+        other=row;other.pmx.damping[0]=f32::NAN;assert!(!rigid_warm_pmx_rows(&[other],&map,&[]));
+        assert!(!rigid_warm_pmx_rows(&[row,other],&map,&[]));
+        map.n_cloth=1;assert!(!rigid_warm_pmx_rows(&[row],&map,&[]));
+    }
     #[test]
     fn rigid_cross_scope_rejects_fem_angular_and_incomplete_bindings() {
         let mut row:crate::soft_joint_gpu::FemJointGpu=unsafe{std::mem::zeroed()};

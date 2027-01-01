@@ -89,8 +89,68 @@ fn fixed(v: u32, props: &[VertexProp], driven: &[u32]) -> bool {
                 .is_some_and(|b| driven.contains(&b))
     }
 }
+fn mixed_pressure_enabled()->bool {
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(||std::env::var_os("PPF_ESCAPE_MIXED_PRESSURE").is_some_and(|v|v=="1"))
+}
+fn mixed_pressure_pair(a:&[u32],b:&[u32],owners:(Key,Key),props:&[VertexProp],driven:&[u32])->bool {
+    if a.is_empty() || b.is_empty() || owners.0.2 || owners.1.2
+        || owners.0.0==u32::MAX || owners.1.0==u32::MAX || owners.0.0==owners.1.0
+        || a.iter().chain(b).any(|&v|v&TAG!=0 || (v as usize)>=props.len()) {return false;}
+    if !a.iter().all(|&v|key(v,props)==owners.0) || !b.iter().all(|&v|key(v,props)==owners.1) {return false;}
+    let fixed_side=|side:&[u32]|side.iter().all(|&v|fixed(v,props,driven));
+    let free_side=|side:&[u32]|side.iter().all(|&v|{
+        let p=props[v as usize];p.fix_index==0 && p.pdrd_body_index==0 && p.mass.is_finite() && p.mass>0.0
+    });
+    let driven_side=|side:&[u32]|side.iter().all(|&v|props[v as usize].pdrd_body_index
+        .checked_sub(1).is_some_and(|id|driven.contains(&id)));
+    let (af,bf)=(fixed_side(a),fixed_side(b));
+    (af && driven_side(a) && free_side(b)) || (bf && driven_side(b) && free_side(a))
+        || (af && bf && (driven_side(a)||driven_side(b)))
+}
+const EARLY_DRIVER_MOTION_THRESHOLD:f64=1e-7;
+fn early_driver_confirmed(driven_anchor:bool,motion:f64,relative:f64)->bool {
+    driven_anchor && motion.is_finite() && relative.is_finite()
+        && motion>EARLY_DRIVER_MOTION_THRESHOLD && relative>EARLY_DRIVER_MOTION_THRESHOLD
+}
 fn norm2(v: P) -> f32 {
     v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+#[cfg(test)]
+mod mixed_pressure_tests {
+    use super::*;
+    #[test]
+    fn mixed_pressure_early_support_requires_moving_original_driver() {
+        assert!(early_driver_confirmed(true,1e-5,1e-5));
+        assert!(!early_driver_confirmed(false,1e-5,1e-5));
+        assert!(!early_driver_confirmed(true,0.0,1e-5));
+        assert!(!early_driver_confirmed(true,-1e-5,1e-5));
+        assert!(!early_driver_confirmed(true,f64::NAN,1e-5));
+        assert!(!early_driver_confirmed(true,1e-5,0.0));
+        assert!(!early_driver_confirmed(true,1e-5,-1e-5));
+        assert!(!early_driver_confirmed(true,1e-5,f64::NAN));
+        assert!(!early_driver_confirmed(true,1e-5,1e-7));
+    }
+    #[test]
+    fn mixed_pressure_pair_requires_proved_distinct_dynamic_owners() {
+        let mut props=[VertexProp::default();4];
+        for p in &mut props {p.mass=1.0;}
+        props[0].object_index=1;props[0].pdrd_body_index=1;
+        props[1].object_index=2;props[2].object_index=2;
+        props[3].object_index=3;props[3].fix_index=1;
+        let owners=((1,1,false),(2,0,false));
+        assert!(mixed_pressure_pair(&[0],&[1,2],owners,&props,&[0]));
+        assert!(!mixed_pressure_pair(&[0],&[1,2],owners,&props,&[]),"undriven rigid is not fixed");
+        assert!(!mixed_pressure_pair(&[0],&[1,3],owners,&props,&[0]),"mixed owner");
+        assert!(!mixed_pressure_pair(&[TAG],&[1],((u32::MAX,0,true),owners.1),&props,&[0]));
+        assert!(!mixed_pressure_pair(&[0],&[9],owners,&props,&[0]));
+        assert!(!mixed_pressure_pair(&[1],&[2],((2,0,false),(2,0,false)),&props,&[]));
+        assert!(mixed_pressure_pair(&[0],&[3],((1,1,false),(3,0,false)),&props,&[0]));
+        assert!(!mixed_pressure_pair(&[1],&[3],((2,0,false),(3,0,false)),&props,&[]));
+        props[0].pdrd_body_index=0;
+        assert!(!mixed_pressure_pair(&[0],&[1],((1,0,false),(2,0,false)),&props,&[]));
+    }
 }
 fn dot(a: V, b: V) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -139,6 +199,7 @@ struct Hit {
     score: f32,
     count: u32,
     curve: bool,
+    early_mixed: bool,
 }
 
 /// Prefer allowing an animated, closing surface to enter the squeezed
@@ -169,7 +230,7 @@ fn opposing_driver(
         std::array::from_fn(|i| a[i] - b[i])
     };
     let original_motion = dot(displacement(&hit.a), n);
-    if original_motion > 1.0e-7 {
+    if original_motion > EARLY_DRIVER_MOTION_THRESHOLD {
         return None;
     }
     let mut choice = None;
@@ -314,6 +375,7 @@ pub(super) struct Local {
     scope: Option<Scope>,
     history: Option<Hit>,
     pressure_streaks: streaks::Tracker,
+    mixed_pressure: streaks::MixedPressure,
     pub curve_witness: Option<PrimitiveWitness>,
     curve_history: Option<(f64, Hit)>,
     pending: Option<Hit>,
@@ -356,11 +418,35 @@ impl Local {
     pub fn begin(&mut self) {
         self.history = None;
         self.pressure_streaks = streaks::Tracker::default();
+        self.mixed_pressure = streaks::MixedPressure::default();
         self.pending = None;
         self.curve_witness = None;
     }
     pub fn pending(&self) -> bool {
         self.pending.is_some()
+    }
+    pub(super) fn early_pending_needs_check(&self)->bool {
+        self.pending.as_ref().is_some_and(|h|h.early_mixed)
+    }
+    /// Reject the early vote before B0 if its fixed side is not a proven
+    /// moving driver, or a different opposing driver would replace it.
+    pub(super) fn confirm_early_pending(&mut self,data:&DataSet,x:&[f32],prev:&[f32],
+        props:&[VertexProp],driven:&[u32])->bool {
+        let Some(h)=self.pending.as_ref() else {return false;};
+        if !h.early_mixed {return true;}
+        let anchor_driven=h.a.iter().all(|&v|v&TAG==0 && props[v as usize].pdrd_body_index
+            .checked_sub(1).is_some_and(|body|driven.contains(&body)));
+        let normal=geom::capture_direction(&pts(data,x,&h.a),&pts(data,x,&h.b),0.0);
+        let current=mean_pos(data,x,&h.a);let previous=mean_pos(data,prev,&h.a);
+        let a_delta:[f64;3]=std::array::from_fn(|i|current[i]-previous[i]);
+        let current_b=mean_pos(data,x,&h.b);let previous_b=mean_pos(data,prev,&h.b);
+        let b_delta:[f64;3]=std::array::from_fn(|i|current_b[i]-previous_b[i]);
+        let relative_delta:[f64;3]=std::array::from_fn(|i|a_delta[i]-b_delta[i]);
+        let motion=normal.map(|n|dot(a_delta,n)).unwrap_or(f64::NAN);
+        let relative=normal.map(|n|dot(relative_delta,n)).unwrap_or(f64::NAN);
+        let confirmed=early_driver_confirmed(anchor_driven,motion,relative);
+        ::log::info!("PPF_LOCAL_MIXED_EARLY motion={motion:.9e} relative={relative:.9e} confirmed={confirmed}");
+        if confirmed {true} else {self.pending=None;false}
     }
     pub fn count(&self) -> usize {
         self.zones.len()
@@ -381,14 +467,18 @@ impl Local {
     }
     // Wait for a repeated, severe CCD loss of progress. An expensive linear
     // solve, an isolated impact, or hitting an iteration cap is insufficient.
-    pub fn capture_extra(&self, step: u32, progress: f64, finish_priority: bool) -> bool {
-        streaks::capture_extra(&self.pressure_streaks, self.enabled, self.pending.is_some(),
-            step, progress, finish_priority)
+    pub fn capture_extra(&self, step: u32, progress: f64, finish_priority: bool, has_driven: bool) -> bool {
+        (streaks::mixed_capture(self.enabled,self.pending.is_some(),self.scope.is_some(),finish_priority,step,progress)
+            && has_driven && self.mixed_pressure.permits_step(step) && mixed_pressure_enabled())
+            || streaks::capture_extra(&self.pressure_streaks, self.enabled, self.pending.is_some(),
+                step, progress, finish_priority)
     }
     pub fn sample(&self, step: u32, cap: u32, progress: f64, toi: f32,
-        source: Source, finish_priority: bool) -> bool {
-        streaks::sample(&self.pressure_streaks, self.enabled, self.pending.is_some(),
-            step, cap, progress, toi, source, finish_priority)
+        source: Source, finish_priority: bool, has_driven: bool) -> bool {
+        (streaks::mixed_sample(self.enabled,self.pending.is_some(),self.scope.is_some(),finish_priority,step,progress,toi,source)
+            && has_driven && self.mixed_pressure.permits_step(step) && mixed_pressure_enabled())
+            || streaks::sample(&self.pressure_streaks, self.enabled, self.pending.is_some(),
+                step, cap, progress, toi, source, finish_priority)
     }
     pub fn observe(
         &mut self,
@@ -474,7 +564,16 @@ impl Local {
             score: da.sqrt() + db.sqrt(),
             count: 1,
             curve: curve.is_some(),
+            early_mixed: false,
         };
+        if curve.is_none() && step<32 && mixed_pressure_enabled() {
+            let eligible=self.enabled && finish_priority && self.scope.is_none() && self.pending.is_none()
+                && mixed_pressure_pair(&h.a,&h.b,h.owners,props,driven);
+            let count=self.mixed_pressure.observe(eligible,source.unwrap_or(Source::Rigidify),h.owners,
+                &h.a,&h.b,step,progress,h.toi);
+            if count>=3 {h.count=count;h.early_mixed=true;self.pending=Some(h);return true;}
+            return false;
+        }
         if let Some(start) = curve {
             if let Some((t, p)) = self.curve_history.take() {
                 if start == t && h.owners == p.owners && step == p.step + 1 {
@@ -819,6 +918,7 @@ impl Local {
             return Ok(None);
         };
         let original = hit.a.clone();
+        if !hit.early_mixed {
         if let Some(other) = opposing_driver(data, x, prev, props, driven, &hit, self.scope.as_ref(), self.allow_self) {
             // A moving, already contacting obstacle on the opposite side of
             // the same material point takes priority over a stationary wall.
@@ -826,6 +926,7 @@ impl Local {
                 return Ok(None);
             }
             hit = other;
+        }
         }
         let (ra, rb) = if let Some(q) = &self.scope {
             let Some((a, b)) = q.regions(&hit.a, &hit.b) else {

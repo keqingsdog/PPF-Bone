@@ -106,6 +106,8 @@ class SlicedBoneStage:
         self.next = 0
         self.seeded = None
         self.rest_cache = {}
+        from .sampling_scope import IsolationBudget
+        self.isolation_budget = IsolationBudget()
         self.plan = self.proof = self.document = None
         self.prepared = self.closed = self.invalid = self.internal = self.used = False
         bpy.app.handlers.depsgraph_update_post.append(_invalidate)
@@ -119,7 +121,7 @@ class SlicedBoneStage:
         self.internal = True
         try:
             with suspend_playback(), captured_bone_motion.evaluating(captured_bone_motion._captured):
-                with sampling_fast_scope(context, isolate_display=True):
+                with sampling_fast_scope(context, isolate_display=True, isolation_budget=self.isolation_budget):
                     yield
                 context.view_layer.update()
         finally:

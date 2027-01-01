@@ -16,6 +16,7 @@ from ...core.fluid_cache import (
 from ...core.utils import get_category_name
 from ...models.fluid_sim import (
     BYTES_PER_CELL_ESTIMATE,
+    collect_sim_geometry_stats,
     emitter_cells_across,
     emitter_is_idle,
     get_groups_for_fluid_sim,
@@ -103,7 +104,7 @@ class FLUIDSIM_PT_FluidSimulator(Panel):
         col.operator("s1_scene.fluid_sim_remove", icon="REMOVE", text="")
 
         if not state.fluid_sims or not (0 <= state.fluid_sims_index < len(state.fluid_sims)):
-            layout.label(text="点击 + 添加流体模拟器，并在物理组材质参数中绑定", icon="INFO")
+            layout.label(text="点击 + 添加流体模拟器，并在动力学组中绑定", icon="INFO")
             return
 
         sim = state.fluid_sims[state.fluid_sims_index]
@@ -114,7 +115,7 @@ class FLUIDSIM_PT_FluidSimulator(Panel):
                 names += f" 等 {len(groups)} 个组"
             layout.label(text=f"影响物理组：{names}", icon="OUTLINER_COLLECTION")
         else:
-            layout.label(text="尚未绑定物理组（在物理组材质参数中选择）", icon="INFO")
+            layout.label(text="动力学组 → 材质参数 → 流体模拟器", icon="INFO")
 
         # --- Grid Box ---
         grid_box = layout.box()
@@ -128,11 +129,16 @@ class FLUIDSIM_PT_FluidSimulator(Panel):
             grid_box.prop(sim, "object_share")
         grid_box.prop(sim, "max_cells")
 
-        eff_cell, reason, est_cells, max_mb = resolve_effective_cell_size(context, sim)
+        geometry_stats = collect_sim_geometry_stats(context, sim)
+        eff_cell, reason, est_cells, max_mb = resolve_effective_cell_size(context, sim, geometry_stats=geometry_stats)
+        has_geometry = len(geometry_stats[0]) > 0
         if sim.cell_from == "SMALLEST_TRIANGLE":
             grid_box.label(text=f"推导单元尺寸：{eff_cell:.4f} m（{reason}）", icon="INFO")
-        grid_box.label(text=f"最大显存上限估算：~{max_mb:.0f} MB（初始约 {est_cells:,} 单元）")
-        if est_cells > int(sim.max_cells):
+        if has_geometry:
+            grid_box.label(text=f"最大显存上限估算：~{max_mb:.0f} MB（初始约 {est_cells:,} 单元）")
+        else:
+            grid_box.label(text="暂无网格，请绑定物体或添加风嘴", icon="INFO")
+        if has_geometry and est_cells > int(sim.max_cells):
             warn_row = grid_box.row()
             warn_row.alert = True
             warn_row.label(text="初始表面细单元超过最大单元数，求解时将被迫粗化", icon="ERROR")

@@ -436,6 +436,12 @@ def iterate_object_groups(scene):
         yield group
 
 
+def iterate_object_groups_unordered(scene):
+    """Visit groups without allocation when their relative order is immaterial."""
+    yield from iterate_user_object_groups(scene)
+    yield from get_addon_data(scene).bone_material_groups
+
+
 def is_bone_material_group(scene, group_uuid):
     return any(group.uuid == group_uuid for group in get_addon_data(scene).bone_material_groups)
 
@@ -573,10 +579,15 @@ def has_simulatable_dynamics(scene) -> bool:
 
 def get_group_by_uuid(scene, group_uuid: str):
     """Get a group by its UUID."""
-    for group in iterate_object_groups(scene):
+    found = None
+    for group in iterate_object_groups_unordered(scene):
         if group.uuid == group_uuid:
-            return group
-    return None
+            if found is not None:
+                # Ambiguous IDs retain the historical canonical slot order.
+                return next(group for group in iterate_object_groups(scene)
+                            if group.uuid == group_uuid)
+            found = group
+    return found
 
 
 def get_active_group_by_uuid(scene, group_uuid: str):

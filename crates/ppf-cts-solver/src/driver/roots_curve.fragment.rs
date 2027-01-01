@@ -5,8 +5,11 @@ struct CurveStaging {
     vertex_prop:Buffer<crate::data::VertexProp>,face_prop:Buffer<crate::data::FaceProp>,edge_prop:Buffer<crate::data::EdgeProp>,
     vertex_param:Buffer<crate::data::VertexParam>,face_param:Buffer<crate::data::FaceParam>,edge_param:Buffer<crate::data::EdgeParam>,
     margin:Buffer<f32>,refused:ppf_cts_compute::ReadbackBuffer<u32>,
-    bodies:Buffer<RootTargetGpu>,midpoint:Buffer<f32>,
+    bodies:Buffer<RootTargetGpu>,midpoint:Buffer<f32>,quarter:Buffer<f32>,
     reject_probe: Option<Box<super::contact::Contact>>,
+    endpoint_probe: Option<Box<super::contact::Contact>>,
+    endpoint_probe_started: bool, endpoint_probe_ready: bool,
+    endpoint_target: ppf_cts_compute::ReadbackBuffer<f32>,
 }
 impl Roots {
     pub fn rotating(&self)->bool {self.transaction.as_ref().is_some_and(RootState::rotating)}
@@ -117,7 +120,7 @@ pub unsafe fn control_boundary<D:Device>(device:&mut D,data:&crate::data::DataSe
 /// solve a smaller freshly sampled physical step. Nothing is committed here.
 pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,state:&mut super::state::SolverState,
     attempt:Option<&Attempt>,animation:Option<&super::object_motion::Certified>,
-    mesh:super::contact::MeshRefs,windows:super::contact::Windows,param:*const crate::data::ParamSet)->super::scene::FatalResult<bool> {
+    mesh:super::contact::MeshRefs,windows:super::contact::Windows,has_user_windows:bool,param:*const crate::data::ParamSet)->super::scene::FatalResult<bool> {
     use crate::joint_root_motion_curve::point_envelope;
     let mut moving=false;
     if let Some(attempt)=attempt {
@@ -181,8 +184,40 @@ pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
     }
     let x0=state.positions.handle();
     let x1=state.eval_x.handle();
+    let previous_witness=(state.escape.candidate,state.escape.local.curve_witness);
     if sweep_curve_chords(device,data,state,mesh,windows,param,&margin,&owner,&anchored,&bodies,&[(x0,x1)])? {
         return Ok(true);
+    }
+    // Refine only a refused automatic rigid/root sweep. The physical
+    // endpoints, all other commit checks and accepted clock stay unchanged.
+    let root_refine_eligible = moving && animation.is_none()
+        && state.escape.automatic_rigid_retry()
+        && state.rigid.n_cloth==0 && data.constraint.mesh.vertex.size==0
+        && data.pdrd_vert_list.size as usize==state.sizes.vertices
+        && state.sizes.rods==0 && state.sizes.tets==0 && state.sizes.stitches==0 && state.sizes.grains==0
+        && !state.object_motion.active()
+        && !has_user_windows
+        && attempt.is_some_and(|a|!a.body_indices.is_empty());
+    if root_refine_eligible && root_curve_refinement_enabled() {
+        let full_witness=(state.escape.candidate,state.escape.local.curve_witness);
+        let started=root_curve_refinement_trace().then(std::time::Instant::now);
+        let refined=refine_root_curve_chords(device,data,state,attempt.unwrap(),
+            mesh,windows,param,&margin,&owner,&anchored,&bodies,x0,x1);
+        root_curve_refine_restore_witness(state,previous_witness,full_witness,&refined);
+        match refined {
+            Ok(true) => {
+                // A conservative full-chord witness is not a proved collision.
+                if let Some(t)=started { eprintln!("PPF_ROOT_CURVE_REFINE result=clear elapsed_ms={:.3}",t.elapsed().as_secs_f64()*1000.0); }
+                return Ok(true);
+            }
+            Ok(false) => {
+                // Half-chord evidence cannot replace the original query's
+                // witness for the subsequent collision-release decision.
+                if let Some(t)=started { eprintln!("PPF_ROOT_CURVE_REFINE result=retry elapsed_ms={:.3}",t.elapsed().as_secs_f64()*1000.0); }
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
     }
     static REFINE_OBJECT_CURVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*REFINE_OBJECT_CURVE.get_or_init(|| std::env::var_os("PPF_OBJECT_MOTION_CURVE_REFINEMENT").is_some_and(|v|v=="1")) {
@@ -210,6 +245,261 @@ pub unsafe fn curve_gate<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
     super::log::mark("advance","object_curve_subdivision",began.elapsed());
     if clear { super::log::message!("PDRD_OBJECT_ANIMATION_CURVE_REFINED start={:.17e}",(*param).time); }
     Ok(clear)
+}
+
+type RootCurveWitnesses=(Option<super::escape::Report>,Option<super::escape_witness::PrimitiveWitness>);
+
+fn root_curve_refine_restore_witness<E>(state:&mut super::state::SolverState,
+    previous:RootCurveWitnesses,full:RootCurveWitnesses,result:&Result<bool,E>) {
+    let witnesses=if matches!(result,Ok(true)){previous}else{full};
+    state.escape.candidate=witnesses.0;
+    state.escape.local.curve_witness=witnesses.1;
+}
+
+fn root_curve_refinement_requested(value:Option<&std::ffi::OsStr>)->bool {
+    value==Some(std::ffi::OsStr::new("1"))
+}
+
+fn root_curve_refinement_enabled() -> bool {
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| root_curve_refinement_requested(std::env::var_os("PPF_ESCAPE_RIGID_CURVE_REFINE").as_deref()))
+}
+
+fn root_curve_refinement_trace() -> bool {
+    static TRACE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_CURVE_TRACE").is_some_and(|v|v=="1"))
+}
+
+fn root_curve_quarters_enabled() -> bool {
+    static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PPF_ESCAPE_RIGID_CURVE_QUARTERS").is_some_and(|v|v=="1"))
+}
+
+/// Store a common-clock point for a linearly swept, non-root vertex.
+/// The radius covers the stored f32 error and f64 arithmetic, including
+/// uncertainty in the actual representable midpoint clock.
+fn root_curve_refine_linear_midpoint(start:[f32;3],end:[f32;3],t0:f64,tm:f64,t1:f64)->Option<([f32;3],f64)> {
+    if !(t0.is_finite() && tm.is_finite() && t1.is_finite() && t0<tm && tm<t1) {return None;}
+    let duration=t1-t0;
+    let alpha=(tm-t0)/duration;
+    if !alpha.is_finite() || !(0.0..1.0).contains(&alpha) {return None;}
+    let alpha_error=16.0*f64::EPSILON*(t0.abs()+tm.abs()+t1.abs()+1.0)/duration;
+    if !alpha_error.is_finite() || alpha_error>=0.01 {return None;}
+    let mut stored=[0.0_f32;3];
+    let mut bound=[0.0_f64;3];
+    for i in 0..3 {
+        let a=f64::from(start[i]);let b=f64::from(end[i]);
+        if !a.is_finite() || !b.is_finite() {return None;}
+        let value=a+alpha*(b-a);
+        stored[i]=value as f32;
+        if !stored[i].is_finite() {return None;}
+        bound[i]=(value-f64::from(stored[i])).abs()+(b-a).abs()*alpha_error
+            +16.0*f64::EPSILON*(a.abs()+b.abs()+1.0);
+    }
+    let error=bound[0].hypot(bound[1]).hypot(bound[2]);
+    error.is_finite().then_some((stored,error))
+}
+
+struct RootCurveRefinement {midpoint:Vec<f32>,first:Vec<f64>,second:Vec<f64>}
+
+/// The native attempt ends at the earliest key/control boundary for the
+/// entire batch. Each author curve is therefore one translation/slerp segment.
+fn root_curve_refine_geometry(tx:&RootState,attempt:&Attempt,spans:&[(u32,u32)],
+    list:&[u32],rest:&[crate::data::Vec3f],start:&[f32],end:&[f32],whole:&[f64])
+    ->Option<RootCurveRefinement> {
+    use crate::joint_root_motion_curve::point_envelope;
+    use crate::joint_root_motion_wire::rotate_world;
+    if start.len()!=end.len() || start.len()%3!=0 || whole.len()!=start.len()/3 {return None;}
+    let t0=attempt.start_s;let t1=attempt.end_s;
+    let tm=t0+(t1-t0)*0.5;
+    let mut midpoint=Vec::with_capacity(start.len());
+    let mut first=Vec::with_capacity(whole.len());
+    for (a,b) in start.chunks_exact(3).zip(end.chunks_exact(3)) {
+        let (p,error)=root_curve_refine_linear_midpoint([a[0],a[1],a[2]],[b[0],b[1],b[2]],t0,tm,t1)?;
+        midpoint.extend_from_slice(&p);
+        first.push(error);
+    }
+    let mut second=first.clone();
+    let mut assigned=vec![false;whole.len()];
+    let mut tightened=false;
+    for &body in &attempt.body_indices {
+        let &(offset,count)=spans.get(body as usize)?;
+        let lo=offset as usize;let hi=lo.checked_add(count as usize)?;
+        if hi>list.len() || hi>rest.len() {return None;}
+        let (p0,d0)=tx.curve_frame(body,t0).ok()?;
+        let (pm,dm)=tx.curve_frame(body,tm).ok()?;
+        let (p1,d1)=tx.curve_frame(body,t1).ok()?;
+        if d0.center_world_m!=dm.center_world_m || d0.center_world_m!=d1.center_world_m
+            || d0.rotation_world_wxyz!=dm.rotation_world_wxyz || d0.rotation_world_wxyz!=d1.rotation_world_wxyz {return None;}
+        for i in lo..hi {
+            let v=list[i] as usize;
+            if v>=whole.len() || assigned[v] {return None;}
+            assigned[v]=true;
+            let y=std::array::from_fn(|k|f64::from(rest[i][k]));
+            let qy=rotate_world(d0.rotation_world_wxyz,y);
+            let local=std::array::from_fn(|k|d0.center_world_m[k]+qy[k]);
+            let qmid=rotate_world(pm.rotation_world_wxyz,local);
+            for k in 0..3 {midpoint[3*v+k]=(pm.center_world_m[k]+qmid[k]) as f32;}
+            if midpoint[3*v..3*v+3].iter().any(|x|!x.is_finite()){return None;}
+            let x0=std::array::from_fn(|k|f64::from(start[3*v+k]));
+            let xm=std::array::from_fn(|k|f64::from(midpoint[3*v+k]));
+            let x1=std::array::from_fn(|k|f64::from(end[3*v+k]));
+            first[v]=point_envelope(p0,pm,local,x0,xm).ok()?;
+            second[v]=point_envelope(pm,p1,local,xm,x1).ok()?;
+            tightened |= first[v].max(second[v])<whole[v];
+        }
+    }
+    tightened.then_some(RootCurveRefinement{midpoint,first,second})
+}
+
+/// Construct two child chords for one rejected half of the original
+/// candidate. Every interior free point is recomputed from the original
+/// full-step endpoints at its own absolute time, never from rounded parents.
+fn root_curve_quarter_geometry(tx:&RootState,attempt:&Attempt,spans:&[(u32,u32)],
+    list:&[u32],rest:&[crate::data::Vec3f],start:&[f32],end:&[f32],
+    split:&RootCurveRefinement,half:usize)->Option<RootCurveRefinement> {
+    use crate::joint_root_motion_curve::point_envelope;
+    use crate::joint_root_motion_wire::rotate_world;
+    if half>1 || start.len()!=end.len() || start.len()%3!=0 || split.midpoint.len()!=start.len()
+        || split.first.len()!=start.len()/3 || split.second.len()!=start.len()/3 {return None;}
+    let t0=attempt.start_s;let t1=attempt.end_s;
+    let tm=t0+(t1-t0)*0.5;
+    let (ta,tb)=if half==0 {(t0,tm)}else{(tm,t1)};
+    let tq=ta+(tb-ta)*0.5;
+    if !(t0<=ta && t0<tm && tm<t1 && ta<tq && tq<tb && tb<=t1) {return None;}
+    let (xa,xb,parent)=if half==0 {(start,&split.midpoint[..],&split.first[..])}
+        else {(&split.midpoint[..],end,&split.second[..])};
+    let mut midpoint=Vec::with_capacity(start.len());
+    let mut first=Vec::with_capacity(parent.len());let mut second=Vec::with_capacity(parent.len());
+    for (a,b) in start.chunks_exact(3).zip(end.chunks_exact(3)) {
+        let aa=[a[0],a[1],a[2]];let bb=[b[0],b[1],b[2]];
+        let (q,qerror)=root_curve_refine_linear_midpoint(aa,bb,t0,tq,t1)?;
+        let (_,merror)=root_curve_refine_linear_midpoint(aa,bb,t0,tm,t1)?;
+        // Root points are replaced below. For free points, this exact stored
+        // parent midpoint must match the value used by the rejected sweep.
+        midpoint.extend_from_slice(&q);
+        first.push(if half==0 {qerror}else{qerror.max(merror)});
+        second.push(if half==0 {qerror.max(merror)}else{qerror});
+    }
+    let mut assigned=vec![false;parent.len()];let mut tightened=false;
+    for &body in &attempt.body_indices {
+        let &(offset,count)=spans.get(body as usize)?;
+        let lo=offset as usize;let hi=lo.checked_add(count as usize)?;
+        if hi>list.len() || hi>rest.len() {return None;}
+        let (pa,da)=tx.curve_frame(body,ta).ok()?;
+        let (pq,dq)=tx.curve_frame(body,tq).ok()?;
+        let (pb,db)=tx.curve_frame(body,tb).ok()?;
+        if da.center_world_m!=dq.center_world_m || da.center_world_m!=db.center_world_m
+            || da.rotation_world_wxyz!=dq.rotation_world_wxyz || da.rotation_world_wxyz!=db.rotation_world_wxyz {return None;}
+        for i in lo..hi {
+            let v=list[i] as usize;if v>=parent.len() || assigned[v] {return None;}
+            assigned[v]=true;
+            let y=std::array::from_fn(|k|f64::from(rest[i][k]));
+            let dy=rotate_world(da.rotation_world_wxyz,y);
+            let local=std::array::from_fn(|k|da.center_world_m[k]+dy[k]);
+            let qy=rotate_world(pq.rotation_world_wxyz,local);
+            for k in 0..3 {midpoint[3*v+k]=(pq.center_world_m[k]+qy[k]) as f32;}
+            if midpoint[3*v..3*v+3].iter().any(|x|!x.is_finite()){return None;}
+            let x_a=std::array::from_fn(|k|f64::from(xa[3*v+k]));
+            let x_q=std::array::from_fn(|k|f64::from(midpoint[3*v+k]));
+            let x_b=std::array::from_fn(|k|f64::from(xb[3*v+k]));
+            first[v]=point_envelope(pa,pq,local,x_a,x_q).ok()?;
+            second[v]=point_envelope(pq,pb,local,x_q,x_b).ok()?;
+            tightened |= first[v].max(second[v])<parent[v];
+        }
+    }
+    // All free parent endpoints must be precisely the same stored values used
+    // by the prior half sweep. Otherwise no rounding certificate is reused.
+    for v in 0..parent.len() {
+        if !assigned[v] {
+            let a=std::array::from_fn(|k|start[3*v+k]);
+            let b=std::array::from_fn(|k|end[3*v+k]);
+            let (m,_)=root_curve_refine_linear_midpoint(a,b,t0,tm,t1)?;
+            if (0..3).any(|k|m[k].to_bits()!=split.midpoint[3*v+k].to_bits()) {return None;}
+        }
+    }
+    tightened.then_some(RootCurveRefinement{midpoint,first,second})
+}
+
+/// Inspect only a witness produced by the immediately preceding half query.
+/// Ambiguous/native-unavailable, protected and already released pairs do not
+/// qualify for extra work. A free/free witness is reported separately.
+fn root_curve_quarter_classify(report:Option<super::escape::Report>,roots:&[u32],allowed:bool)->&'static str {
+    let Some(report)=report else {return "unknown"};
+    if report.source!="curve_native" || !report.toi.is_finite() || !(0.0..1.0).contains(&report.toi) {return "unknown";}
+    let (a,b)=report.pair;
+    if a==b {return "unknown";}
+    if !roots.contains(&a) && !roots.contains(&b) {return "free";}
+    if !allowed {return "unknown";}
+    "root"
+}
+
+fn root_curve_quarter_kind(state:&super::state::SolverState,attempt:&Attempt)->&'static str {
+    let report=state.escape.candidate;
+    let allowed=report.is_some_and(|r|state.escape.batch_pair_allowed(r.pair));
+    root_curve_quarter_classify(report,&attempt.body_indices,allowed)
+}
+
+unsafe fn refine_root_curve_chords<D:Device>(device:&mut D,data:&crate::data::DataSet,
+    state:&mut super::state::SolverState,attempt:&Attempt,mesh:super::contact::MeshRefs,
+    windows:super::contact::Windows,param:*const crate::data::ParamSet,whole:&[f64],
+    owner:&[Option<u32>],anchored:&[bool],bodies:&[RootTargetGpu],x0:Handle,x1:Handle)
+    ->super::scene::FatalResult<bool> {
+    // A line-search handle invalidates its ReadbackBuffer host mirror.
+    state.positions.download(device)?;state.eval_x.download(device)?;
+    let Some(tx)=state.roots.transaction.as_ref() else {return Ok(false)};
+    let Some(split)=root_curve_refine_geometry(tx,attempt,&state.roots.spans,
+        super::scene::slice(&data.pdrd_vert_list),super::scene::slice(&data.pdrd_rest_centered),
+        state.positions.host(),state.eval_x.host(),whole) else {return Ok(false)};
+    let staging=&mut state.roots.curve.midpoint;
+    staging.size(device,split.midpoint.len(),AllocLabel("roots.curve.midpoint"))?;
+    staging.write(device,0,&split.midpoint)?;
+    let xm=staging.handle();
+    let quarters=root_curve_quarters_enabled();
+    for (half,(left,right,margin)) in [(x0,xm,&split.first[..]),(xm,x1,&split.second[..])].into_iter().enumerate() {
+        if quarters {
+            // The initial full-query witness is held by the caller. A fresh
+            // half-specific witness alone can authorize additional work.
+            state.escape.candidate=None;
+            state.escape.local.curve_witness=None;
+        }
+        if sweep_curve_chords(device,data,state,mesh,windows,param,margin,owner,anchored,bodies,&[(left,right)])? {continue;}
+        if !quarters {return Ok(false)}
+        let kind=root_curve_quarter_kind(state,attempt);
+        let mut queries=0u32;let mut rescued=false;
+        if kind=="root" {
+            // The full-step endpoint buffers are unchanged; redownload their
+            // host mirrors after the preceding sweep invalidated them.
+            state.positions.download(device)?;state.eval_x.download(device)?;
+            let candidate=state.roots.transaction.as_ref().and_then(|tx|
+                root_curve_quarter_geometry(tx,attempt,&state.roots.spans,
+                    super::scene::slice(&data.pdrd_vert_list),super::scene::slice(&data.pdrd_rest_centered),
+                    state.positions.host(),state.eval_x.host(),&split,half));
+            if let Some(quarter)=candidate {
+                let staging=&mut state.roots.curve.quarter;
+                staging.size(device,quarter.midpoint.len(),AllocLabel("roots.curve.quarter"))?;
+                staging.write(device,0,&quarter.midpoint)?;
+                let xq=staging.handle();
+                state.escape.candidate=None;state.escape.local.curve_witness=None;
+                queries+=1;
+                let child_first=sweep_curve_chords(device,data,state,mesh,windows,param,&quarter.first,
+                    owner,anchored,bodies,&[(left,xq)])?;
+                if child_first {
+                    state.escape.candidate=None;state.escape.local.curve_witness=None;
+                    queries+=1;
+                    rescued=sweep_curve_chords(device,data,state,mesh,windows,param,&quarter.second,
+                        owner,anchored,bodies,&[(xq,right)])?;
+                }
+            }
+        }
+        if root_curve_refinement_trace() {
+            eprintln!("PPF_ROOT_CURVE_QUARTERS half={} kind={} queries={} rescued={}",half,kind,queries,u8::from(rescued));
+        }
+        if !rescued {return Ok(false)}
+    }
+    // Query scratch now describes the final child. The next accepted step
+    // and each rollback retry refit before using the contact tree.
+    Ok(true)
 }
 
 // A material point of a mixed triangle/edge has fixed nonnegative
@@ -399,6 +689,123 @@ unsafe fn curve_straight_contact_probe<D: Device>(
     let contact = scratch.as_mut().unwrap();
     contact.refresh_leaves(device, data, mesh, x0, x1, 1.0, windows)?;
     contact.line_search(device, data, mesh, param, x0, x1, windows)
+}
+
+/// Classify an optional endpoint probe without weakening the final CCD gate.
+fn endpoint_probe_result(ceiling:f32,toi:f32,overlap:bool)->super::scene::FatalResult<bool> {
+    if !ceiling.is_finite() || ceiling<1.0 {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: invalid CCD ceiling").into());
+    }
+    if !toi.is_finite() || toi<0.0 || toi>ceiling {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: invalid swept time").into());
+    }
+    Ok(!overlap && toi>=1.0)
+}
+
+#[cfg(test)]
+#[test]
+fn rigid_boundary_endpoint_probe_classifies_raw_toi_and_overlap() {
+    assert!(!endpoint_probe_result(1.5,1.0,true).unwrap());
+    assert!(endpoint_probe_result(1.5,f32::NAN,false).is_err());
+    assert!(endpoint_probe_result(1.5,f32::INFINITY,false).is_err());
+    assert!(endpoint_probe_result(1.5,-0.1,false).is_err());
+    assert!(endpoint_probe_result(1.5,1.6,false).is_err());
+    assert!(endpoint_probe_result(0.9,0.5,false).is_err());
+    assert!(endpoint_probe_result(f32::NAN,0.5,false).is_err());
+    assert!(endpoint_probe_result(1.5,1.0,false).unwrap());
+    assert!(!endpoint_probe_result(1.5,0.9,false).unwrap());
+}
+
+/// Probe the straight full-scene chord in a private, scene-lifetime Contact.
+/// A clear result is only a selection hint: all normal B3 gates still run.
+/// The retained contact and target are allocated at most once per scene; a
+/// failed initialization is sticky and propagated, never retried as success.
+/// # Safety
+/// Mesh, windows, attempt and state must belong to the same live scene/device.
+pub(super) unsafe fn probe_controlled_endpoint_sweep<D:Device>(
+    device:&mut D, data:&crate::data::DataSet, state:&mut super::state::SolverState,
+    attempt:&Attempt, mesh:super::contact::MeshRefs, windows:super::contact::Windows,
+    param:&crate::data::ParamSet,
+)->super::scene::FatalResult<bool> {
+    if attempt.body_indices.is_empty() || attempt.body_indices.len()!=attempt.target.len()
+        || !attempt.start_s.is_finite() || !attempt.end_s.is_finite() || attempt.start_s>=attempt.end_s {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: invalid attempt").into());
+    }
+    let super::state::SolverState{eval_x,roots,..}=state;
+    let tx=roots.transaction.as_ref().ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: missing transaction"))?;
+    let active:std::collections::HashSet<_>=tx.active_indices().into_iter().collect();
+    let requested:std::collections::HashSet<_>=attempt.body_indices.iter().copied().collect();
+    let records:std::collections::HashSet<_>=roots.records.iter().filter(|r|r.enabled==1).map(|r|r.body).collect();
+    if requested.len()!=attempt.body_indices.len() || active!=requested || records!=requested
+        || roots.records.iter().filter(|r|r.enabled==1).count()!=requested.len() {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: incomplete controlled root coverage").into());
+    }
+    eval_x.download(device)?;
+    let mut target=eval_x.host().to_vec();
+    if target.len()%3!=0 || target.iter().any(|x|!x.is_finite()) {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: invalid origin").into());
+    }
+    let list=super::scene::slice(&data.pdrd_vert_list);
+    let rest=super::scene::slice(&data.pdrd_rest_centered);
+    let props=super::scene::slice(&data.prop.vertex);
+    if props.len()!=target.len()/3 {return Err(fault("ROOT_ENDPOINT_SWEEP: invalid vertex namespace").into());}
+    let mut seen=vec![false;props.len()];
+    let mut counts=vec![0_usize;roots.spans.len()];
+    for p in props {
+        if let Some(body)=p.pdrd_body_index.checked_sub(1) {
+            if let Some(count)=counts.get_mut(body as usize) {*count+=1;}
+        }
+    }
+    for (&body,&pose) in attempt.body_indices.iter().zip(&attempt.target) {
+        let &(start,count)=roots.spans.get(body as usize).ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: missing span"))?;
+        let end=start.checked_add(count).ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: span overflow"))? as usize;
+        let members=list.get(start as usize..end).ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: missing members"))?;
+        let rest=rest.get(start as usize..end).ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: missing rest geometry"))?;
+        let owner=body.checked_add(1).ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: body overflow"))?;
+        if count==0 || counts[body as usize]!=count as usize {return Err(fault("ROOT_ENDPOINT_SWEEP: incomplete members").into());}
+        if pose.center_world_m.iter().chain(pose.rotation_world_wxyz.iter()).any(|x|!x.is_finite()) {
+            return Err(fault("ROOT_ENDPOINT_SWEEP: nonfinite target").into());
+        }
+        let qnorm=pose.rotation_world_wxyz.iter().map(|v|v*v).sum::<f64>();
+        if !qnorm.is_finite() || (qnorm-1.0).abs()>1e-6 {return Err(fault("ROOT_ENDPOINT_SWEEP: invalid rotation").into());}
+        for (&v,y) in members.iter().zip(rest) {
+            let vi=v as usize;
+            let mark=seen.get_mut(vi).ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: member out of range"))?;
+            if *mark || props[vi].pdrd_body_index!=owner || y.iter().any(|v|!v.is_finite()) {
+                return Err(fault("ROOT_ENDPOINT_SWEEP: invalid member").into());
+            }
+            *mark=true;
+            let rotated=crate::joint_root_motion_wire::rotate_world(pose.rotation_world_wxyz,std::array::from_fn(|a|f64::from(y[a])));
+            for a in 0..3 {
+                let x=(pose.center_world_m[a]+rotated[a]) as f32;
+                if !x.is_finite() {return Err(fault("ROOT_ENDPOINT_SWEEP: invalid target component").into());}
+                target[3*vi+a]=x;
+            }
+        }
+    }
+    let scratch=&mut roots.curve;
+    if scratch.endpoint_probe_started && !scratch.endpoint_probe_ready {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: prior private contact initialization failed").into());
+    }
+    scratch.endpoint_target.size(device,target.len(),AllocLabel("roots.endpoint_probe.target"))?;
+    scratch.endpoint_target.seed(device,&target)?;
+    if !scratch.endpoint_probe_started {
+        scratch.endpoint_probe_started=true;
+        scratch.endpoint_probe=Some(Box::new(super::contact::Contact::allocate(device,data)?));
+    }
+    scratch.endpoint_probe_ready=false;
+    let contact=scratch.endpoint_probe.as_mut().ok_or_else(||fault("ROOT_ENDPOINT_SWEEP: private contact absent"))?;
+    let origin=eval_x.handle();
+    let endpoint=scratch.endpoint_target.handle();
+    contact.rebuild_trees(device,data,mesh,origin,windows)?;
+    scratch.endpoint_probe_ready=true;
+    let ceiling=param.line_search_max_t;
+    if !ceiling.is_finite() || ceiling<1.0 {
+        return Err(fault("ROOT_ENDPOINT_SWEEP: invalid CCD ceiling").into());
+    }
+    contact.refresh_leaves(device,data,mesh,origin,endpoint,ceiling,windows)?;
+    let filter=contact.line_search(device,data,mesh,param,origin,endpoint,windows)?;
+    endpoint_probe_result(ceiling,filter.time_of_impact(),filter.overlapping_start().is_some())
 }
 
 impl Roots {
@@ -990,4 +1397,262 @@ fn mixed_static_curve_envelope_needs_proven_owners_and_is_permutation_invariant(
     }
     vertices[2].pdrd_body_index=1;
     assert_eq!(mixed_curve_envelope(&[0,1,2],&pads,&[Some(1),None,Some(0)],&[true,true],&vertices),None);
+}
+
+#[cfg(test)]
+mod root_curve_refine_tests {
+    use super::*;
+    use crate::joint_root_motion_wire::{NormalizedKey,RootMotionMode,ValidatedRootMotion,rotate_world};
+
+    #[test]
+    fn root_curve_refine_switch_requires_exact_one() {
+        use std::ffi::OsStr;
+        assert!(!root_curve_refinement_requested(None));
+        for value in ["", "0", "01", "true", " 1", "1 "] {
+            assert!(!root_curve_refinement_requested(Some(OsStr::new(value))));
+        }
+        assert!(root_curve_refinement_requested(Some(OsStr::new("1"))));
+    }
+
+    fn pose(angle:f64,center:[f64;3])->RootPose {
+        RootPose{center_world_m:center,rotation_world_wxyz:[(angle*0.5).cos(),0.0,0.0,(angle*0.5).sin()]}
+    }
+    fn motion(body:u32,angle:f64,start:[f64;3],end:[f64;3])->ValidatedRootMotion {
+        ValidatedRootMotion{scene_uuid:"s".into(),body_uuid:format!("b{body}"),runtime_body_index:body,
+            mode:RootMotionMode::Kinematic,control_events:vec![],reference_transform:None,
+            keys:vec![NormalizedKey{time_s:0.0,pose:pose(0.0,start)},
+                      NormalizedKey{time_s:1.0,pose:pose(angle,end)}]}
+    }
+    fn point(tx:&RootState,body:u32,t:f64,local:[f64;3])->[f64;3] {
+        let (p,d)=tx.curve_frame(body,t).unwrap();
+        let v=rotate_world(d.rotation_world_wxyz,local);
+        let y=std::array::from_fn(|k|d.center_world_m[k]+v[k]);
+        let v=rotate_world(p.rotation_world_wxyz,y);
+        std::array::from_fn(|k|p.center_world_m[k]+v[k])
+    }
+    fn norm(v:[f64;3])->f64 {v[0].hypot(v[1]).hypot(v[2])}
+
+    #[test]
+    fn root_curve_refine_half_margins_cover_two_opposing_roots() {
+        let angle=8.0_f64.to_radians();
+        let mut tx=RootState::new(1,vec![motion(0,angle,[-2.0,0.0,0.0],[-1.0,0.0,0.0]),
+            motion(1,-angle,[2.0,0.0,0.0],[1.0,0.0,0.0])]).unwrap();
+        let attempt=tx.begin(0.0,1.0).unwrap();
+        let local=[[1.0,0.25,0.0],[-1.0,0.25,0.0]];
+        let rest=[crate::data::Vec3f::new(1.0,0.25,0.0),crate::data::Vec3f::new(-1.0,0.25,0.0)];
+        let mut start=Vec::new();let mut end=Vec::new();let mut whole=Vec::new();
+        for body in 0..2 {
+            let a=point(&tx,body,0.0,local[body as usize]);
+            let b=point(&tx,body,1.0,local[body as usize]);
+            let sa=a.map(|x|x as f32);let sb=b.map(|x|x as f32);
+            start.extend(sa);end.extend(sb);
+            whole.push(crate::joint_root_motion_curve::point_envelope(
+                tx.curve_frame(body,0.0).unwrap().0,tx.curve_frame(body,1.0).unwrap().0,
+                local[body as usize],sa.map(f64::from),sb.map(f64::from)).unwrap());
+        }
+        let split=root_curve_refine_geometry(&tx,&attempt,&[(0,1),(1,1)],&[0,1],&rest,&start,&end,&whole).unwrap();
+        for body in 0..2 {
+            let v=body as usize;assert!(split.first[v].max(split.second[v])<whole[v]);
+            for i in 0..=100 {
+                let t=i as f64/100.0;
+                let actual=point(&tx,body,t,local[v]);
+                let (a,b,u,margin)=if t<=0.5 {(&start,&split.midpoint,2.0*t,split.first[v])}
+                    else {(&split.midpoint,&end,2.0*t-1.0,split.second[v])};
+                let err=std::array::from_fn(|k|actual[k]-(f64::from(a[3*v+k])*(1.0-u)+f64::from(b[3*v+k])*u));
+                assert!(norm(err)<=margin+1.0e-14,"body={body} t={t} error={} margin={margin}",norm(err));
+            }
+        }
+        // Both chords share the true simultaneous root midpoint, including
+        // the central point at which two opposing paths may intersect.
+        for body in 0..2 {let v=body as usize;let actual=point(&tx,body,0.5,local[v]);
+            for k in 0..3 {assert_eq!(split.midpoint[3*v+k],actual[k] as f32);}}
+    }
+
+    #[test]
+    fn root_curve_refine_free_midpoint_covers_large_and_subnormal_coordinates() {
+        for (a,b) in [([1.0e20_f32,1.0e-38,4.0],[-1.0e20,2.0e-38,4.0001]),
+                       ([1.0e8_f32,-1.0e8,0.0],[1.0e8+8.0,-1.0e8+8.0,f32::from_bits(1)])] {
+            let t0=5.345678901234_f64;let t1=t0+0.000731415_f64;let tm=t0+(t1-t0)*0.5;
+            let (m,error)=root_curve_refine_linear_midpoint(a,b,t0,tm,t1).unwrap();
+            let alpha=(tm-t0)/(t1-t0);
+            let exact:[f64;3]=std::array::from_fn(|i|f64::from(a[i])+alpha*(f64::from(b[i])-f64::from(a[i])));
+            let delta=std::array::from_fn(|i|exact[i]-f64::from(m[i]));
+            assert!(norm(delta)<=error);
+        }
+        assert!(root_curve_refine_linear_midpoint([0.0;3],[1.0;3],1.0,1.0,2.0).is_none());
+        assert!(root_curve_refine_linear_midpoint([f32::NAN,0.0,0.0],[1.0;3],0.0,0.5,1.0).is_none());
+    }
+
+    #[test]
+    fn root_curve_refine_restores_the_correct_witness_for_clear_refusal_and_error() {
+        use crate::driver::escape::Report;
+        use crate::driver::escape_witness::PrimitiveWitness;
+        fn witness(n:u32)->RootCurveWitnesses {
+            (Some(Report{pair:(n,n+1),source:"curve_native",toi:n as f32}),
+             Some(PrimitiveWitness{a:[n,0,0],na:1,b:[n+1,0,0],nb:1,
+                 toi:n as f32,da:[0.0;3],db:[0.0;3]}))
+        }
+        let previous=witness(1);let full=witness(7);let half=witness(20);
+        let mut state=super::super::state::SolverState::default();
+        for result in [Ok(true),Ok(false),Err("fault")] {
+            state.escape.candidate=half.0;state.escape.local.curve_witness=half.1;
+            root_curve_refine_restore_witness(&mut state,previous,full,&result);
+            let expected=if matches!(result,Ok(true)){1}else{7};
+            assert_eq!(state.escape.candidate.unwrap().pair,(expected,expected+1));
+            assert_eq!(state.escape.local.curve_witness.unwrap().a[0],expected);
+        }
+    }
+
+    #[test]
+    fn root_curve_quarters_include_both_free_endpoint_rounding_errors() {
+        let angle=8.0_f64.to_radians();
+        let mut tx=RootState::new(1,vec![motion(0,angle,[0.0;3],[0.0;3])]).unwrap();
+        let attempt=tx.begin(0.0,1.0).unwrap();let local=[1.0,0.0,0.0];
+        let a=point(&tx,0,0.0,local).map(|x|x as f32);let b=point(&tx,0,1.0,local).map(|x|x as f32);
+        let start=[a[0],a[1],a[2],100_000_000.0,0.0,0.0];
+        let end=[b[0],b[1],b[2],100_000_008.0,0.0,0.0];
+        let w=crate::joint_root_motion_curve::point_envelope(
+            tx.curve_frame(0,0.0).unwrap().0,tx.curve_frame(0,1.0).unwrap().0,
+            local,a.map(f64::from),b.map(f64::from)).unwrap();
+        let rest=[crate::data::Vec3f::new(1.0,0.0,0.0)];
+        let split=root_curve_refine_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&[w,0.0]).unwrap();
+        let q0=root_curve_quarter_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&split,0).unwrap();
+        let q1=root_curve_quarter_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&split,1).unwrap();
+        let miderror=(100_000_004.0-f64::from(split.midpoint[3])).abs();
+        assert_eq!(miderror,4.0);
+        assert!(q0.second[1]>=miderror && q1.first[1]>=miderror);
+        for (lo,hi,left,right,margin) in [
+            (0.0,0.25,start[3],q0.midpoint[3],q0.first[1]),
+            (0.25,0.5,q0.midpoint[3],split.midpoint[3],q0.second[1]),
+            (0.5,0.75,split.midpoint[3],q1.midpoint[3],q1.first[1]),
+            (0.75,1.0,q1.midpoint[3],end[3],q1.second[1])] {
+            for i in 0..=10 {let u=f64::from(i)/10.0;let t=lo+(hi-lo)*u;
+                let actual=100_000_000.0+8.0*t;
+                let chord=f64::from(left)*(1.0-u)+f64::from(right)*u;
+                assert!((actual-chord).abs()<=margin+1.0e-7,"t={t} margin={margin}");
+            }
+        }
+        let mut corrupted=split;corrupted.midpoint[3]=100_000_008.0;
+        assert!(root_curve_quarter_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&corrupted,0).is_none());
+    }
+
+    #[test]
+    fn root_curve_quarters_require_a_fresh_allowed_native_root_witness() {
+        use crate::driver::escape::Report;
+        let native=|pair|Some(Report{pair,source:"curve_native",toi:0.25});
+        assert_eq!(root_curve_quarter_classify(None,&[1],true),"unknown");
+        assert_eq!(root_curve_quarter_classify(native((1,2)),&[1],true),"root");
+        assert_eq!(root_curve_quarter_classify(native((1,1)),&[1],true),"unknown");
+        assert_eq!(root_curve_quarter_classify(native((1,2)),&[1],false),"unknown");
+        assert_eq!(root_curve_quarter_classify(native((2,3)),&[1],true),"free");
+        assert_eq!(root_curve_quarter_classify(Some(Report{pair:(1,2),source:"curve_overlap",toi:0.25}),&[1],true),"unknown");
+        assert_eq!(root_curve_quarter_classify(Some(Report{pair:(1,2),source:"curve_native",toi:f32::NAN}),&[1],true),"unknown");
+    }
+
+    /// Exercise the production sweep and native CPU CCD, including the
+    /// actual material offsets and per-half root margins. The second point is
+    /// stationary. Both endpoints of the rotating point are well clear.
+    #[cfg(feature="cpu")]
+    fn native_two_point_arc(blocker_angle_fraction:f64,blocker_radius:f64)->(bool,bool,bool,[[bool;2];2]) {
+        use crate::cvec::CVec;
+        use crate::cvecvec::CVecVec;
+        use crate::data::{DataSet,VertexParam,VertexProp,Vec2u};
+        use crate::driver::contact::{Contact,Windows};
+        use crate::driver::launch::host_device;
+        use crate::driver::state::{SolverState,position_block};
+        use crate::driver::test_scene::position;
+
+        let angle=8.0_f64.to_radians();
+        let mut tx=RootState::new(1,vec![motion(0,angle,[0.0;3],[0.0;3])]).unwrap();
+        let attempt=tx.begin(0.0,1.0).unwrap();
+        let local=[1.0,0.0,0.0];
+        let p0=point(&tx,0,0.0,local);let p1=point(&tx,0,1.0,local);
+        let direction=angle*blocker_angle_fraction;
+        let obstacle=[(blocker_radius*direction.cos()) as f32,(blocker_radius*direction.sin()) as f32,0.0_f32];
+        let a=p0.map(|x|x as f32);let b=p1.map(|x|x as f32);
+        let start=[a[0],a[1],a[2],obstacle[0],obstacle[1],obstacle[2]];
+        let end=[b[0],b[1],b[2],obstacle[0],obstacle[1],obstacle[2]];
+        let w=crate::joint_root_motion_curve::point_envelope(
+            tx.curve_frame(0,0.0).unwrap().0,tx.curve_frame(0,1.0).unwrap().0,
+            local,a.map(f64::from),b.map(f64::from)).unwrap();
+        let rest=[crate::data::Vec3f::new(1.0,0.0,0.0)];
+        let split=root_curve_refine_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&[w,0.0]).unwrap();
+        let q0=root_curve_quarter_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&split,0).unwrap();
+        let q1=root_curve_quarter_geometry(&tx,&attempt,&[(0,1)],&[0],&rest,&start,&end,&split,1).unwrap();
+        let mut data:Box<DataSet>=Box::new(unsafe{std::mem::zeroed()});
+        let vertices=[position(start[0],start[1],start[2]),position(start[3],start[4],start[5])];
+        data.vertex.curr=CVec::from(&vertices[..]);data.vertex.prev=CVec::from(&vertices[..]);
+        let mut props=[VertexProp::default();2];for p in &mut props {p.mass=1.0;}
+        data.prop.vertex=CVec::from(&props[..]);
+        data.param_arrays.vertex=CVec::from(&[VertexParam{ghat:0.01,offset:0.00001,friction:0.0}][..]);
+        data.surface_vert_count=2;
+        let rows=vec![vec![0],vec![1]];let transpose:Vec<Vec<Vec2u>>=vec![Vec::new(),Vec::new()];
+        data.fixed_index_table=CVecVec::from(&rows[..]);data.transpose_table=CVecVec::from(&transpose[..]);
+        let mut param:crate::data::ParamSet=unsafe{std::mem::zeroed()};
+        param.line_search_max_t=1.0;param.friction_eps=1.0e-5;
+        let mut device=host_device();let mut state=SolverState::default();
+        unsafe {
+            state.allocate(&mut device,&data).unwrap();
+            let mesh=state.refs();let windows=Windows::default();
+            let x0=position_block(&mut device,&start,"test.root.x0");
+            let xm=position_block(&mut device,&split.midpoint,"test.root.xm");
+            let x1=position_block(&mut device,&end,"test.root.x1");
+            let xq0=position_block(&mut device,&q0.midpoint,"test.root.xq0");
+            let xq1=position_block(&mut device,&q1.midpoint,"test.root.xq1");
+            let mut contact=Contact::allocate(&mut device,&data).unwrap();
+            contact.rebuild_trees(&mut device,&data,mesh,x0.handle(),windows).unwrap();
+            state.contact=Some(contact);
+            let owner=[Some(0),None];
+            let full=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &[w,0.0],&owner,&[],&[],&[(x0.handle(),x1.handle())]).unwrap();
+            let first=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &split.first,&owner,&[],&[],&[(x0.handle(),xm.handle())]).unwrap();
+            let second=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &split.second,&owner,&[],&[],&[(xm.handle(),x1.handle())]).unwrap();
+            let q00=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &q0.first,&owner,&[],&[],&[(x0.handle(),xq0.handle())]).unwrap();
+            let q01=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &q0.second,&owner,&[],&[],&[(xq0.handle(),xm.handle())]).unwrap();
+            let q10=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &q1.first,&owner,&[],&[],&[(xm.handle(),xq1.handle())]).unwrap();
+            let q11=sweep_curve_chords(&mut device,&data,&mut state,mesh,windows,&param,
+                &q1.second,&owner,&[],&[],&[(xq1.handle(),x1.handle())]).unwrap();
+            (full,first,second,[[q00,q01],[q10,q11]])
+        }
+    }
+
+    #[cfg(feature="cpu")]
+    #[test]
+    fn root_curve_refine_native_ccd_blocks_real_arc_collision_on_each_half() {
+        let first=native_two_point_arc(0.25,1.0);
+        assert!(!first.0 && !first.1,"first half missed real arc collision: {first:?}");
+        let second=native_two_point_arc(0.75,1.0);
+        assert!(!second.0 && !second.2,"second half missed real arc collision: {second:?}");
+    }
+
+    #[cfg(feature="cpu")]
+    #[test]
+    fn root_curve_refine_native_ccd_clears_conservative_full_chord() {
+        let result=native_two_point_arc(0.5,0.998);
+        assert_eq!((result.0,result.1,result.2),(false,true,true),"expected full-envelope refusal and two certified halves");
+    }
+
+    #[cfg(feature="cpu")]
+    #[test]
+    fn root_curve_quarters_native_ccd_rejects_actual_collision_in_every_child() {
+        for (fraction,half,child) in [(0.125,0,0),(0.375,0,1),(0.625,1,0),(0.875,1,1)] {
+            let result=native_two_point_arc(fraction,1.0);
+            assert!(!result.3[half][child],"missed t={fraction} half={half} child={child}: {result:?}");
+        }
+    }
+
+    #[cfg(feature="cpu")]
+    #[test]
+    fn root_curve_quarters_native_ccd_clears_only_conservative_failed_half() {
+        for (fraction,half) in [(0.25,0),(0.75,1)] {
+            let result=native_two_point_arc(fraction,0.9995);
+            let parent=if half==0 {result.1}else{result.2};
+            assert!(!parent && result.3[half]==[true,true],"expected finer proof at {fraction}: {result:?}");
+        }
+    }
 }
